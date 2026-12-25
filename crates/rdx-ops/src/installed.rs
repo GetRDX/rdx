@@ -1083,11 +1083,12 @@ mod tests {
         })?;
         let script = contents.join("MacOS/controller");
         let trace = root.join("controller-trace");
+        let connection_errors = root.join("controller-connection-errors");
         fs::write(
             &script,
             format!(
                 r#"#!/usr/bin/python3
-import os, socket, struct, sys, time
+import os, socket, stat, struct, sys, time
 def mark(value):
     descriptor = os.open({trace:?}, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(descriptor, "a", encoding="ascii") as output:
@@ -1104,8 +1105,29 @@ def send(connection, text):
     body = text.replace("NONCE_PLACEHOLDER", nonce).encode()
     connection.sendall(struct.pack(">I", len(body)) + body)
 connection = socket.socket(socket.AF_UNIX)
-connection.connect(path)
-mark("C")
+runtime_kind = "legacy" if path.startswith("/tmp/") else "current"
+try:
+    connection.connect(path)
+except OSError as error:
+    parent = os.path.dirname(path)
+    parent_visible = os.path.isdir(parent)
+    socket_exists = os.path.exists(path)
+    try:
+        directory_owner = int(os.stat(parent).st_uid == os.geteuid())
+    except OSError:
+        directory_owner = -1
+    try:
+        socket_status = os.stat(path)
+        socket_owner = int(socket_status.st_uid == os.geteuid())
+        socket_type = int(stat.S_ISSOCK(socket_status.st_mode))
+    except OSError:
+        socket_owner = -1
+        socket_type = -1
+    descriptor = os.open({connection_errors:?}, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(descriptor, "a", encoding="ascii") as output:
+        output.write(f"{{runtime_kind}},{{error.errno if error.errno is not None else -1}},{{len(path.encode())}},{{int(parent_visible)}},{{int(socket_exists)}},{{directory_owner}},{{socket_owner}},{{socket_type}}\n")
+    raise
+mark("L" if runtime_kind == "legacy" else "C")
 send(connection, {hello:?})
 length = struct.unpack(">I", connection.recv(4, socket.MSG_WAITALL))[0]
 connection.recv(length, socket.MSG_WAITALL)
@@ -1116,6 +1138,9 @@ connection.recv(1)
                     .to_str()
                     .ok_or_else(|| invalid("runtime is not text"))?,
                 trace = trace.to_str().ok_or_else(|| invalid("trace is not text"))?,
+                connection_errors = connection_errors
+                    .to_str()
+                    .ok_or_else(|| invalid("connection error trace is not text"))?,
             ),
         )?;
         use std::os::unix::fs::PermissionsExt;
@@ -1153,9 +1178,9 @@ connection.recv(1)
         // One that its startup controller says is registered is refused; one it says is not
         // registered may be replaced.
         let mut answered = Vec::new();
-        for runtime in [&current, &earlier] {
+        for (runtime_name, runtime) in [("current", &current), ("earlier", &earlier)] {
             answered.push((
-                runtime,
+                runtime_name,
                 asked(Enabled, runtime, 0)?,
                 asked(NotRegistered, runtime, 0)?,
             ));
@@ -1165,15 +1190,37 @@ connection.recv(1)
         let trace = fs::read(root.join("controller-trace")).unwrap_or_default();
         let markers = |marker| trace.iter().filter(|&&byte| byte == marker).count();
         eprintln!(
-            "startup fixture diagnostics: argc_expected={} argc_other={} action_match={} action_other={} runtime_match={} runtime_mismatch={} connected={}",
+            "startup fixture diagnostics: argc_expected={} argc_other={} action_match={} action_other={} runtime_match={} runtime_mismatch={} current_connected={} legacy_connected={}",
             markers(b'E'),
             markers(b'O'),
             markers(b'A'),
             markers(b'a'),
             markers(b'R'),
             markers(b'r'),
-            markers(b'C')
+            markers(b'C'),
+            markers(b'L')
         );
+        let mut connection_errors =
+            fs::read(root.join("controller-connection-errors")).unwrap_or_default();
+        connection_errors.truncate(2048);
+        for line in String::from_utf8_lossy(&connection_errors).lines().take(16) {
+            let fields: Vec<_> = line.split(',').collect();
+            let kind = fields
+                .first()
+                .copied()
+                .filter(|value| matches!(*value, "current" | "legacy"));
+            let numbers: Option<Vec<i64>> = (fields.len() == 8)
+                .then(|| fields[1..].iter().map(|value| value.parse().ok()).collect())
+                .flatten();
+            if let (Some(kind), Some(numbers)) = (kind, numbers) {
+                eprintln!(
+                    "startup connection diagnostic: runtime={kind} errno={} path_bytes={} parent_visible={} socket_exists={} directory_owned={} socket_owned={} socket_type={}",
+                    numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5], numbers[6]
+                );
+            } else {
+                eprintln!("startup connection diagnostic: malformed=true");
+            }
+        }
         fs::remove_dir_all(root)?;
         let is_unread = |error: &str| {
             error.starts_with(

@@ -3427,8 +3427,21 @@ mod tests {
         let other_runs = other.try_wait()?.is_none();
         let refused_beside_spared = require_not_in_use(Component::App, &app, Some(running.id()));
         if refused.is_ok() {
+            use std::os::unix::process::ExitStatusExt;
+
             thread::sleep(Duration::from_millis(50));
-            let child_live = running.try_wait()?.is_none();
+            let first_status = running.try_wait()?;
+            let second_status = other.try_wait()?;
+            let child_live = first_status.is_none();
+            let other_live = second_status.is_none();
+            let first_success = first_status.as_ref().is_some_and(|status| status.success());
+            let other_success = second_status
+                .as_ref()
+                .is_some_and(|status| status.success());
+            let first_code = first_status.as_ref().and_then(|status| status.code());
+            let other_code = second_status.as_ref().and_then(|status| status.code());
+            let first_signal = first_status.as_ref().and_then(|status| status.signal());
+            let other_signal = second_status.as_ref().and_then(|status| status.signal());
             let canonical_program = fs::canonicalize(&program)?;
             let program_already_canonical = canonical_program == program;
             let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
@@ -3444,7 +3457,7 @@ mod tests {
                     == canonical_program;
             let second_scan_sees_component = runs_from(&app, None)?;
             eprintln!(
-                "in-use fixture diagnostics: child_live={child_live} program_already_canonical={program_already_canonical} proc_path_matches={proc_path_matches} second_scan_sees_component={second_scan_sees_component}"
+                "in-use fixture diagnostics: child_live={child_live} child_success={first_success} child_code={first_code:?} child_signal={first_signal:?} other_live={other_live} other_success={other_success} other_code={other_code:?} other_signal={other_signal:?} program_already_canonical={program_already_canonical} proc_path_matches={proc_path_matches} second_scan_sees_component={second_scan_sees_component}"
             );
         }
         for process in [&mut running, &mut other] {
