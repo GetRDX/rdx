@@ -7,9 +7,6 @@
 #include <os/lock.h>
 
 #include <atomic>
-#if defined(RDX_PRESENTER_AV1_DIAGNOSTICS)
-#include <cstdio>
-#endif
 #include <cstring>
 #include <memory>
 
@@ -1026,13 +1023,9 @@ constexpr long kMaxInFlightDecodes = 3;
     (__bridge NSString*)kCMFormatDescriptionExtension_FullRangeVideo: @(info.full_range),
   };
   CMVideoFormatDescriptionRef format = nullptr;
-  const OSStatus status = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, rdx_present::kVideoCodecTypeAv1,
-                                                         static_cast<int32_t>(info.width), static_cast<int32_t>(info.height),
-                                                         (__bridge CFDictionaryRef)extensions, &format);
-#if defined(RDX_PRESENTER_AV1_DIAGNOSTICS)
-  std::fprintf(stderr, "AV1 diagnostic format_status=%d format=%d\n", static_cast<int>(status), format != nullptr);
-#endif
-  if (status != noErr)
+  if (CMVideoFormatDescriptionCreate(kCFAllocatorDefault, rdx_present::kVideoCodecTypeAv1,
+                                     static_cast<int32_t>(info.width), static_cast<int32_t>(info.height),
+                                     (__bridge CFDictionaryRef)extensions, &format) != noErr)
     return nullptr;
   return format;
 }
@@ -1085,9 +1078,6 @@ constexpr long kMaxInFlightDecodes = 3;
 // A session for `_format`, choosing a biplanar Y'CbCr output pixel format that preserves the stream's chroma
 // subsampling (4:2:0 or 4:4:4), bit depth (8 or 10), and range (video or full).
 - (bool)openSessionWithChroma:(uint32_t)chroma bitDepth:(uint32_t)bitDepth {
-#if defined(RDX_PRESENTER_AV1_DIAGNOSTICS)
-  const bool av1 = CMFormatDescriptionGetMediaSubType(_format) == rdx_present::kVideoCodecTypeAv1;
-#endif
   CFTypeRef full = CMFormatDescriptionGetExtension(_format, kCMFormatDescriptionExtension_FullRangeVideo);
   const bool fullRange = full && CFGetTypeID(full) == CFBooleanGetTypeID() && CFBooleanGetValue(static_cast<CFBooleanRef>(full));
   OSType candidates[3] = {};
@@ -1123,11 +1113,6 @@ constexpr long kMaxInFlightDecodes = 3;
     };
     status = VTDecompressionSessionCreate(kCFAllocatorDefault, _format, (__bridge CFDictionaryRef)decoder,
                                           (__bridge CFDictionaryRef)output, nullptr, &_session);
-#if defined(RDX_PRESENTER_AV1_DIAGNOSTICS)
-    if (av1)
-      std::fprintf(stderr, "AV1 diagnostic session_status=%d pixel_format=%u session=%d\n",
-                   static_cast<int>(status), static_cast<unsigned>(candidates[i]), _session != nullptr);
-#endif
     if (status == noErr && _session) break;
     _session = nullptr;
   }
@@ -1135,19 +1120,6 @@ constexpr long kMaxInFlightDecodes = 3;
     _session = nullptr;
     return false;
   }
-#if defined(RDX_PRESENTER_AV1_DIAGNOSTICS)
-  if (av1) {
-    CFTypeRef hardware = nullptr;
-    const OSStatus hardwareStatus = VTSessionCopyProperty(
-        _session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, kCFAllocatorDefault, &hardware);
-    const int usingHardware = hardware && CFGetTypeID(hardware) == CFBooleanGetTypeID()
-                                  ? CFBooleanGetValue(static_cast<CFBooleanRef>(hardware))
-                                  : -1;
-    std::fprintf(stderr, "AV1 diagnostic hardware_status=%d using_hardware=%d\n",
-                 static_cast<int>(hardwareStatus), usingHardware);
-    if (hardware) CFRelease(hardware);
-  }
-#endif
   VTSessionSetProperty(_session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
   ++_sessions;
   return true;
@@ -1191,9 +1163,6 @@ constexpr long kMaxInFlightDecodes = 3;
 
 - (bool)decode:(std::vector<uint8_t>&&)avcc output:(void (^)(OSStatus status, CVImageBufferRef image))output {
   if (!_session || avcc.empty()) return false;
-#if defined(RDX_PRESENTER_AV1_DIAGNOSTICS)
-  const bool av1 = CMFormatDescriptionGetMediaSubType(_format) == rdx_present::kVideoCodecTypeAv1;
-#endif
   auto* owned = new std::vector<uint8_t>(std::move(avcc));
   CMBlockBufferCustomBlockSource source = {
       kCMBlockBufferCustomBlockSourceVersion,
@@ -1220,20 +1189,11 @@ constexpr long kMaxInFlightDecodes = 3;
   const OSStatus status = VTDecompressionSessionDecodeFrameWithOutputHandler(
       _session, sample, kVTDecodeFrame_EnableAsynchronousDecompression, &info,
       ^(OSStatus result, VTDecodeInfoFlags, CVImageBufferRef image, CMTime, CMTime) {
-#if defined(RDX_PRESENTER_AV1_DIAGNOSTICS)
-        if (av1)
-          std::fprintf(stderr, "AV1 diagnostic callback_status=%d image=%d\n",
-                       static_cast<int>(result), image != nullptr);
-#endif
         if (!delivered->exchange(true, std::memory_order_acq_rel)) {
           output(result, image);
           dispatch_semaphore_signal(inFlight);
         }
       });
-#if defined(RDX_PRESENTER_AV1_DIAGNOSTICS)
-  if (av1)
-    std::fprintf(stderr, "AV1 diagnostic decode_status=%d\n", static_cast<int>(status));
-#endif
   CFRelease(sample);
   if (status != noErr && !delivered->exchange(true, std::memory_order_acq_rel)) {
     output(status, nullptr);

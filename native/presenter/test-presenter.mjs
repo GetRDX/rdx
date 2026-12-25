@@ -54,7 +54,6 @@ try {
   const [command, ...prefix] = presenterCompiler("macosx");
   const compiled = spawnSync(command, [...prefix, ...PRESENTER_FLAGS, "-O1", "-g", "-fno-omit-frame-pointer",
     "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DRDX_PRESENTER_DEVELOPMENT=1",
-    "-DRDX_PRESENTER_AV1_DIAGNOSTICS=1",
     ...PORTABLE_SOURCES.map(source => join(PRESENTER_SOURCE, source)),
     fileURLToPath(new URL("test/presenter-api-test.mm", import.meta.url)),
     ...TEST_FRAMEWORKS.flatMap(framework => ["-framework", framework]), "-o", binary], { stdio: "inherit" });
