@@ -120,6 +120,7 @@ static void *const kRdxEncoderQueueKey = (void *)&kRdxEncoderQueueKey;
     atomic_bool _holdOutputs;
     os_unfair_lock _heldLock;
     NSMutableArray *_held;
+    BOOL _useNominalPts;
 #endif
 
     _Atomic uint64_t _submitted, _encoded, _keyFrames, _replacedPending, _refreshes, _failures, _sessions,
@@ -602,6 +603,15 @@ static uint32_t rdx_de_encode(RDXDirectEncoder *e, CVPixelBufferRef buffer, int6
         DISPATCH_TIME_FOREVER, 0);
     /* Refreshes re-encode the same capture, so presentation times come from the clock, strictly increasing. */
     int64_t pts = e->_inFlightStartUs > e->_lastPtsUs ? e->_inFlightStartUs : e->_lastPtsUs + 1;
+#if !RDX_RELEASE_HOST
+    if (e->_useNominalPts && e->_lastPtsUs) {
+        int64_t intervalUs = (1000000 + e->_applied.expected_fps / 2) / e->_applied.expected_fps;
+        if (__builtin_add_overflow(e->_lastPtsUs, intervalUs, &pts)) {
+            rdx_de_fail(e, kVTVideoEncoderMalfunctionErr);
+            return RDX_DIRECT_ENCODER_FAILED;
+        }
+    }
+#endif
     e->_lastPtsUs = pts;
     NSMutableDictionary *options = nil;
     BOOL usedLtrOptions = NO;
@@ -1235,6 +1245,15 @@ uint32_t rdx_direct_encoder_test_hold_outputs(rdx_direct_encoder *encoder, int32
     if (!hold) [e->_held removeAllObjects];
     os_unfair_lock_unlock(&e->_heldLock);
     for (dispatch_block_t finish in released) dispatch_async(e->_queue, finish);
+    return RDX_DIRECT_ENCODER_OK;
+}
+
+uint32_t rdx_direct_encoder_test_use_nominal_pts(rdx_direct_encoder *encoder) {
+    if (!encoder) return RDX_DIRECT_ENCODER_INVALID;
+    RDXDirectEncoder *e = rdx_de_object(encoder);
+    rdx_de_sync(e, ^{
+        e->_useNominalPts = YES;
+    });
     return RDX_DIRECT_ENCODER_OK;
 }
 #endif

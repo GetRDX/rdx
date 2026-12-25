@@ -17,6 +17,8 @@ int32_t rdx_direct_encoder_cavlc_preference(void);
 /* Tests only: while hold is nonzero, finished VideoToolbox outputs wait instead of completing, so the frame stays in
    flight; clearing it completes them in order. Holding past the stall watchdog makes it fire. */
 uint32_t rdx_direct_encoder_test_hold_outputs(rdx_direct_encoder *encoder, int32_t hold);
+/* Tests only: makes this encoder's VideoToolbox presentation clock advance at its applied frame rate. */
+uint32_t rdx_direct_encoder_test_use_nominal_pts(rdx_direct_encoder *encoder);
 #endif
 #ifdef __cplusplus
 }

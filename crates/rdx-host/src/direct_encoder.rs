@@ -649,7 +649,7 @@ impl Drop for DirectEncoder {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, LazyLock};
     use std::time::{Duration, Instant};
 
     mod native {
@@ -689,6 +689,7 @@ mod tests {
                 seed: u32,
             ) -> u32;
             pub fn rdx_direct_encoder_test_now_us() -> i64;
+            pub fn rdx_direct_encoder_test_probe_h264() -> i32;
             pub fn rdx_direct_encoder_test_decoder_create(
                 codec: u32,
                 output_format: u32,
@@ -707,6 +708,9 @@ mod tests {
                 encoder: *mut super::ffi::Encoder,
                 hold: i32,
             ) -> u32;
+            pub fn rdx_direct_encoder_test_use_nominal_pts(
+                encoder: *mut super::ffi::Encoder,
+            ) -> u32;
             pub fn CVPixelBufferRelease(pixels: *mut c_void);
             pub fn CFGetRetainCount(object: *const c_void) -> isize;
         }
@@ -717,6 +721,34 @@ mod tests {
     const OUTPUT_WAIT: Duration = Duration::from_secs(3);
     /// Long enough that a frame the encoder should not produce would have arrived.
     const QUIET: Duration = Duration::from_millis(250);
+
+    static H264_READY: LazyLock<Result<(), String>> = LazyLock::new(|| {
+        let started = Instant::now();
+        let (sender, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: native owns the session, buffer, and callback state for the entire operation.
+            let _ = sender.send(unsafe { native::rdx_direct_encoder_test_probe_h264() });
+        });
+        let remaining = OUTPUT_WAIT.saturating_sub(started.elapsed());
+        match result.recv_timeout(remaining) {
+            Ok(0) => Ok(()),
+            Ok(status) => Err(format!(
+                "accelerated low-latency H.264 probe failed with status {status}"
+            )),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "accelerated low-latency H.264 probe exceeded {OUTPUT_WAIT:?}"
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("accelerated low-latency H.264 probe worker disconnected".into())
+            }
+        }
+    });
+
+    fn require_h264() {
+        if let Err(error) = H264_READY.as_ref() {
+            panic!("{error}");
+        }
+    }
 
     /// A synthetic ScreenCaptureKit-like buffer: IOSurface-backed BGRA, tagged sRGB.
     struct Buffer(*mut c_void);
@@ -908,6 +940,7 @@ mod tests {
         }
 
         fn with(settings: EncoderSettings) -> Self {
+            require_h264();
             let (frame_sender, frames) = mpsc::channel();
             let (failure_sender, failures) = mpsc::channel();
             let gate = Arc::new(AtomicBool::new(true));
@@ -971,6 +1004,14 @@ mod tests {
                     self.encoder.raw.as_ptr(),
                     i32::from(hold),
                 )
+            };
+            assert_eq!(status, 0);
+        }
+
+        fn use_nominal_pts(&self) {
+            // SAFETY: the encoder is live, and native serializes its private presentation clock on its queue.
+            let status = unsafe {
+                native::rdx_direct_encoder_test_use_nominal_pts(self.encoder.raw.as_ptr())
             };
             assert_eq!(status, 0);
         }
@@ -1666,7 +1707,7 @@ mod tests {
 
     /// The mean size of a burst of full-screen text changes at the current QP cap. One change per 60 fps frame
     /// interval far exceeds the frame budget at a constrained bitrate, so the cap binds. Each burst starts after the
-    /// 1 s data-rate window has drained. Low-latency rate control drops changes over its budget, most after the cap
+    /// data-rate window has drained. Low-latency rate control drops changes over its budget, most after the cap
     /// is lowered again, so only produced frames count.
     const CHANGE_SPACING: Duration = Duration::from_millis(16);
     const RATE_WINDOW_DRAIN: Duration = Duration::from_millis(2_000);
@@ -1677,25 +1718,17 @@ mod tests {
             .map(|change| Buffer::text_screen(1280, 828, 1 + burst * CHANGES_PER_CAP + change))
             .collect();
         let mut sizes = Vec::new();
-        let mut dt_us = Vec::new();
         std::thread::sleep(RATE_WINDOW_DRAIN);
-        let dropped_before = harness.encoder.stats().dropped;
         for screen in &screens {
             std::thread::sleep(CHANGE_SPACING);
             screen.submit_to(&harness.encoder, now_us());
             if let Ok(frame) = harness.frames.recv_timeout(Duration::from_millis(500)) {
                 assert!(!frame.key);
-                sizes.push(frame.data.len());
-                dt_us.push(frame.encoded_us - frame.capture_us);
+                sizes.push(frame.data.len() as f64);
             }
         }
-        let dropped = harness.encoder.stats().dropped - dropped_before;
-        eprintln!("rate burst {burst}: sizes {sizes:?}, dt_us {dt_us:?}, dropped {dropped}");
-        assert!(
-            sizes.len() >= 2,
-            "too many dropped changes in burst {burst}: sizes {sizes:?}, dt_us {dt_us:?}, dropped {dropped}"
-        );
-        sizes.iter().sum::<usize>() as f64 / sizes.len() as f64
+        assert!(sizes.len() >= 2, "too many dropped changes: {sizes:?}");
+        sizes.iter().sum::<f64>() / sizes.len() as f64
     }
 
     #[test]
@@ -1710,6 +1743,7 @@ mod tests {
             low_latency_rc: true,
             ..settings()
         });
+        harness.use_nominal_pts();
         harness.start(&Buffer::text_screen(1280, 828, 0), now_us());
         let capped_36 = mean_change_bytes(&harness, 0);
         harness.encoder.set_rate(CONSTRAINED_BPS, 60, 44);
@@ -1988,6 +2022,7 @@ mod tests {
 
     #[test]
     fn no_callback_runs_after_drop() {
+        require_h264();
         let dropped = Arc::new(AtomicBool::new(false));
         let late = Arc::new(AtomicU64::new(0));
         let outputs = Arc::new(AtomicU64::new(0));
@@ -2077,6 +2112,7 @@ mod tests {
     }
 
     fn assert_drop_inside_callback_keeps_the_callbacks_until_it_returns(from: DropFrom) {
+        require_h264();
         let slot: Slot = Arc::new(std::sync::Mutex::new(None));
         let freed = Arc::new(AtomicBool::new(false));
         let (sender, freed_at_drop) = mpsc::channel();
