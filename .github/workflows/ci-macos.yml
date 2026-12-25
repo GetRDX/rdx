@@ -128,6 +128,7 @@ jobs:
           set -euo pipefail
           node native/presenter/build.mjs ios-check
           out="$RUNNER_TEMP/rdx-unsigned"
+          cargo fetch --locked --manifest-path apps/interface/Cargo.toml
           python3 scripts/app/check_nested_interface.py --out "$out"
           plutil -lint "$out"/*.app/Contents/Info.plist "$out"/*.app/Contents/Helpers/*.app/Contents/Info.plist
           git diff --exit-code HEAD -- Cargo.lock apps/interface/Cargo.lock
