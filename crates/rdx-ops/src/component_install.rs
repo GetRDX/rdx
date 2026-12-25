@@ -3426,6 +3426,27 @@ mod tests {
         let mut other = std::process::Command::new(&program).arg("30").spawn()?;
         let other_runs = other.try_wait()?.is_none();
         let refused_beside_spared = require_not_in_use(Component::App, &app, Some(running.id()));
+        if refused.is_ok() {
+            thread::sleep(Duration::from_millis(50));
+            let child_live = running.try_wait()?.is_none();
+            let canonical_program = fs::canonicalize(&program)?;
+            let program_already_canonical = canonical_program == program;
+            let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            let length = unsafe {
+                libc::proc_pidpath(
+                    running.id() as libc::pid_t,
+                    path.as_mut_ptr().cast(),
+                    path.len() as u32,
+                )
+            };
+            let proc_path_matches = length > 0
+                && Path::new(std::ffi::OsStr::from_bytes(&path[..length as usize]))
+                    == canonical_program;
+            let second_scan_sees_component = runs_from(&app, None)?;
+            eprintln!(
+                "in-use fixture diagnostics: child_live={child_live} program_already_canonical={program_already_canonical} proc_path_matches={proc_path_matches} second_scan_sees_component={second_scan_sees_component}"
+            );
+        }
         for process in [&mut running, &mut other] {
             process.kill()?;
             process.wait()?;

@@ -1082,13 +1082,22 @@ mod tests {
             },
         })?;
         let script = contents.join("MacOS/controller");
+        let trace = root.join("controller-trace");
         fs::write(
             &script,
             format!(
                 r#"#!/usr/bin/python3
 import os, socket, struct, sys, time
+def mark(value):
+    descriptor = os.open({trace:?}, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(descriptor, "a", encoding="ascii") as output:
+        output.write(value)
+mark("E" if len(sys.argv) == 4 else "O")
+mark("A" if len(sys.argv) > 1 and sys.argv[1] == "startup-control" else "a")
 _, action, path, nonce = sys.argv
-if os.path.dirname(path) != {runtime:?}:
+runtime_matches = os.path.dirname(path) == {runtime:?}
+mark("R" if runtime_matches else "r")
+if not runtime_matches:
     sys.exit(1)
 time.sleep({delay_secs})
 def send(connection, text):
@@ -1096,6 +1105,7 @@ def send(connection, text):
     connection.sendall(struct.pack(">I", len(body)) + body)
 connection = socket.socket(socket.AF_UNIX)
 connection.connect(path)
+mark("C")
 send(connection, {hello:?})
 length = struct.unpack(">I", connection.recv(4, socket.MSG_WAITALL))[0]
 connection.recv(length, socket.MSG_WAITALL)
@@ -1105,6 +1115,7 @@ connection.recv(1)
                 runtime = runtime
                     .to_str()
                     .ok_or_else(|| invalid("runtime is not text"))?,
+                trace = trace.to_str().ok_or_else(|| invalid("trace is not text"))?,
             ),
         )?;
         use std::os::unix::fs::PermissionsExt;
@@ -1151,6 +1162,18 @@ connection.recv(1)
         }
         let slow = asked(NotRegistered, &current, 5)?;
         let unanswered = asked(NotRegistered, &root, 0)?;
+        let trace = fs::read(root.join("controller-trace")).unwrap_or_default();
+        let markers = |marker| trace.iter().filter(|&&byte| byte == marker).count();
+        eprintln!(
+            "startup fixture diagnostics: argc_expected={} argc_other={} action_match={} action_other={} runtime_match={} runtime_mismatch={} connected={}",
+            markers(b'E'),
+            markers(b'O'),
+            markers(b'A'),
+            markers(b'a'),
+            markers(b'R'),
+            markers(b'r'),
+            markers(b'C')
+        );
         fs::remove_dir_all(root)?;
         let is_unread = |error: &str| {
             error.starts_with(
