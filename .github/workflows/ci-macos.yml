@@ -82,6 +82,9 @@ jobs:
 
   desktop:
     name: macOS desktop bundle
+    # Request at most two Macs at once. GitHub cancelled jobs that waited too long for a runner.
+    needs: features
+    if: ${{ !cancelled() }}
     runs-on: macos-15
     timeout-minutes: 90
     env:
@@ -157,6 +160,8 @@ jobs:
 
   preview:
     name: CLI preview (macos-15)
+    needs: macos
+    if: ${{ !cancelled() }}
     runs-on: macos-15
     timeout-minutes: 75
     env:
