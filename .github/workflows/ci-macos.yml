@@ -28,15 +28,16 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+          package-manager-cache: false
       - name: Install current stable Rust and ensure cmake
         run: |
           set -euo pipefail
@@ -47,6 +48,8 @@ jobs:
         with:
           shared-key: ci-macos
       - name: Clippy and test Rust workspace
+        env:
+          RUST_TEST_THREADS: '1'
         run: |
           set -euo pipefail
           ulimit -Sn 8192 2>/dev/null || true
@@ -84,19 +87,25 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: stable
       CARGO_BUILD_JOBS: 3
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24'
+          package-manager-cache: false
       - name: Check the native toolchain
         run: |
           set -euo pipefail
+          if ! xcrun metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun metal --version
+          fi
           xcrun --find metal
           rustup toolchain install stable --profile minimal --no-self-update
           command -v cmake >/dev/null 2>&1 || brew install cmake
@@ -133,7 +142,7 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
       CARGO_BUILD_JOBS: 3
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
@@ -147,6 +156,8 @@ jobs:
       - name: Run macOS Python and native input fixtures
         run: scripts/python_tests.sh --macos-only
       - name: Check host, viewer, and CLI release settings with synthetic pins
+        env:
+          RUST_TEST_THREADS: '1'
         run: scripts/check_macos_features.sh
 
   preview:
@@ -156,7 +167,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
