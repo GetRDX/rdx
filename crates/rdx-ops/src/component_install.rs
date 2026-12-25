@@ -2737,6 +2737,91 @@ mod tests {
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn stage_signed_test_program(program: &Path) -> io::Result<()> {
+        fs::copy(std::env::current_exe()?, program)?;
+        let signed = std::process::Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(program)
+            .output()?;
+        if !signed.status.success() {
+            return Err(failure("io", "test fixture signing failed"));
+        }
+        let verified = std::process::Command::new("codesign")
+            .args(["--verify", "--strict"])
+            .arg(program)
+            .output()?;
+        if !verified.status.success() {
+            return Err(failure("io", "test fixture signature verification failed"));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    struct ReadyTestChild(std::process::Child);
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    impl ReadyTestChild {
+        fn finish(mut self) -> io::Result<()> {
+            if self.0.try_wait()?.is_some() {
+                return Err(failure("io", "test fixture exited before shutdown"));
+            }
+            drop(self.0.stdin.take());
+            if !self.0.wait()?.success() {
+                return Err(failure("io", "test fixture shutdown failed"));
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    impl Drop for ReadyTestChild {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn with_running_test_program(
+        program: &Path,
+        check: impl FnOnce(u32) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let (mut readiness, child_readiness) = UnixStream::pair()?;
+        readiness.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let readiness_fd: OwnedFd = child_readiness.into();
+        let mut command = std::process::Command::new(program);
+        command
+            .args([
+                "--exact",
+                "update::clients::tests::a_stand_in_that_waits",
+                "--ignored",
+                "--quiet",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(readiness_fd));
+        let child = command.spawn()?;
+        drop(command);
+        let mut child = ReadyTestChild(child);
+        let mut ready = [0xff];
+        std::io::Read::read_exact(&mut readiness, &mut ready)?;
+        if ready != [0] {
+            return Err(failure("io", "test fixture sent invalid readiness"));
+        }
+        if child.0.try_wait()?.is_some() {
+            return Err(failure("io", "test fixture exited after readiness"));
+        }
+        check(child.0.id())?;
+        child.finish()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn app_catalog(root: &Path) -> io::Result<Catalog> {
         let mut pin = download_pin(String::new(), b"fixture");
         pin.component = Component::App;
@@ -3400,78 +3485,30 @@ mod tests {
         let app = root.join(Component::App.app_name()?);
         fs::create_dir_all(app.join("Contents/MacOS"))?;
         let program = app.join("Contents/MacOS/fixture");
-        fs::copy("/bin/sleep", &program)?;
-        // A plain copy of a platform binary loses its platform signature and newer
-        // macOS kills it at launch; an ad hoc signature lets the copy run.
-        let signed = std::process::Command::new("codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&program)
-            .output()?;
-        assert!(
-            signed.status.success(),
-            "ad hoc signing the in-use fixture failed: {}",
-            String::from_utf8_lossy(&signed.stderr)
-        );
+        stage_signed_test_program(&program)?;
         require_not_in_use(Component::App, &app, None)?;
-        let mut running = std::process::Command::new(&program).arg("30").spawn()?;
-        // Without a live process the check below would pass for the wrong reason.
-        assert!(
-            running.try_wait()?.is_none(),
-            "the copied /bin/sleep fixture exited at launch, so no process runs from the bundle"
-        );
-        let refused = require_not_in_use(Component::App, &app, None);
-        // The app that asked for a repair goes on running from it; it alone is not looked at,
-        // and any other process that runs from the bundle still refuses.
-        let spared = require_not_in_use(Component::App, &app, Some(running.id()));
-        let mut other = std::process::Command::new(&program).arg("30").spawn()?;
-        let other_runs = other.try_wait()?.is_none();
-        let refused_beside_spared = require_not_in_use(Component::App, &app, Some(running.id()));
-        if refused.is_ok() {
-            use std::os::unix::process::ExitStatusExt;
-
-            thread::sleep(Duration::from_millis(50));
-            let first_status = running.try_wait()?;
-            let second_status = other.try_wait()?;
-            let child_live = first_status.is_none();
-            let other_live = second_status.is_none();
-            let first_success = first_status.as_ref().is_some_and(|status| status.success());
-            let other_success = second_status
-                .as_ref()
-                .is_some_and(|status| status.success());
-            let first_code = first_status.as_ref().and_then(|status| status.code());
-            let other_code = second_status.as_ref().and_then(|status| status.code());
-            let first_signal = first_status.as_ref().and_then(|status| status.signal());
-            let other_signal = second_status.as_ref().and_then(|status| status.signal());
-            let canonical_program = fs::canonicalize(&program)?;
-            let program_already_canonical = canonical_program == program;
-            let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-            let length = unsafe {
-                libc::proc_pidpath(
-                    running.id() as libc::pid_t,
-                    path.as_mut_ptr().cast(),
-                    path.len() as u32,
-                )
-            };
-            let proc_path_matches = length > 0
-                && Path::new(std::ffi::OsStr::from_bytes(&path[..length as usize]))
-                    == canonical_program;
-            let second_scan_sees_component = runs_from(&app, None)?;
-            eprintln!(
-                "in-use fixture diagnostics: child_live={child_live} child_success={first_success} child_code={first_code:?} child_signal={first_signal:?} other_live={other_live} other_success={other_success} other_code={other_code:?} other_signal={other_signal:?} program_already_canonical={program_already_canonical} proc_path_matches={proc_path_matches} second_scan_sees_component={second_scan_sees_component}"
-            );
-        }
-        for process in [&mut running, &mut other] {
-            process.kill()?;
-            process.wait()?;
-        }
         let in_use = format!(
             "destination_conflict: {} is running: quit it before updating it",
             Component::App.app_name()?
         );
-        assert_eq!(refused.unwrap_err().to_string(), in_use);
-        spared?;
-        assert!(other_runs, "the second fixture exited at launch");
-        assert_eq!(refused_beside_spared.unwrap_err().to_string(), in_use);
+        with_running_test_program(&program, |first| {
+            assert_eq!(
+                require_not_in_use(Component::App, &app, None)
+                    .unwrap_err()
+                    .to_string(),
+                in_use
+            );
+            require_not_in_use(Component::App, &app, Some(first))?;
+            with_running_test_program(&program, |_| {
+                assert_eq!(
+                    require_not_in_use(Component::App, &app, Some(first))
+                        .unwrap_err()
+                        .to_string(),
+                    in_use
+                );
+                Ok(())
+            })
+        })?;
         require_not_in_use(Component::App, &app, None)?;
         fs::remove_dir_all(root)?;
         Ok(())
@@ -3485,28 +3522,13 @@ mod tests {
         let other = root.join(Component::App.app_name()?);
         fs::create_dir_all(&other)?;
         let program = root.join("fixture");
-        fs::copy("/bin/sleep", &program)?;
-        let signed = std::process::Command::new("codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&program)
-            .output()?;
-        assert!(
-            signed.status.success(),
-            "ad hoc signing the deleted-executable fixture failed: {}",
-            String::from_utf8_lossy(&signed.stderr)
-        );
-        let mut running = std::process::Command::new(&program).arg("30").spawn()?;
-        // Without a live process the check below would pass for the wrong reason.
-        assert!(
-            running.try_wait()?.is_none(),
-            "the copied /bin/sleep fixture exited at launch, so no process outlives its file"
-        );
-        // proc_pidpath answers ENOENT for this process from now on, as for any process whose
-        // app was updated while it ran.
-        fs::remove_file(&program)?;
-        let checked = require_not_in_use(Component::App, &other, None);
-        running.kill()?;
-        running.wait()?;
+        stage_signed_test_program(&program)?;
+        let checked = with_running_test_program(&program, |_| {
+            // proc_pidpath answers ENOENT for this process from now on, as for any process whose
+            // app was updated while it ran.
+            fs::remove_file(&program)?;
+            require_not_in_use(Component::App, &other, None)
+        });
         fs::remove_dir_all(root)?;
         checked
     }
