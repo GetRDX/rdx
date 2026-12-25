@@ -40,6 +40,15 @@ let agentSwift: [SwiftSetting] = appAgent ? [.define("RDX_APP_AGENT")] : []
 /// --channel release`). Anything else builds the development identity.
 let releaseChannel = ProcessInfo.processInfo.environment["RDX_BUILD_CHANNEL"] == "release"
 let channelSwift: [SwiftSetting] = releaseChannel ? [.define("RDX_RELEASE_CHANNEL")] : []
+let appSwiftSettings: [SwiftSetting] = developmentSwift + agentSwift + channelSwift
+let presenterCxxSettings: [CXXSetting] = developmentCxx + [
+    .unsafeFlags([
+        "-std=c++20", "-fobjc-arc",
+        "-I", repository.appendingPathComponent("native/presenter/include").path,
+        "-I", repository.appendingPathComponent("native/presenter/src").path,
+        "-I", repository.appendingPathComponent("crates/rdx-viewer-core/include").path,
+    ]),
+]
 /// Where Cargo leaves `librdx_app.a`.
 let rustLibraries = repository.appendingPathComponent("target").appendingPathComponent(rustDirectory).path
 
@@ -95,14 +104,7 @@ let package = Package(
         .target(
             name: "RDXPresenter",
             path: "Sources/RDXApp/Presenter",
-            cxxSettings: developmentCxx + [
-                .unsafeFlags([
-                    "-std=c++20", "-fobjc-arc",
-                    "-I", repository.appendingPathComponent("native/presenter/include").path,
-                    "-I", repository.appendingPathComponent("native/presenter/src").path,
-                    "-I", repository.appendingPathComponent("crates/rdx-viewer-core/include").path,
-                ]),
-            ],
+            cxxSettings: presenterCxxSettings,
             linkerSettings: [
                 .linkedLibrary("c++"),
                 .linkedFramework("Foundation"), .linkedFramework("QuartzCore"),
@@ -124,10 +126,10 @@ let package = Package(
             name: "RDXApp",
             dependencies: ["RDXFrameSink", "RDXCore", "RDXPresenter", "RDXAudio"],
             exclude: ["Presenter"],
-            swiftSettings: developmentSwift + agentSwift + channelSwift
+            swiftSettings: appSwiftSettings
         ),
         // The executable. Packaging gives it the name `Identity.executableName` says.
         .executableTarget(name: "RDXMain", dependencies: ["RDXApp", "RDXCore", "RDXPresenter"]),
-        .testTarget(name: "RDXAppTests", dependencies: ["RDXApp", "RDXCore", "RDXPresenter"], swiftSettings: developmentSwift + agentSwift + channelSwift),
+        .testTarget(name: "RDXAppTests", dependencies: ["RDXApp", "RDXCore", "RDXPresenter"], swiftSettings: appSwiftSettings),
     ]
 )

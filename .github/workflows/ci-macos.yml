@@ -87,7 +87,6 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: stable
       CARGO_BUILD_JOBS: 3
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -102,10 +101,6 @@ jobs:
       - name: Check the native toolchain
         run: |
           set -euo pipefail
-          if ! xcrun metal --version >/dev/null 2>&1; then
-            xcodebuild -downloadComponent MetalToolchain
-            xcrun metal --version
-          fi
           xcrun --find metal
           rustup toolchain install stable --profile minimal --no-self-update
           command -v cmake >/dev/null 2>&1 || brew install cmake
