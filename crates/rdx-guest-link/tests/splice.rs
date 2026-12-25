@@ -655,10 +655,25 @@ async fn relay_dial(
 }
 
 async fn relay_binary(socket: &mut RelaySocket, expected: &[u8]) {
-    let message = tokio::time::timeout(Duration::from_secs(2), socket.next())
+    let message = tokio::time::timeout(Duration::from_secs(2), relay_message(socket))
         .await
         .expect("the current pairing carries its bytes");
-    assert!(matches!(message, Some(Ok(Message::Binary(bytes))) if bytes == expected));
+    assert!(matches!(message, Message::Binary(bytes) if bytes == expected));
+}
+
+async fn relay_message(socket: &mut RelaySocket) -> Message {
+    loop {
+        let message = socket
+            .next()
+            .await
+            .expect("the relay socket stays open")
+            .expect("the relay socket carries a valid frame");
+        if matches!(message, Message::Ping(_)) {
+            socket.flush().await.unwrap();
+        } else {
+            return message;
+        }
+    }
 }
 
 async fn relay_closed(socket: &mut RelaySocket) {
@@ -802,13 +817,20 @@ async fn empty_claim_history_cannot_exhaust_capacity_or_evict_an_active_host() {
         .unwrap();
     relay_binary(&mut active_host, &[1]).await;
 
-    for _ in 0..511 {
-        let id = GuestLink::mint().unwrap().id();
-        let mut host = relay_dial(&splice, id, "host", &[&relay_claim(id, 0x39, 1)])
-            .await
-            .unwrap();
-        host.close(None).await.unwrap();
-        relay_closed(&mut host).await;
+    let history = async {
+        for _ in 0..511 {
+            let id = GuestLink::mint().unwrap().id();
+            let mut host = relay_dial(&splice, id, "host", &[&relay_claim(id, 0x39, 1)])
+                .await
+                .unwrap();
+            host.close(None).await.unwrap();
+            relay_closed(&mut host).await;
+        }
+    };
+    tokio::select! {
+        () = history => (),
+        _ = relay_message(&mut active_host) => panic!("active host received a non-Ping frame during history"),
+        _ = relay_message(&mut active_guest) => panic!("active guest received a non-Ping frame during history"),
     }
 
     let fresh_id = GuestLink::mint().unwrap().id();
