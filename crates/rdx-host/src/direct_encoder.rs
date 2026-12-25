@@ -939,10 +939,16 @@ mod tests {
             }
         }
 
+        #[track_caller]
         fn next(&self) -> Frame {
-            self.frames
-                .recv_timeout(OUTPUT_WAIT)
-                .expect("an encoded frame")
+            match self.frames.recv_timeout(OUTPUT_WAIT) {
+                Ok(frame) => frame,
+                Err(error) => panic!(
+                    "an encoded frame: {error}; stats: {:?}; failure callback: {:?}",
+                    self.encoder.stats(),
+                    self.failures.try_recv()
+                ),
+            }
         }
 
         fn assert_quiet(&self) {
@@ -1671,17 +1677,25 @@ mod tests {
             .map(|change| Buffer::text_screen(1280, 828, 1 + burst * CHANGES_PER_CAP + change))
             .collect();
         let mut sizes = Vec::new();
+        let mut dt_us = Vec::new();
         std::thread::sleep(RATE_WINDOW_DRAIN);
+        let dropped_before = harness.encoder.stats().dropped;
         for screen in &screens {
             std::thread::sleep(CHANGE_SPACING);
             screen.submit_to(&harness.encoder, now_us());
             if let Ok(frame) = harness.frames.recv_timeout(Duration::from_millis(500)) {
                 assert!(!frame.key);
-                sizes.push(frame.data.len() as f64);
+                sizes.push(frame.data.len());
+                dt_us.push(frame.encoded_us - frame.capture_us);
             }
         }
-        assert!(sizes.len() >= 2, "too many dropped changes: {sizes:?}");
-        sizes.iter().sum::<f64>() / sizes.len() as f64
+        let dropped = harness.encoder.stats().dropped - dropped_before;
+        eprintln!("rate burst {burst}: sizes {sizes:?}, dt_us {dt_us:?}, dropped {dropped}");
+        assert!(
+            sizes.len() >= 2,
+            "too many dropped changes in burst {burst}: sizes {sizes:?}, dt_us {dt_us:?}, dropped {dropped}"
+        );
+        sizes.iter().sum::<usize>() as f64 / sizes.len() as f64
     }
 
     #[test]
