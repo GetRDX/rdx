@@ -1077,6 +1077,46 @@ void rdx_presenter_reports_end(rdx_presenter* presenter) {
 
 namespace {
 
+bool HardwareAv1Supported() {
+  if (!VTIsHardwareDecodeSupported(rdx_present::kVideoCodecTypeAv1)) return false;
+#if !TARGET_OS_OSX
+  return true;
+#else
+  // AV1-ISOBMFF av1C derived from the presenter's real baseline fixture sequence header.
+  static const uint8_t kAv1C[] = {
+      0x81, 0x00, 0x0c, 0x00, 0x0a, 0x0b, 0x00, 0x00, 0x00, 0x03, 0xbf, 0xfc, 0x79, 0xb5, 0xf2, 0x00, 0x80};
+  NSDictionary* extensions = @{
+    (__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms:
+        @{@"av1C": [NSData dataWithBytes:kAv1C length:sizeof(kAv1C)]},
+  };
+  CMVideoFormatDescriptionRef format = nullptr;
+  if (CMVideoFormatDescriptionCreate(kCFAllocatorDefault, rdx_present::kVideoCodecTypeAv1, 256, 144,
+                                     (__bridge CFDictionaryRef)extensions, &format) != noErr ||
+      !format) {
+    if (format) CFRelease(format);
+    return false;
+  }
+  NSDictionary* decoder = @{
+    (__bridge NSString*)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES,
+  };
+  NSDictionary* output = @{
+    (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+    (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey: @YES,
+    (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{},
+  };
+  VTDecompressionSessionRef session = nullptr;
+  const OSStatus status = VTDecompressionSessionCreate(kCFAllocatorDefault, format, (__bridge CFDictionaryRef)decoder,
+                                                       (__bridge CFDictionaryRef)output, nullptr, &session);
+  const bool supported = status == noErr && session;
+  if (session) {
+    VTDecompressionSessionInvalidate(session);
+    CFRelease(session);
+  }
+  CFRelease(format);
+  return supported;
+#endif
+}
+
 // Probes whether VideoToolbox can create a hardware-accelerated HEVC Main 4:4:4 (8-bit, chroma_format_idc = 3)
 // decompression session with a 4:4:4 biplanar output surface.
 bool HardwareHevc444Supported() {
@@ -1147,7 +1187,7 @@ bool HardwareHevc444Supported() {
 uint32_t rdx_presenter_hardware_codecs(void) {
   static const uint32_t codecs = (1u << (RDX_PRESENTER_CODEC_H264 - 1)) |
       (VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) ? 1u << (RDX_PRESENTER_CODEC_HEVC - 1) : 0u) |
-      (VTIsHardwareDecodeSupported(rdx_present::kVideoCodecTypeAv1) ? 1u << (RDX_PRESENTER_CODEC_AV1 - 1) : 0u) |
+      (HardwareAv1Supported() ? 1u << (RDX_PRESENTER_CODEC_AV1 - 1) : 0u) |
       (HardwareHevc444Supported() ? 1u << (RDX_PRESENTER_CODEC_HEVC_444 - 1) : 0u);
   return codecs;
 }
