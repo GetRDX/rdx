@@ -1,0 +1,40 @@
+[package]
+name = "rdx-devices"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Shared disposable state directories for dependent crates' tests only.
+test-support = []
+
+[dependencies]
+# The cursor mode the viewer settings save.
+rdx-input = { path = "../rdx-input" }
+# Never with `host` or `installed-paths`, and never `rdx-control`: the viewer core depends on
+# this crate, and the core runs where there is no host and no installed location. Tailscale is
+# asked only through `rdx_session::LocalTailscale`, which the one lookup finds.
+rdx-session = { path = "../rdx-session", features = ["experimental-lan"] }
+rdx-words = { path = "../rdx-words" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The key of a host's remembered quality settings.
+sha2 = "=0.10.9"
+# The probes of a listing pass run under its limits and its clock.
+tokio = { version = "1", default-features = false, features = ["rt", "time", "sync", "macros"] }
+# The code entry's buffer.
+zeroize = "=1.9.0"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["sync", "test-util"] }
+
+[target.'cfg(unix)'.dependencies]
+# The small state files are opened without following links.
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# The lock beside a state file that more than one process changes.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }

@@ -1,0 +1,15 @@
+[package]
+name = "rdx-linux-sound"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# A Linux host's system sound: the default output's monitor, recorded through the PulseAudio
+# client library the system installs (`libpulse.so.0`, LGPL-2.1+), which talks to PipeWire's
+# pulse server as well as to PulseAudio. The library is opened at run time with dlopen, never
+# linked, so a computer without it hosts without sound.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

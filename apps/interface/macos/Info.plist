@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>__BUNDLE_IDENTIFIER__</string>
+    <key>CFBundleExecutable</key><string>__EXECUTABLE_NAME__</string>
+    <key>CFBundleName</key><string>__EXECUTABLE_NAME__</string>
+    <key>CFBundleDisplayName</key><string>__EXECUTABLE_NAME__</string>
+    <key>CFBundleIconFile</key><string>rdx.icns</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>__SHORT_VERSION__</string>
+    <key>CFBundleVersion</key><string>__BUILD_VERSION__</string>
+    <key>RDXGitRevision</key><string>__GIT_REVISION__</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>RDX finds and connects to your computers on this network.</string>
+    <key>NSBonjourServices</key><array><string>_rdx._tcp</string><string>_rdx-lncheck._tcp</string></array>
+</dict>
+</plist>

@@ -1,0 +1,2 @@
+#!/bin/sh
+printf '%s\n' "$RDX_TERM_FAKE_TMUX_VERSION"

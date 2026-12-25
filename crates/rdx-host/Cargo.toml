@@ -1,0 +1,141 @@
+[package]
+name = "rdx-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+experimental-x11-capture = ["dep:rdx-x11"]
+experimental-x11-session = ["experimental-x11-capture", "dep:getrandom", "dep:rdx-session", "dep:tokio"]
+public-session = ["development-session", "experimental-x11-session", "dep:jpeg-encoder", "dep:rdx-wayland", "dep:rdx-control", "dep:rdx-words", "rdx-session/experimental-lan"]
+development-session = ["dep:getrandom", "dep:rdx-control", "dep:rdx-direct-media", "dep:rdx-input", "dep:rdx-session", "dep:tokio"]
+# Direct audio (the Direct audio design): the host's sound over Direct, with the Opus codec of
+# `rdx-direct-audio`, on every channel (release hosts are built with it). Not in
+# `public-session`, so a build names it on its own. A host built without it never answers
+# `audio`. It adds the codec to a host's own Direct feature (`development-session`
+# on macOS, `windows-owned-session` on Windows, `linux-direct-session` on Linux) and pulls in
+# none, so a Windows build never gets the macOS one (the Windows Direct host design, §11 unit 1).
+# On Linux it also brings the capture of the sound server's monitor (`rdx-linux-sound`).
+direct-audio = ["dep:rdx-direct-audio", "dep:rdx-linux-sound"]
+# Guest links (the guest link design): the running host mints the links that `rdx host guest`
+# asks for over its control socket on a Mac, where it shares its screen with their guests on the
+# main thread, and over its control pipe on Windows, where it shares its DXGI capture. Not in
+# `public-session` or `windows-owned-session`; built on every channel (a release host too,
+# scripts/release/build_rc.py), where the account's plan unlocks it. A host built without it
+# answers every guest-link request that it was built without them. It does nothing without `public-session` on macOS or
+# `windows-owned-session` on Windows, and nothing on Linux.
+# It also keeps Web Connect going (docs/web-connect.md): the host registers with the account this
+# computer is signed in to (`rdx-account`) and stands by at the relay while "RDX Hosted" is on.
+guest-links = ["dep:rdx-account", "dep:rdx-guest-link", "dep:rdx-words", "rdx-guest-link/billing", "rdx-guest-link/webtransport-client", "rdx-guest-link/webrtc-p2p"]
+windows-capture-adapter = ["dep:rdx-win-desktop"]
+experimental-windows-session = ["windows-capture-adapter", "dep:getrandom", "dep:rdx-session", "dep:tokio"]
+windows-foreground-control = ["dep:rdx-control"]
+windows-owned-session = ["experimental-windows-session", "windows-foreground-control", "dep:jpeg-encoder", "dep:rdx-direct-media", "dep:rdx-input", "dep:rdx-windows-lifetime", "dep:rdx-words", "dep:windows-sys", "rdx-session/experimental-lan", "tokio/sync"]
+# Sessions without a WebRTC peer on a Windows host (the Windows Direct host design, §4.1):
+# a host built with it answers `direct` on the development channel unless RDX_DIRECT_MEDIA is
+# "0", and on any other channel only once the release switch is on (RELEASE_SERVES_DIRECT_SESSIONS
+# in src/direct_media.rs), reading no development variable. Built on every channel.
+windows-direct-session = ["windows-owned-session"]
+# Sessions without a WebRTC peer on a Linux X11 host (docs/direct.md §23): a host built with it
+# answers `direct` on the development channel unless RDX_DIRECT_MEDIA is "0", and only while an
+# H.264 encoder opened (VA-API, or the system's openh264; never FFmpeg); on any other channel
+# as the release switch says (RELEASE_SERVES_DIRECT_SESSIONS), reading no development variable.
+linux-direct-session = ["public-session", "dep:rdx-openh264", "dep:rdx-vaapi", "tokio/sync"]
+windows-startup-owner = ["dep:rdx-control", "dep:rdx-win-desktop", "dep:rdx-windows-lifetime", "dep:rdx-windows-task", "dep:sha2", "dep:windows-sys"]
+
+[dependencies]
+rdx-control = { path = "../rdx-control", optional = true }
+rdx-direct-audio = { path = "../rdx-direct-audio", optional = true }
+rdx-direct-media = { path = "../rdx-direct-media", optional = true }
+getrandom = { version = "0.2", optional = true }
+# The thumbnail request's picture (`src/thumbnail.rs`), as the agent encodes its screenshots.
+jpeg-encoder = { version = "=0.7.1", optional = true }
+rdx-input = { path = "../rdx-input", optional = true }
+rdx-session = { path = "../rdx-session", optional = true, features = ["host", "installed-paths"] }
+rdx-win-desktop = { path = "../rdx-win-desktop", optional = true }
+rdx-windows-lifetime = { path = "../rdx-windows-lifetime", optional = true }
+rdx-windows-task = { path = "../rdx-windows-task", optional = true }
+rdx-words = { path = "../rdx-words", optional = true }
+sha2 = { version = "0.10", optional = true }
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+ed25519-dalek = "2"
+rdx-session = { path = "../rdx-session", features = ["host", "experimental-lan"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "test-util", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+rdx-clipboard = { path = "../rdx-clipboard" }
+rdx-account = { path = "../rdx-account", optional = true }
+rdx-guest-link = { path = "../rdx-guest-link", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The pointer's PNG for a viewer (`linux-direct-session`), as the Windows host makes it.
+flate2 = "=1.1.10"
+# The interfaces' addresses (`linux-direct-session`).
+libc = "0.2"
+rdx-clipboard = { path = "../rdx-clipboard" }
+rdx-openh264 = { path = "../rdx-openh264", optional = true }
+rdx-vaapi = { path = "../rdx-vaapi", optional = true }
+rdx-x11 = { path = "../rdx-x11", optional = true }
+# The desktop of a Wayland session on a wlroots compositor (`public-session`).
+rdx-wayland = { path = "../rdx-wayland", optional = true }
+# The computer's sound, from the sound server's monitor (`direct-audio`).
+rdx-linux-sound = { path = "../rdx-linux-sound", optional = true }
+
+# A host started by a test binds a pipe of the test's own, not the account's (`windows_foreground`).
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+rdx-control = { path = "../rdx-control", features = ["test-support"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rdx-account = { path = "../rdx-account", optional = true }
+rdx-clipboard = { path = "../rdx-clipboard" }
+rdx-guest-link = { path = "../rdx-guest-link", optional = true }
+# The feature list for the Windows Direct host (step 5) is fixed here, in one place, so no later unit
+# edits it: the interface classes of unit 2 (GetAdaptersAddresses, GetIfEntry2), the timer and clock
+# of unit 6 (timeBeginPeriod, QueryPerformanceCounter) and the threads of units 6 to 8.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+], optional = true }
+
+[[bin]]
+name = "rdx-startup"
+path = "src/bin/rdx-startup.rs"
+required-features = ["windows-startup-owner"]
+
+# Runs itself again with user defaults in its arguments, which libtest would refuse.
+[[test]]
+name = "development_defaults"
+harness = false
+
+[[example]]
+name = "guest_video_probe"
+required-features = ["development-session", "guest-links"]
+
+[[example]]
+name = "windows-frame-smoke"
+required-features = ["windows-capture-adapter"]
+
+[[example]]
+name = "windows-timer-granularity"
+required-features = ["windows-owned-session"]

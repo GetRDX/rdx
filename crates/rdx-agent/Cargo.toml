@@ -1,0 +1,54 @@
+[package]
+name = "rdx-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# The MCP server of `rdx mcp`: the protocol, the tool table and the policy, which drive a
+# session only through the crate's own `Driver` trait; and the headless driver, which answers
+# that trait with a viewer core session of its own.
+[dependencies]
+# Screenshots travel inside JSON as base64.
+base64 = "=0.22.1"
+# A screenshot in JPEG form; pure Rust, no dependencies of its own.
+jpeg-encoder = "=0.7.1"
+# The platform services the app's shells use, which the headless driver reuses. Never with its
+# `bindings` or `development` features.
+rdx-app = { path = "../rdx-app" }
+# Button kinds and the key usages a host accepts.
+rdx-input = { path = "../rdx-input" }
+# The session the headless driver runs. It pulls `rdx-session` without `host`, and nothing
+# here turns that on.
+rdx-viewer-core = { path = "../rdx-viewer-core" }
+# The sentences the agent is told in place of the core's where those name this computer's
+# own paths, addresses or commands.
+rdx-words = { path = "../rdx-words" }
+# The colour a stream's SPS describes (portable; its VA-API part is Linux-only and unused here).
+rdx-vaapi = { path = "../rdx-vaapi" }
+png = "=0.18.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The action log's RFC 3339 times.
+time = { version = "=0.3.55", default-features = false, features = ["std", "formatting"] }
+
+# The headless driver decodes with the system's H.264 decoder and compiles no codec of its own
+# (src/headless/decode.rs): VideoToolbox on macOS (linked as a framework), Media Foundation on
+# Windows, and the user's openh264 on Linux, opened at run time.
+[target.'cfg(target_os = "linux")'.dependencies]
+rdx-openh264 = { path = "../rdx-openh264" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
+
+[target.'cfg(unix)'.dependencies]
+# The action log is opened without following links.
+libc = "0.2"
+
+[dev-dependencies]
+# The tests' streams are encoded with OpenH264 built from source; only tests link it, and the
+# decoders under test are the system's.
+openh264 = { version = "=0.9.3", default-features = false, features = ["source"] }
+tempfile = "=3.27.0"

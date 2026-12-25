@@ -1,0 +1,10 @@
+# The update keys are read by crates/rdx-ops/build.rs as exactly 64 lowercase
+# hexadecimal digits and a newline. A Windows checkout with core.autocrlf
+# would give them CRLF endings and no build of rdx-ops would pass that
+# check, so their endings are pinned here, for every checkout.
+crates/rdx-ops/update-keys/*.pub text eol=lf
+
+# The vendored GPUI and AccessKit copies must stay byte for byte what vendor/interface-crates.toml records. A Windows
+# checkout with core.autocrlf would change their line endings and their tree hashes, so git never converts them.
+vendor/gpui/** -text
+vendor/accesskit/** -text

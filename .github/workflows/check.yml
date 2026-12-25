@@ -1,0 +1,244 @@
+name: Check
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  changes:
+    name: Compute base commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      base: ${{ steps.base.outputs.base }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - id: base
+        name: Resolve comparison base
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request)
+              base=$(git merge-base origin/main HEAD)
+              python3 -I - <<'PYTHON'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+          pr = event["pull_request"]
+          if pr["base"]["ref"] != "main":
+              raise SystemExit("Pull requests must target main.")
+          listing = subprocess.check_output(["git", "show", "origin/main:.github/allowed-contributors.json"])
+          approved = json.loads(listing)
+          if not isinstance(approved, list) or not all(isinstance(login, str) and login for login in approved):
+              raise SystemExit("Invalid contributor list.")
+          actors = {pr["user"]["login"], os.environ["GITHUB_ACTOR"], os.environ["GITHUB_TRIGGERING_ACTOR"]}
+          if not {login.lower() for login in actors} <= {login.lower() for login in approved}:
+              raise SystemExit("This revision requires contributor approval.")
+          PYTHON
+              ;;
+            push) base="$PUSH_BEFORE" ;;
+            workflow_dispatch)
+              [[ "$GITHUB_REF" == refs/heads/main ]]
+              base=""
+              ;;
+            *) exit 1 ;;
+          esac
+          if [[ -n "$base" && "$base" != 0000000000000000000000000000000000000000 ]]; then
+            git merge-base --is-ancestor "$base" HEAD
+            echo "base=$base" >> "$GITHUB_OUTPUT"
+          fi
+
+  privacy:
+    name: Privacy scan
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Check the proposed files with the trusted scanner and workflow policy
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+          BASE: ${{ needs.changes.outputs.base }}
+        run: |
+          set -euo pipefail
+          trusted=origin/main
+          if [[ "$GITHUB_EVENT_NAME" == push && -n "$BASE" ]]; then
+            trusted=$BASE
+          fi
+          scanner="$RUNNER_TEMP/privacy_check.py"
+          git show "$trusted:scripts/privacy_check.py" > "$scanner"
+          if [[ "$EVENT_NAME" == workflow_dispatch || ( "$EVENT_NAME" == push && "$PUSH_BEFORE" == 0000000000000000000000000000000000000000 ) ]]; then
+            python3 -I "$scanner" --history
+          else
+            python3 -I "$scanner" --ci
+          fi
+          python3 -I "$scanner" --worktree
+          git show "$trusted:scripts/public_workflow_policy.py" > "$RUNNER_TEMP/public_workflow_policy.py"
+          python3 -I - <<'PYTHON'
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, os.environ["RUNNER_TEMP"])
+          from public_workflow_policy import validate_workflow_text
+
+          paths = list(Path(".github/workflows").iterdir())
+          names = {"check.yml", "ci-linux.yml", "ci-macos.yml", "ci-windows.yml", "pr-contributor-gate.yml"}
+          if {path.name for path in paths} != names:
+              raise SystemExit("Unexpected workflow inventory.")
+          for path in paths:
+              if path.is_symlink() or not path.is_file() or validate_workflow_text(path.name, path.read_text()):
+                  raise SystemExit("Workflow violates the trusted policy.")
+          PYTHON
+
+  license:
+    name: License and repository metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Verify dual license, workspace metadata, and public artifacts
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+          import json
+          import tomllib
+          from pathlib import Path
+
+          mit = Path("LICENSE-MIT").read_text(encoding="utf-8")
+          apache = Path("LICENSE-APACHE").read_text(encoding="utf-8")
+          assert "Gacnt Software Inc." in mit, "LICENSE-MIT missing copyright holder"
+          assert "Gacnt Software Inc." in apache, "LICENSE-APACHE missing copyright holder"
+          assert not Path("LICENSE").exists(), "Unexpected root LICENSE alongside dual-license files"
+
+          for manifest in ("Cargo.toml", "apps/interface/Cargo.toml"):
+              pkg = tomllib.loads(Path(manifest).read_text(encoding="utf-8"))["workspace"]["package"]
+              assert pkg["license"] == "MIT OR Apache-2.0", f"{manifest}: unexpected license"
+              assert pkg["repository"] == "https://github.com/getrdx/rdx", f"{manifest}: unexpected repository"
+
+          npm_pkg = json.loads(Path("npm/rdx/package.json").read_text(encoding="utf-8"))
+          assert npm_pkg["license"] == "MIT OR Apache-2.0", "npm/rdx/package.json: unexpected license"
+
+          deny = tomllib.loads(Path("deny.toml").read_text(encoding="utf-8"))
+          assert deny["licenses"]["private"]["ignore"] is False, "deny.toml must enforce private crate licenses"
+
+          for required in (
+              "formal/access-rule/AccessRule.tla",
+              "formal/access-rule/AccessRule.cfg",
+              "formal/access-rule/AccessRuleBroken.tla",
+              "formal/access-rule/AccessRuleBroken.cfg",
+              "crates/rdx-ops/update-keys/development.pub",
+              "crates/rdx-ops/update-keys/release.pub",
+          ):
+              assert Path(required).is_file(), f"Missing required public file: {required}"
+          print("License and metadata verification passed.")
+          PY
+      - name: Verify interface version and vendored crates
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_interface_version.py
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/interface_vendor.py check
+
+      - name: Verify access policy and the negative control
+        run: scripts/check_access_model.sh
+
+  python-and-node:
+    name: Python and Node tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Python unit tests
+        run: scripts/python_tests.sh
+      - name: Node launcher and page tests
+        run: |
+          set -euo pipefail
+          node --test npm/rdx/test/launcher.test.mjs
+          for test_file in crates/rdx-guest-link/tests/page/*.test.mjs scripts/*.test.mjs scripts/app/*.test.mjs; do
+            node --test "$test_file"
+          done
+
+  dependencies:
+    name: Release dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Use stable Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Install verified cargo-deny
+        run: scripts/ci_linux_tool.sh cargo-deny
+      - name: Check licenses, advisories, bans, and sources
+        run: scripts/check_release_dependencies.sh
+      - name: Keep host-only dependencies out of viewers
+        run: scripts/check_viewer_dependencies.sh
+
+  guest:
+    name: Guest WebAssembly and relay
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      RDX_BUILD_CHANNEL: development
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install WebAssembly toolchain and verified bindings
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown --no-self-update
+          scripts/ci_linux_tool.sh wasm-bindgen
+      - name: Test packet backends and load the built guest page in the relay
+        run: scripts/check_guest_package.sh

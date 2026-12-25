@@ -1,0 +1,451 @@
+:root {
+  color-scheme: dark;
+  --ink: #fff;
+  --glass: rgba(24, 24, 27, 0.88);
+  --hairline: rgba(255, 255, 255, 0.16);
+  --hover: rgba(255, 255, 255, 0.14);
+  --danger: rgba(255, 69, 58, 0.55);
+  --accent: #0a84ff;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+html, body { margin: 0; height: 100%; background: #000; color: var(--ink); }
+body { overflow: hidden; }
+canvas { display: block; background: #000; touch-action: none; }
+[hidden] { display: none !important; }
+button { font: inherit; color: inherit; }
+
+p#m {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: 50%;
+  margin: 0;
+  transform: translateY(-50%);
+  text-align: center;
+  pointer-events: none;
+}
+
+/* The toolbar. It covers the page without catching the pointer; only the pill, its popover
+   and the anchor do. Hiding is a fade, so the pill's place never moves under the pointer. */
+.chrome {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+.dock {
+  position: absolute;
+  cursor: default;
+  top: max(10px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100vw - 16px);
+  opacity: 1;
+  transition: opacity 160ms ease;
+}
+.dock.is-hidden { opacity: 0; }
+.dock > * { pointer-events: auto; }
+.dock.is-hidden > * { pointer-events: none; }
+
+.pill {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  box-sizing: border-box;
+  height: 36px;
+  padding: 0 4px;
+  border-radius: 18px;
+  background: var(--glass);
+  border: 0.5px solid var(--hairline);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+.pill button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 14px;
+  background: transparent;
+  cursor: pointer;
+}
+.pill button:hover { background: var(--hover); }
+.pill button.is-active { background: var(--accent); }
+.pill button.mic-toggle.is-live { background: #ff3b30; color: #fff; }
+.pill button.mic-toggle.is-unavailable { opacity: 0.55; }
+.pill button.mic-menu { width: 20px; }
+.pill button.disconnect:hover { background: var(--danger); }
+.pill button svg, .anchor svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.hint, .stats, .notice p {
+  margin: 0;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.45);
+  font-size: 12px;
+  line-height: 16px;
+  color: rgba(255, 255, 255, 0.9);
+}
+.hint, .notice p { padding: 3px 10px; border-radius: 12px; }
+.stats {
+  min-width: 240px;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 8px 12px;
+  background: var(--glass);
+  border: 0.5px solid var(--hairline);
+}
+.stats .row { display: flex; justify-content: space-between; gap: 16px; }
+.stats .value { font-variant-numeric: tabular-nums; text-align: right; }
+.stats .stats-actions {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 0.5px solid var(--hairline);
+}
+.stats .stats-copy {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 10px;
+  border: 0.5px solid var(--hairline);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 12px;
+  line-height: 16px;
+  cursor: pointer;
+}
+.stats .stats-copy:hover { background: var(--hover); }
+.stats-copy-sink {
+  position: fixed;
+  top: -9999px;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.quality-panel {
+  position: fixed;
+  cursor: default;
+  z-index: 3;
+  top: max(56px, calc(10px + env(safe-area-inset-top) + 46px));
+  left: 50%;
+  transform: translateX(-50%);
+  box-sizing: border-box;
+  width: min(360px, calc(100vw - 24px));
+  max-height: calc(100vh - 80px);
+  overflow: auto;
+  padding: 16px;
+  border: 0.5px solid var(--hairline);
+  border-radius: 14px;
+  background: var(--glass);
+  box-shadow: 0 8px 32px rgba(0,0,0,.45);
+}
+.quality-panel h2 { margin: 0 0 6px; font-size: 17px; }
+.quality-notice, .quality-effective { margin: 0 0 10px; color: rgba(255,255,255,.72); font-size: 12px; line-height: 16px; }
+.quality-rows { display: grid; gap: 12px; }
+.quality-row { display: grid; grid-template-columns: minmax(0, .8fr) minmax(150px, 1.3fr); align-items: center; gap: 12px; font-size: 13px; }
+.quality-control { display: flex; min-width: 0; align-items: center; gap: 8px; }
+.quality-row select { min-width: 0; box-sizing: border-box; width: 100%; padding: 6px 24px 6px 8px; color: inherit; background: rgba(0,0,0,.25); border: 0.5px solid var(--hairline); border-radius: 7px; }
+.quality-row input[type="range"] { min-width: 0; width: 100%; accent-color: var(--accent); }
+.quality-row input[type="checkbox"] { justify-self: end; width: 18px; height: 18px; accent-color: var(--accent); }
+.quality-row :disabled { opacity: .45; }
+.quality-presets { display: grid; width: 100%; gap: 5px; }
+.quality-preset { min-height: 30px; padding: 4px 8px; border: 0.5px solid var(--hairline); border-radius: 7px; color: inherit; background: rgba(255,255,255,.08); text-align: left; }
+.quality-value { flex: 0 0 auto; min-width: 64px; color: rgba(255,255,255,.72); font-variant-numeric: tabular-nums; text-align: right; }
+.quality-effective { grid-column: 1 / -1; margin: 2px 0 0; padding-top: 10px; border-top: 0.5px solid var(--hairline); }
+
+@media (max-width: 480px), (max-height: 540px) {
+  .quality-panel { top: max(48px, calc(8px + env(safe-area-inset-top) + 38px)); width: calc(100vw - 16px); max-height: calc(100vh - 60px); padding: 12px; }
+  .quality-row { grid-template-columns: 1fr; gap: 5px; }
+  .quality-presets { grid-template-columns: repeat(3, 1fr); }
+  .quality-preset { text-align: center; }
+}
+
+.anchor {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 28px;
+  height: 14px;
+  padding: 0;
+  border: 0.5px solid var(--hairline);
+  border-top: 0;
+  border-radius: 0 0 7px 7px;
+  background: rgba(0, 0, 0, 0.45);
+  opacity: 0.55;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.anchor:hover, .anchor:focus-visible { opacity: 1; }
+.anchor svg { width: 12px; height: 12px; }
+
+.mic-anchor-dot {
+  position: absolute;
+  top: 3px;
+  left: calc(50% + 20px);
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ff3b30;
+  box-shadow: 0 0 0 2px rgba(255, 59, 48, 0.35);
+  pointer-events: none;
+  animation: mic-pulse 1.5s ease-in-out infinite;
+}
+@keyframes mic-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mic-anchor-dot { animation: none; }
+}
+
+.mic-panel {
+  position: fixed;
+  cursor: default;
+  z-index: 3;
+  top: max(56px, calc(10px + env(safe-area-inset-top) + 46px));
+  left: 50%;
+  transform: translateX(-50%);
+  box-sizing: border-box;
+  width: min(320px, calc(100vw - 24px));
+  max-height: calc(100vh - 80px);
+  overflow: auto;
+  padding: 14px 16px;
+  border: 0.5px solid var(--hairline);
+  border-radius: 14px;
+  background: var(--glass);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+}
+.mic-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.mic-panel-header h2 { margin: 0; font-size: 16px; }
+.mic-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.8);
+}
+.mic-badge.is-live { background: #ff3b30; color: #fff; }
+.mic-rows { display: grid; gap: 10px; }
+.mic-row { display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.35fr); align-items: center; gap: 10px; font-size: 13px; }
+.mic-toggle-row { grid-template-columns: minmax(0, 1fr) auto; }
+.mic-noise-suppression {
+  position: relative;
+  width: 34px;
+  height: 20px;
+  padding: 0;
+  border: 0.5px solid var(--hairline);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.14);
+  cursor: pointer;
+}
+.mic-noise-suppression::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s ease;
+}
+.mic-noise-suppression.is-on { background: #30d158; border-color: transparent; }
+.mic-noise-suppression.is-on::after { transform: translateX(14px); }
+.mic-row select {
+  min-width: 0;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 24px 6px 8px;
+  color: inherit;
+  background: rgba(0, 0, 0, 0.25);
+  border: 0.5px solid var(--hairline);
+  border-radius: 7px;
+}
+.mic-actions { display: grid; gap: 8px; }
+.mic-power, .mic-ptt, .mic-voice-trigger {
+  min-height: 34px;
+  padding: 6px 12px;
+  border: 0.5px solid var(--hairline);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 13px;
+  cursor: pointer;
+}
+.mic-power:hover:not(:disabled), .mic-ptt:hover:not(:disabled), .mic-voice-trigger:hover:not(:disabled) {
+  background: var(--hover);
+}
+.mic-power.is-live, .mic-ptt.is-live {
+  background: #ff3b30;
+  border-color: transparent;
+  color: #fff;
+}
+.mic-panel button:disabled, .mic-panel select:disabled { opacity: 0.45; cursor: not-allowed; }
+.mic-meter {
+  width: 100%;
+  height: 8px;
+  border: 0;
+  border-radius: 4px;
+  overflow: hidden;
+  accent-color: #30d158;
+  background: rgba(255, 255, 255, 0.14);
+}
+.mic-note, .mic-noise-note {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: rgba(255, 255, 255, 0.78);
+}
+.mic-noise-note { margin-top: -4px; }
+
+/* The top-right corner: the controls that stay in plain sight, outside the pill that hides,
+   stacked so that either or both show. */
+.corner {
+  position: absolute;
+  top: max(10px, env(safe-area-inset-top));
+  right: max(10px, env(safe-area-inset-right));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+/* The control that turns the host's sound on. A browser plays nothing before a press, so it
+   stays in plain sight until it is pressed. The offer of the route without the proxy in
+   mid-session looks the same, and so do the line that says a session is on the direct route and
+   the control that leaves it. */
+.sound, .route-offer, .route-on, .route-switch, .p2p-badge, .p2p-action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  height: 36px;
+  padding: 0 14px 0 10px;
+  border: 0.5px solid var(--hairline);
+  border-radius: 18px;
+  background: rgba(24, 24, 27, 0.88);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  font-size: 14px;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.sound:hover, .route-offer:hover, .route-switch:hover, .p2p-action:hover { background: var(--hover); }
+/* They have no icon, so their text sits evenly. */
+.route-offer, .route-on, .route-switch, .p2p-badge, .p2p-action { padding: 0 14px; }
+/* A line, not a control. */
+.route-on, .p2p-badge { margin: 0; cursor: default; }
+.p2p-badge.is-direct { border-color: rgba(48, 209, 88, 0.55); }
+/* The page's line under the corner's controls: it says something once and catches no pointer. */
+.notice { max-width: calc(100vw - 16px); text-align: right; }
+.sound svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* A finger needs more room than a pointer. */
+@media (pointer: coarse) {
+  .pill { height: 48px; border-radius: 24px; padding: 0 6px; gap: 6px; }
+  .pill button { width: 40px; height: 40px; border-radius: 20px; }
+  .pill button.mic-menu { width: 32px; }
+  .anchor { width: 44px; height: 22px; border-radius: 0 0 11px 11px; }
+  .mic-anchor-dot { top: 6px; left: calc(50% + 28px); width: 10px; height: 10px; }
+  .sound, .route-offer, .route-on, .route-switch, .p2p-badge, .p2p-action { height: 48px; border-radius: 24px; padding: 0 18px 0 14px; }
+  .route-offer, .route-on, .route-switch, .p2p-badge, .p2p-action { padding: 0 18px; }
+}
+
+/* On narrow viewports, stack the corner below the centred toolbar dock (including an open
+   statistics popover) or below the top anchor when the dock is hidden, so corner status and
+   actions never overlap Disconnect, the pointer hint, or Copy diagnostics. */
+@media (max-width: 768px) {
+  .chrome {
+    display: flex;
+    flex-direction: column;
+    padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right))
+      max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+  }
+  .dock:not(.is-hidden) {
+    position: static;
+    transform: none;
+    align-self: center;
+    max-width: 100%;
+  }
+  .dock.is-hidden { transition: none; }
+  .corner {
+    position: static;
+    align-self: flex-end;
+    max-width: 100%;
+    margin-top: 8px;
+  }
+  .dock.is-hidden + .corner { margin-top: 20px; }
+}
+
+/* The centred card: a disconnect, or the choice of app or browser. */
+.card {
+  position: fixed;
+  cursor: default;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  box-sizing: border-box;
+  width: min(360px, calc(100vw - 32px));
+  padding: 24px 20px 20px;
+  border-radius: 16px;
+  background: rgba(28, 28, 32, 0.92);
+  border: 0.5px solid var(--hairline);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+  text-align: center;
+}
+.card p { margin: 0 0 18px; font-size: 16px; line-height: 22px; }
+.card p.detail { margin: 0 0 12px; font-size: 14px; line-height: 20px; text-align: left; }
+.card p.detail:last-of-type { margin-bottom: 18px; }
+.card .actions { display: flex; flex-direction: column; gap: 8px; }
+.card button {
+  min-height: 44px;
+  padding: 0 16px;
+  border: 0.5px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--hover);
+  cursor: pointer;
+}
+.card input {
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0.5px solid var(--hairline);
+  border-radius: 10px;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+}
+.card input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.card button.primary { background: var(--accent); border-color: transparent; font-weight: 600; }

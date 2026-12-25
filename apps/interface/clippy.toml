@@ -1,0 +1,26 @@
+# Every window of the interface opens through `rdx_interface::window::open`, which alone holds the
+# one allowed call below (phase 0, D13).
+#
+# Every colour comes from the look (`crates/rdx-app/src/look.rs`) through `rdx_interface::appearance::colour`, which
+# alone builds one from a value, so the GPUI calls that make a colour from a literal are refused. The transparent
+# colours stay allowed: they carry no colour. A struct literal such as `Hsla { .. }` is not a call, so this cannot
+# refuse it.
+disallowed-methods = [
+    { path = "gpui::App::open_window", reason = "open windows through rdx_interface::window::open: on Windows a window shown inside open_window gets no accessibility adapter for its first query, and Narrator stays silent until an app switch (phase 0, D13)" },
+    { path = "gpui::AsyncApp::open_window", reason = "open windows through rdx_interface::window::open: on Windows a window shown inside open_window gets no accessibility adapter for its first query, and Narrator stays silent until an app switch (phase 0, D13)" },
+    { path = "gpui::rgb", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+    { path = "gpui::rgba", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+    { path = "gpui::hsla", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+    { path = "gpui::black", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+    { path = "gpui::white", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+    { path = "gpui::red", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+    { path = "gpui::green", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+    { path = "gpui::blue", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+    { path = "gpui::yellow", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+    { path = "gpui::opaque_grey", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+    { path = "gpui::Hsla::red", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+    { path = "gpui::Hsla::green", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+    { path = "gpui::Hsla::blue", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+    { path = "gpui::Hsla::black", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+    { path = "gpui::Hsla::white", reason = "colours come from the look (crates/rdx-app/src/look.rs) through rdx_interface::appearance::colour, never from a raw value" },
+]

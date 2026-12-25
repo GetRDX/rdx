@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/getrdx/rdx/security/advisories/new
+    about: Privately report a security vulnerability in getrdx/rdx (never file public security issues).

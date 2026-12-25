@@ -1,0 +1,128 @@
+{
+ "mode": "run",
+ "electron": "44.2.0",
+ "reports": [
+  {
+   "final": false
+  },
+  {
+   "final": true,
+   "screen_hz": 60,
+   "dpr": 1,
+   "canvas": [
+    1236,
+    800
+   ],
+   "box": [
+    1236,
+    800
+   ],
+   "quality": {
+    "patches": [
+     {
+      "color": "#000000",
+      "chromium": [
+       0,
+       0,
+       0
+      ],
+      "native_capture": [
+       0,
+       0,
+       0
+      ],
+      "chromium_luma": 0,
+      "native_decoded_luma": 0
+     },
+     {
+      "color": "#ffffff",
+      "chromium": [
+       255,
+       255,
+       255
+      ],
+      "native_capture": [
+       255,
+       255,
+       255
+      ],
+      "chromium_luma": 0,
+      "native_decoded_luma": 0
+     },
+     {
+      "color": "#ff0000",
+      "chromium": [
+       254.9,
+       2.9,
+       0.4
+      ],
+      "native_capture": [
+       254.9,
+       2.9,
+       0.4
+      ],
+      "chromium_luma": 0,
+      "native_decoded_luma": 0
+     },
+     {
+      "color": "#00ff00",
+      "chromium": [
+       1,
+       255,
+       0
+      ],
+      "native_capture": [
+       1,
+       255,
+       0
+      ],
+      "chromium_luma": 0,
+      "native_decoded_luma": 0
+     },
+     {
+      "color": "#0000ff",
+      "chromium": [
+       38,
+       0,
+       254
+      ],
+      "native_capture": [
+       38,
+       0,
+       254
+      ],
+      "chromium_luma": 0,
+      "native_decoded_luma": 0
+     },
+     {
+      "color": "#808080",
+      "chromium": [
+       128,
+       128,
+       128
+      ],
+      "native_capture": [
+       128,
+       128,
+       128
+      ],
+      "chromium_luma": 0,
+      "native_decoded_luma": 0
+     }
+    ],
+    "text_psnr_chromium": 29.84,
+    "text_psnr_native": 29.78,
+    "native_vs_chromium_psnr": 41.2
+   }
+  }
+ ],
+ "logs": [],
+ "display": {
+  "scale": 1,
+  "hz": 59.95,
+  "size": {
+   "width": 1920,
+   "height": 1080
+  }
+ }
+}

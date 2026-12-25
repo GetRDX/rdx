@@ -1,0 +1,37 @@
+# Nextest configuration for RDX CI and local runs.
+# Used by scripts/release_gate.sh, .github/workflows/check.yml, and .github/workflows/check-windows.yml.
+
+[store]
+dir = "target/nextest"
+
+# Cross-process OS singletons on Windows previously serialized by in-process mutexes.
+# Per-process mutexes (rdx-viewer-core TURN, rdx-session OWNERS/PASSWORD_TESTS, rdx-app HOSTS/STARTING,
+# rdx-host STORES, rdx-ops slot_turn, rdx-windows-lifetime PROBES, rdx-client-owner PAIRING_TESTS)
+# are isolated automatically by nextest's process-per-test execution model.
+[test-groups]
+windows-pipes = { max-threads = 1 }
+windows-hardware-encoder = { max-threads = 1 }
+
+[profile.default]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[[profile.default.overrides]]
+filter = 'package(rdx-control) & test(/^windows::tests::/)'
+test-group = 'windows-pipes'
+
+[[profile.default.overrides]]
+filter = '(package(rdx-host) & test(/^guest_windows::video::tests::/)) | (package(rdx-win-desktop) & test(/^direct_encoder::tests::/))'
+test-group = 'windows-hardware-encoder'
+
+[profile.ci]
+# Bounded concurrency: on macOS CI, release_gate.sh runs parallel lanes alongside nextest on a 10-core/16 GB
+# runner, and on Windows CI we keep load bounded so timing-sensitive tests stay deterministic.
+# Callers may override via `--test-threads` (e.g. RDX_GATE_NEXTEST_JOBS).
+test-threads = 4
+fail-fast = true
+retries = 0
+status-level = "fail"
+final-status-level = "slow"
+slow-timeout = { period = "60s", terminate-after = 3 }

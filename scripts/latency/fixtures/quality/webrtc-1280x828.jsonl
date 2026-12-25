@@ -1,0 +1,5 @@
+[probe] answer negotiated
+{"phase": "static_start", "second": 0, "codec": "H264", "width": 1280, "height": 828, "decoded_fps": 1, "keyframes_total": 1, "kbps": 12.0, "avg_slice_qp": null, "link_estimate_kbps": 9000, "text_psnr_db": 47.0, "gradient_psnr_db": 60.1}
+{"phase": "scroll", "second": 1, "codec": "H264", "width": 1280, "height": 828, "decoded_fps": 1, "keyframes_total": 1, "kbps": 12.0, "avg_slice_qp": null, "link_estimate_kbps": 9000}
+{"phase": "static_after_scroll", "second": 2, "codec": "H264", "width": 1280, "height": 828, "decoded_fps": 1, "keyframes_total": 1, "kbps": 12.0, "avg_slice_qp": null, "link_estimate_kbps": 9000, "text_psnr_db": 47.9, "gradient_psnr_db": 60.1}
+{"phase": "static_after_scroll", "second": 3, "codec": "H264", "width": 1280, "height": 828, "decoded_fps": 1, "keyframes_total": 1, "kbps": 12.0, "avg_slice_qp": null, "link_estimate_kbps": 9000, "text_psnr_db": 48.1, "gradient_psnr_db": 60.1}

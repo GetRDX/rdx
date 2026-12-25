@@ -1,0 +1,12 @@
+[package]
+name = "rdx-words"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# No dependencies, and none may be added: the CLI, the interface, the viewer core and both
+# app shells say these sentences, and the core runs where almost nothing else builds.
+[dependencies]

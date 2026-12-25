@@ -1,0 +1,138 @@
+{
+ "note": "Synthetic webrtc arm run of the round-7 Wi-Fi rule (docs/latency.md): the records its validity reads, with no trials; the tests add the trials and vary the records. No addresses.",
+ "label": "r7-wifi-off-key-solid-1",
+ "input": "key",
+ "pattern": "solid",
+ "timeout_ms": 2000,
+ "trials": 60,
+ "started_at": "2026-10-03T00:00:00+00:00",
+ "arm": "webrtc",
+ "pair": 1,
+ "attempt": 1,
+ "slot": "key/solid#1/webrtc",
+ "runtime_class": "lan",
+ "extension": false,
+ "platform_pair": "macos-arm64/macos",
+ "window_requested": {
+  "width": 1280,
+  "height": 800
+ },
+ "surface": {
+  "width": 1280,
+  "height": 828,
+  "device_pixel_ratio": 1
+ },
+ "host_load": {
+  "start": 1.4,
+  "end": 1.9
+ },
+ "viewer_load": {
+  "start": 1.1,
+  "end": 1.3
+ },
+ "path_hygiene": {
+  "viewer": {
+   "direct": null,
+   "webrtc": {
+    "kind": "wired",
+    "mb_in": 15.3,
+    "mb_out": 0.52,
+    "sockets": 1,
+    "kinds": [
+     "wired"
+    ]
+   },
+   "wifi_mb": 0.02
+  },
+  "host": {
+   "direct": null,
+   "webrtc": {
+    "kind": "wifi",
+    "mb_in": 0.52,
+    "mb_out": 15.3,
+    "sockets": 1,
+    "kinds": [
+     "wifi"
+    ]
+   },
+   "wifi_mb": 19.3
+  },
+  "media_kinds": {
+   "viewer": "wired",
+   "host": "wifi"
+  },
+  "path_class": "wifi-lan"
+ },
+ "ice_path": {
+  "viewer": "other",
+  "host": "wifi",
+  "local_network_type": "unknown",
+  "remote_network_cost": 10,
+  "remote_family": "v4"
+ },
+ "path_agreement": false,
+ "path_changes": 0,
+ "desktop": {
+  "before": {
+   "measured": 100,
+   "median_ms": 5.6,
+   "p90_ms": 7.9,
+   "slow_share": 0.01,
+   "windowserver_cpu": 24.0,
+   "onscreen_normal_windows": 1
+  },
+  "after": {
+   "measured": 100,
+   "median_ms": 5.6,
+   "p90_ms": 7.9,
+   "slow_share": 0.01,
+   "windowserver_cpu": 24.0,
+   "onscreen_normal_windows": 1
+  }
+ },
+ "host_stages": {
+  "groups": {
+   "capture_delivery_us": {
+    "count": 230,
+    "p50": 1000,
+    "p90": 8000,
+    "max": 11059
+   }
+  },
+  "scalars": {
+   "unmatched": 0
+  },
+  "ignored_tokens": 0,
+  "lines": 1,
+  "after_run": true
+ },
+ "host_stages_reason": null,
+ "summary": {
+  "surface": {
+   "width": 1280,
+   "height": 828,
+   "device_pixel_ratio": 1
+  },
+  "media_path": "chromium",
+  "outcomes": {
+   "ok": 60
+  }
+ },
+ "events": [
+  {
+   "kind": "armed",
+   "video_width": 1280,
+   "video_height": 828,
+   "surface_width": 1280,
+   "surface_height": 828,
+   "device_pixel_ratio": 1,
+   "native_presenter": "disabled",
+   "tee_presenter": false
+  },
+  {
+   "kind": "done",
+   "reason": "completed",
+   "trials": 60
+  }
+ ]
+}

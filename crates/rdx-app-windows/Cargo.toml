@@ -1,0 +1,48 @@
+[package]
+name = "rdx-app-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+# The headed agent (`rdx mcp`, `docs/superpowers/specs/2026-10-17-agent-mcp-design.md`): a
+# development terminal drives a window the owner opened. Off in every package the build
+# scripts make; the owner refuses it on any channel but development.
+agent-mcp = ["rdx-app/agent-mcp"]
+
+# What the windows show and decide, shared with the Linux shell: its parts without the core build
+# everywhere, as this crate's tests do.
+[dependencies]
+rdx-app-chrome = { path = "../rdx-app-chrome" }
+
+# The shell runs on Windows only. Every other build is the one line that says so, and pulls
+# none of the crates below.
+[target.'cfg(windows)'.dependencies]
+rdx-app = { path = "../rdx-app" }
+rdx-input = { path = "../rdx-input" }
+rdx-ops = { path = "../rdx-ops", features = ["in-app"] }
+rdx-viewer-core = { path = "../rdx-viewer-core" }
+rdx-words = { path = "../rdx-words" }
+# Win32 windows, DirectComposition, Direct2D and DirectWrite for the drawn kit, UI Automation
+# for its providers, and WASAPI for a session's sound (`Win32_Media_Audio`, with
+# `Win32_Security` for the stream's events). Pinned to the version that was built on a Windows
+# machine.
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Security", "Win32_Storage_EnhancedStorage", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+# The `implement` macro of `windows` expands to paths in this crate, which must therefore be a
+# direct dependency; it is the version `windows` already uses, so no crate is added.
+windows-core = "=0.62.2"
+# A guest link comes to its window in a string that is wiped when dropped; the version the core
+# and `rdx-app` use, so no crate is added.
+zeroize = "=1.9.0"
+
+# The kit's tests on every platform draw the look both shells share, from where it is kept.
+[dev-dependencies]
+rdx-app = { path = "../rdx-app" }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The tests of an app stream's icon make the PNGs the core gives, with the core's own codec.
+png = "=0.18.1"

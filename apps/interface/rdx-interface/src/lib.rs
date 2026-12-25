@@ -1,0 +1,41 @@
+//! The RDX interface on GPUI: the app shell, and the home window with its computer list and its
+//! Settings page. Every window of the interface is opened through [`window::open`].
+
+pub mod a11y;
+pub mod app;
+pub mod appearance;
+pub mod args;
+pub mod blocks;
+pub mod code_sheet;
+pub mod commands;
+pub mod connect;
+pub mod device_sheet;
+pub mod directory;
+pub mod faults;
+pub mod fonts;
+pub mod frame;
+pub mod guest_links;
+pub mod guest_paste;
+pub mod home;
+pub mod host_focus;
+pub mod hub;
+pub mod kit;
+pub mod layout;
+pub mod list;
+pub mod live;
+pub mod logger;
+pub mod pages;
+pub mod pairing;
+pub mod prefs_writer;
+pub mod reveal;
+pub mod settings;
+pub mod sheet;
+pub mod slot;
+pub mod terminate;
+pub mod text_size;
+pub mod told;
+pub mod updates;
+pub mod version;
+pub mod viewer_settings;
+pub mod welcome;
+pub mod window;

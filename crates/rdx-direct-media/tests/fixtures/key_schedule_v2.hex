@@ -1,0 +1,15 @@
+# Direct version 2 key schedule vector (the standalone Direct session design, "Direct version 2: key binding"),
+# computed independently with Python hashlib/hmac:
+#   transcript = SHA-256("rdx-direct-media/2 transcript" || binding || paths || offer || answer)
+#   prk = HMAC-SHA256(key = transcript, message = shared)
+#   each output = HKDF-Expand(prk, "rdx-direct-media/2 " || "key v2h", "key h2v", "iv v2h" or "iv h2v")
+# paths is a DM_PATHS of two entries in the documentation ranges; the offer names no target.
+shared=a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf
+binding=c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf
+paths=5244584901870200000000000200040432c000020a00000000000000000000000006043220010db8000000000000000000000003
+offer=524458490142020111223344556677880102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20000005780000000000000000000000000000000000010000
+answer=52445849018502001122334499aabbcc2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40c0e3057801010000
+key_v2h=604bf7a76593e860171e773c3ca2337e3229c085a95452f3e8d06aa8ffe5c4a7
+key_h2v=f419e9f9173911b2f9c3dfefade663c5560ff4af2a9d22108aa23051d347aa66
+iv_v2h=de52781a5b56d10428569f5d
+iv_h2v=7fb843c710eb657831f29c86

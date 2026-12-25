@@ -1,0 +1,11 @@
+[package]
+name = "rdx-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+rust-version.workspace = true
+
+[dev-dependencies]
+serde_json = "1"

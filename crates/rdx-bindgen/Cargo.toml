@@ -1,0 +1,14 @@
+[package]
+name = "rdx-bindgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# UniFFI's own generator, built from the version `Cargo.lock` pins, so the generated Swift
+# and the scaffolding in the core come from one version. Without the default features: they
+# pull a crate that needs a newer Rust than the workspace's.
+[dependencies]
+uniffi = { version = "=0.32.2", default-features = false, features = ["cli"] }

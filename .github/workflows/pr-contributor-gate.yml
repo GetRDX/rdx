@@ -1,0 +1,186 @@
+name: PR Contributor Gate
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  allowlist:
+    name: Verify contributor allowlist
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enforce default-branch contributor allowlist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import urllib.parse
+
+          ALLOWLIST_PATH = ".github/allowed-contributors.json"
+          LOGIN_RE = re.compile(r"^(?!.*--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+          REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$")
+          BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+          PR_NUM_RE = re.compile(r"^[1-9][0-9]*$")
+
+          NOT_ALLOWED_COMMENT = (
+              "Thanks for your interest in RDX!\n\n"
+              "Pull requests on `getrdx/rdx` are currently limited to allowlisted contributors. "
+              "This pull request has been closed automatically.\n\n"
+              "If you would like to contribute, please open a **Contributor Access Request** issue "
+              "using the issue template (`.github/ISSUE_TEMPLATE/contributor_access.md`) or start a "
+              "discussion in Issues first, and a maintainer will review your request."
+          )
+
+          CONFIG_ERROR_COMMENT = (
+              "This pull request was closed automatically because the contributor allowlist "
+              "could not be verified on the default branch (fail-closed policy). "
+              "A maintainer will review the repository configuration."
+          )
+
+
+          def is_valid_repo(repo):
+              parts = repo.split("/")
+              if len(parts) != 2:
+                  return False
+              owner, name = parts
+              if not LOGIN_RE.fullmatch(owner):
+                  return False
+              if not REPO_NAME_RE.fullmatch(name):
+                  return False
+              if ".." in name or name in (".", ".."):
+                  return False
+              return True
+
+
+          def is_valid_branch(default_branch):
+              if not BRANCH_RE.fullmatch(default_branch):
+                  return False
+              if default_branch.startswith(("-", "/", ".")) or default_branch.endswith(("/", ".")):
+                  return False
+              if ".." in default_branch or "//" in default_branch:
+                  return False
+              if any(segment in ("", ".", "..") for segment in default_branch.split("/")):
+                  return False
+              return True
+
+
+          def parse_allowlist(raw_text):
+              if not isinstance(raw_text, str) or not raw_text.strip():
+                  raise ValueError("allowlist is empty")
+              try:
+                  data = json.loads(raw_text)
+              except json.JSONDecodeError as exc:
+                  raise ValueError("allowlist is not valid JSON") from exc
+              if not isinstance(data, list) or len(data) == 0:
+                  raise ValueError("allowlist must be a non-empty JSON array")
+              allowed = set()
+              for entry in data:
+                  if not isinstance(entry, str) or not LOGIN_RE.fullmatch(entry):
+                      raise ValueError("allowlist contains invalid contributor login")
+                  allowed.add(entry.lower())
+              return frozenset(allowed)
+
+
+          def decide(author, raw_allowlist):
+              if raw_allowlist is None:
+                  return False, "allowlist_error"
+              try:
+                  allowed = parse_allowlist(raw_allowlist)
+              except ValueError:
+                  return False, "allowlist_error"
+              if not isinstance(author, str) or not LOGIN_RE.fullmatch(author):
+                  return False, "not_allowed"
+              if author.lower() in allowed:
+                  return True, "allowed"
+              return False, "not_allowed"
+
+
+          def fetch_allowlist(repo, default_branch):
+              ref = urllib.parse.quote(default_branch, safe="")
+              endpoint = f"repos/{repo}/contents/{ALLOWLIST_PATH}?ref={ref}"
+              result = subprocess.run(
+                  ["gh", "api", "-H", "Accept: application/vnd.github.raw+json", endpoint],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if result.returncode != 0:
+                  return None
+              return result.stdout
+
+
+          def comment_and_close(repo, pr_number, body):
+              comment_proc = subprocess.run(
+                  ["gh", "pr", "comment", pr_number, "--repo", repo, "--body", body],
+                  check=False,
+              )
+              if comment_proc.returncode != 0:
+                  print(
+                      f"::error::Failed to post pull request notice (exit {comment_proc.returncode}); continuing to close pull request.",
+                      file=sys.stderr,
+                  )
+              close_proc = subprocess.run(
+                  ["gh", "pr", "close", pr_number, "--repo", repo],
+                  check=False,
+              )
+              if close_proc.returncode != 0:
+                  print(
+                      f"::error::Failed to close pull request (exit {close_proc.returncode}).",
+                      file=sys.stderr,
+                  )
+              return comment_proc.returncode == 0 and close_proc.returncode == 0
+
+
+          def main():
+              repo = os.environ.get("REPO", "")
+              default_branch = os.environ.get("DEFAULT_BRANCH", "")
+              pr_number = os.environ.get("PR_NUMBER", "")
+              author = os.environ.get("PR_AUTHOR", "")
+
+              if not is_valid_repo(repo):
+                  print("::error::Invalid REPO environment value.", file=sys.stderr)
+                  return 1
+              if not is_valid_branch(default_branch):
+                  print("::error::Invalid DEFAULT_BRANCH environment value.", file=sys.stderr)
+                  return 1
+              if not PR_NUM_RE.fullmatch(pr_number):
+                  print("::error::Invalid PR_NUMBER environment value.", file=sys.stderr)
+                  return 1
+
+              raw_allowlist = fetch_allowlist(repo, default_branch)
+              allowed, reason = decide(author, raw_allowlist)
+              if allowed:
+                  print("Contributor is allowlisted; keeping pull request open.")
+                  return 0
+
+              if reason == "allowlist_error":
+                  print(
+                      "::error::Failed closed: .github/allowed-contributors.json is missing, empty, or malformed on the default branch.",
+                      file=sys.stderr,
+                  )
+                  comment_and_close(repo, pr_number, CONFIG_ERROR_COMMENT)
+                  return 1
+
+              print("Contributor is not on the allowlist; posting notice and closing pull request.")
+              if not comment_and_close(repo, pr_number, NOT_ALLOWED_COMMENT):
+                  return 1
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY

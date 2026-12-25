@@ -1,0 +1,52 @@
+[workspace]
+members = ["crates/rdx-x11", "crates/rdx-app-chrome", "crates/rdx-wayland", "crates/rdx-linux-sound", "crates/rdx-control", "crates/rdx-direct-audio", "crates/rdx-direct-media", "crates/rdx-datagram", "crates/rdx-clipboard", "crates/rdx", "crates/rdx-ops", "crates/rdx-account", "crates/rdx-agent", "crates/rdx-app", "crates/rdx-app-windows", "crates/rdx-app-linux", "crates/rdx-bindgen", "crates/rdx-client-owner", "crates/rdx-devices", "crates/rdx-guest", "crates/rdx-guest-link", "crates/rdx-guest-page", "crates/rdx-host", "crates/rdx-input", "crates/rdx-input-target", "crates/rdx-protocol", "crates/rdx-session", "crates/rdx-term", "crates/rdx-viewer-core", "crates/rdx-win-desktop", "crates/rdx-words", "crates/rdx-windows-lifetime", "crates/rdx-windows-task", "crates/rdx-update-sign", "crates/rdx-vaapi", "crates/rdx-openh264"]
+# The GPUI interface keeps its own Cargo workspace (apps/interface/Cargo.toml).
+# vendor/ holds patched crates.io crates, which are dependencies, never members
+# (vendor/README.md).
+exclude = ["apps/interface", "vendor"]
+
+resolver = "2"
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/getrdx/rdx"
+
+# `rdx mcp` encodes every screenshot and decodes every picture in these crates. Unoptimised,
+# a development build spent hundreds of milliseconds a screenshot in them, so they are built
+# optimised in the dev profile too. Only these dependencies: the workspace's own crates stay
+# unoptimised for debugging, and release builds are unchanged.
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.simd-adler32]
+opt-level = 3
+
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
+
+[profile.dev.package.openh264]
+opt-level = 3
+
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+
+# The LAN pairing exchange runs an Argon2id (64 MiB, 3 passes) under a 15 s deadline. Unoptimised
+# it takes over a second a hash, so a loaded machine ran past the deadline.
+[profile.dev.package.argon2]
+opt-level = 3
+
+# LAN pairing's OPAQUE crates without elliptic-curve, so no crypto-bigint 0.5 (RUSTSEC-2026-0387) is in the graph,
+# and `sctp-proto` tuned for WAN WebRTC DataChannel video streaming (vendor/README.md).
+[patch.crates-io]
+opaque-ke = { path = "vendor/opaque-ke" }
+voprf = { path = "vendor/voprf" }
+sctp-proto = { path = "vendor/sctp-proto" }

@@ -1,0 +1,13 @@
+{
+  "name": "@getrdx/rdx",
+  "version": "0.2.0-preview.0",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "bin": { "rdx": "bin/rdx.mjs" },
+  "files": ["bin/rdx.mjs", "native-manifest.json"],
+  "optionalDependencies": {
+    "@getrdx/rdx-darwin-arm64": "0.2.0-preview.0"
+  }
+}

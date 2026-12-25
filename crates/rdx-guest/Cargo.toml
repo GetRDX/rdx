@@ -1,0 +1,30 @@
+[package]
+name = "rdx-guest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# Opens no socket, and does not call the Tailscale rule or the LAN pairing store.
+[dependencies]
+# The datagram lane's packet core, on its RustCrypto backend (the default), which builds for wasm32.
+rdx-datagram = { path = "../rdx-datagram" }
+rdx-input = { path = "../rdx-input" }
+rdx-protocol = { path = "../rdx-protocol" }
+rdx-words = { path = "../rdx-words" }
+# The datagram lane's X25519, the one snow already links.
+curve25519-dalek = "4.1.3"
+getrandom = "0.2"
+hkdf = "0.12"
+# Web Connect's connection password, with the LAN pairing's suite (vendored, see vendor/README.md).
+opaque-ke = { version = "=4.0.1", default-features = false, features = ["argon2", "std", "ristretto255"] }
+rand08 = { package = "rand", version = "=0.8.8" }
+sha2 = "0.10"
+# RustCrypto resolver only. Does not enable ring-resolver or libsodium-resolver.
+snow = { version = "0.9.7", default-features = false, features = ["default-resolver"] }
+zeroize = "=1.9.0"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }

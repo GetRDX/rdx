@@ -1,0 +1,43 @@
+[package]
+name = "rdx-win-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+test-input = []
+
+[dependencies]
+flate2 = "=1.1.10"
+rdx-input = { path = "../rdx-input" }
+
+[build-dependencies]
+cc = "1"
+
+# The feature list for the Windows Direct host (step 5) is fixed here, in one place, so no later unit
+# edits it. windows-sys has functions, structs and constants but no COM interface calls, so the
+# loopback capture of unit 8a keeps its WASAPI calls in C++ and may use these for what its Rust
+# wrapper needs: the activation parameters, the format and buffer flags, event handles and the QPC.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
+
+[[example]]
+name = "windows-desktop-smoke"
+required-features = ["test-input"]
+
+[[example]]
+name = "windows-public-input-smoke"
+required-features = ["test-input"]

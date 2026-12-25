@@ -1,0 +1,120 @@
+{
+ "schema_version": 1,
+ "kind": "latency_suite",
+ "label": "g1",
+ "started_at": "2026-10-01T06:09:45+00:00",
+ "runs": [
+  {
+   "key": "fault/drop_all",
+   "label": "g1-f-drop",
+   "input": "key",
+   "pattern": "solid",
+   "trials": 2,
+   "exit": 0,
+   "report": "../latency-results/g1/2026-10-01T060948+0000-g1-f-drop.json",
+   "summary": {
+    "done": "completed",
+    "dm_fallback": [
+     {
+      "fault_onset_ms": 5000.0,
+      "terminal_ms": 5622.0,
+      "failed_ms": 5624.0,
+      "webrtc_frame_ms": 5712.0,
+      "clock_error_ms": 0.3,
+      "detection_ms": 622.0
+     }
+    ]
+   },
+   "dm_fault": {
+    "kind": "drop_all",
+    "after_ms": 5000,
+    "param": null,
+    "value": "drop_all:5000"
+   }
+  },
+  {
+   "key": "fault/drop_ratio",
+   "label": "g1-f-ratio",
+   "input": "key",
+   "pattern": "busy",
+   "trials": 2,
+   "exit": 0,
+   "report": "../latency-results/g1/2026-10-01T060948+0000-g1-f-ratio.json",
+   "summary": {
+    "done": "completed",
+    "dm_fallback": [
+     {
+      "fault_onset_ms": 5000.0,
+      "terminal_ms": 5271.0,
+      "failed_ms": 5273.0,
+      "webrtc_frame_ms": 5361.0,
+      "clock_error_ms": 0.3,
+      "detection_ms": 271.0
+     }
+    ]
+   },
+   "dm_fault": {
+    "kind": "drop_ratio",
+    "after_ms": 5000,
+    "param": 40,
+    "value": "drop_ratio:5000:40"
+   }
+  },
+  {
+   "key": "fault/size_ceiling",
+   "label": "g1-f-size",
+   "input": "key",
+   "pattern": "solid",
+   "trials": 2,
+   "exit": 0,
+   "report": "../latency-results/g1/2026-10-01T060948+0000-g1-f-size.json",
+   "summary": {
+    "done": "completed",
+    "dm_fallback": [
+     {
+      "fault_onset_ms": 5000.0,
+      "terminal_ms": 5616.0,
+      "failed_ms": 5618.0,
+      "webrtc_frame_ms": 5706.0,
+      "clock_error_ms": 0.3,
+      "detection_ms": 616.0
+     }
+    ]
+   },
+   "dm_fault": {
+    "kind": "size_ceiling",
+    "after_ms": 5000,
+    "param": 1000,
+    "value": "size_ceiling:5000:1000"
+   }
+  },
+  {
+   "key": "fault/decode_error",
+   "label": "g1-f-decode",
+   "input": "key",
+   "pattern": "busy",
+   "trials": 2,
+   "exit": 0,
+   "report": "../latency-results/g1/2026-10-01T060948+0000-g1-f-decode.json",
+   "summary": {
+    "done": "completed",
+    "dm_fallback": [
+     {
+      "fault_onset_ms": 5000.0,
+      "terminal_ms": 5314.0,
+      "failed_ms": 5316.0,
+      "webrtc_frame_ms": 5404.0,
+      "clock_error_ms": 0.3,
+      "detection_ms": 314.0
+     }
+    ]
+   },
+   "dm_fault": {
+    "kind": "decode_error",
+    "after_ms": 5000,
+    "param": null,
+    "value": "decode_error:5000"
+   }
+  }
+ ]
+}

@@ -1,0 +1,18 @@
+[package]
+name = "rdx-vaapi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# H.264 through VA-API on Linux (docs/linux-vaapi.md). libva is opened at run time with dlopen,
+# never linked, and this crate ships no codec of its own: no openh264, x264, FFmpeg or GStreamer.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The test that the system's openh264 keeps to its QP cap reads its slices with this crate's
+# readers (src/h264/openh264_qp.rs).
+rdx-openh264 = { path = "../rdx-openh264" }

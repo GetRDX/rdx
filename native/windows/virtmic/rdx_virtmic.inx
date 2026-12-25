@@ -1,0 +1,67 @@
+;
+; Universal/DCH Windows 11 INX template for the RDX ACX Virtual Microphone Driver
+; Processed by WDK StampInf into an architecture-specific rdx_virtmic.inf.
+; Target hardware ID: ROOT\RDXVirtualMic
+; Validated with: infverif.exe /u rdx_virtmic.inf and infverif.exe /w rdx_virtmic.inf
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = rdx_virtmic.cat
+DriverVer   = 01/01/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir          = 13
+RDXVirtualMic_CopyFiles = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rdx_virtmic.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = RDXVirtualMic, NT$ARCH$.10.0...22000
+
+[RDXVirtualMic.NT$ARCH$.10.0...22000]
+%RDXVirtualMic.DeviceDesc% = RDXVirtualMic_Install, ROOT\RDXVirtualMic
+
+[RDXVirtualMic_Install.NT]
+Include   = ks.inf, wdmaudio.inf
+Needs     = KS.Registration, WDMAUDIO.Registration
+CopyFiles = RDXVirtualMic_CopyFiles
+AddReg    = RDXVirtualMic_AddReg
+
+[RDXVirtualMic_CopyFiles]
+rdx_virtmic.sys
+
+[RDXVirtualMic_AddReg]
+HKR,,FriendlyName,,%RDXVirtualMic.EndpointName%
+HKR,,SetupPreferredAudioDevices,0x00010001,0
+
+[RDXVirtualMic_Install.NT.Services]
+AddService = rdx_virtmic, 0x00000002, RDXVirtualMic_Service_Inst
+
+[RDXVirtualMic_Service_Inst]
+DisplayName   = %RDXVirtualMic.SvcDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\rdx_virtmic.sys
+
+[RDXVirtualMic_Install.NT.Wdf]
+KmdfService = rdx_virtmic, RDXVirtualMic_WdfSect
+
+[RDXVirtualMic_WdfSect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+ManufacturerName           = "RDX"
+DiskName                   = "RDX Virtual Microphone Installation Disk"
+RDXVirtualMic.DeviceDesc   = "RDX Virtual Microphone"
+RDXVirtualMic.EndpointName = "RDX Microphone"
+RDXVirtualMic.SvcDesc      = "RDX Virtual Microphone ACX Driver"

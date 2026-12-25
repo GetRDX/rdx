@@ -1,0 +1,47 @@
+{
+  "artifacts": [
+    {
+      "app_name": "RDX Host.app",
+      "archive_sha256": "b37f347e07f6af238e19cecad1109511e5751549574f9b516e4ed477a1694dc0",
+      "codesign_requirement": "=identifier \"dev.panicisreal.rdx.host.release\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"ABCDE12345\"",
+      "component": "host",
+      "component_architecture": "aarch64",
+      "compressed_bytes": 287,
+      "control_protocol": 4,
+      "max_depth": 64,
+      "max_entries": 8,
+      "max_expanded_bytes": 10240,
+      "max_file_bytes": 1073741824,
+      "max_path_bytes": 1024,
+      "media_abi": 6,
+      "rust_target": "aarch64-apple-darwin",
+      "session_protocol": 4,
+      "team_identifier": "ABCDE12345",
+      "tree_sha256": "5377e9ba72e1b8dc9e722adf787e49aa5a1f009afcf5c108d8fede029b21d721",
+      "url": "https://dl.example.com/components/archive-b37f347e07f6af238e19cecad1109511e5751549574f9b516e4ed477a1694dc0.tar.gz"
+    },
+    {
+      "app_name": "RDX.app",
+      "archive_sha256": "34631c7252dc8b0d02ceb00cafbbed7901afa296c51e7b5dd759f7f3f5863357",
+      "codesign_requirement": "=identifier \"dev.panicisreal.rdx.app.release\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"ABCDE12345\"",
+      "component": "app",
+      "component_architecture": "aarch64",
+      "compressed_bytes": 280,
+      "control_protocol": 5,
+      "direct_version": 2,
+      "max_depth": 64,
+      "max_entries": 8,
+      "max_expanded_bytes": 10240,
+      "max_file_bytes": 1073741824,
+      "max_path_bytes": 1024,
+      "owner_wire": 2,
+      "rust_target": "aarch64-apple-darwin",
+      "session_protocol": 4,
+      "team_identifier": "ABCDE12345",
+      "tree_sha256": "7fdeb0907c041f357f8d1120f45b9947597a1ab40f46af6b092303d849f4ebba",
+      "url": "https://dl.example.com/components/archive-34631c7252dc8b0d02ceb00cafbbed7901afa296c51e7b5dd759f7f3f5863357.tar.gz"
+    }
+  ],
+  "channel": "release",
+  "schema_version": 1
+}

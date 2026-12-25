@@ -1,0 +1,14 @@
+{
+ "build_tools": [],
+ "console": {"state": "Active", "idle": "42"},
+ "logonui": false,
+ "c_free_gb": 3.1,
+ "same_user": true,
+ "persistent_direct_media": {"user": null, "machine": null},
+ "firewall_shielded": false,
+ "firewall": [
+  {"component": "rdx-host-development-win32-x64-abababababababababababababababababababababababababababababababab", "protocol": "TCP", "local_port": "49379", "action": "Allow", "profile": "Private", "enabled": true, "direction": "Inbound", "scoped": false},
+  {"component": "rdx-host-development-win32-x64-abababababababababababababababababababababababababababababababab", "protocol": "UDP", "local_port": "49379", "action": "Allow", "profile": "Private", "enabled": true, "direction": "Inbound", "scoped": false},
+  {"component": "other", "protocol": "TCP", "local_port": "Any", "action": "Allow", "profile": "Any", "enabled": true, "direction": "Inbound", "scoped": false}
+ ]
+}

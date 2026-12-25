@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "hold_limit": 16,
+  "hold_at_most_ms": 1000,
+  "cases": [
+    { "host": "macos", "held": [227], "key": 6, "chord": "copy" },
+    { "host": "macos", "held": [231], "key": 27, "chord": "cut" },
+    { "host": "macos", "held": [227], "key": 25, "chord": "paste" },
+    { "host": "macos", "held": [227, 25], "key": 25, "chord": "paste" },
+    { "host": "macos", "held": [225, 227], "key": 25, "chord": "paste" },
+    { "host": "macos", "held": [227, 4], "key": 6, "chord": "copy" },
+    { "host": "macos", "held": [224], "key": 6, "chord": null },
+    { "host": "macos", "held": [228], "key": 25, "chord": null },
+    { "host": "macos", "held": [226, 227], "key": 25, "chord": null },
+    { "host": "macos", "held": [224, 227], "key": 6, "chord": null },
+    { "host": "macos", "held": [227], "key": 4, "chord": null },
+    { "host": "macos", "held": [], "key": 25, "chord": null },
+    { "host": "windows", "held": [224], "key": 6, "chord": "copy" },
+    { "host": "windows", "held": [228], "key": 25, "chord": "paste" },
+    { "host": "windows", "held": [224, 229], "key": 27, "chord": "cut" },
+    { "host": "windows", "held": [227], "key": 6, "chord": null },
+    { "host": "windows", "held": [224, 230], "key": 25, "chord": null },
+    { "host": "windows", "held": [224], "key": 4, "chord": null },
+    { "host": "linux", "held": [224, 225], "key": 6, "chord": "copy" },
+    { "host": "linux", "held": [228], "key": 27, "chord": "cut" },
+    { "host": "linux", "held": [231], "key": 25, "chord": null },
+    { "host": null, "held": [224], "key": 6, "chord": null },
+    { "host": null, "held": [227], "key": 25, "chord": null }
+  ]
+}

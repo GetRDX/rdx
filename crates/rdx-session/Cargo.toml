@@ -1,0 +1,76 @@
+[package]
+name = "rdx-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+rust-version.workspace = true
+
+[features]
+default = []
+# Non-listening, non-admitting host config, status readers, maintenance files, and offline LAN
+# store administration (`lan::hosting`, `lan::pairings`). Keeps its files in the installed
+# location, so this turns `installed-paths` on. The viewer core builds without it.
+host-config = ["installed-paths"]
+# What only a running host needs: the listeners, `TailnetListener`, endpoint rebinding, host
+# admission, runtime report/ledger writers, and LAN host enrollment.
+host = ["host-config"]
+# The uses of `rdx_control::installed_lan_root` and `account_home`, and so the only thing that
+# needs `rdx-control`. The viewer core is handed its store root and builds without it.
+installed-paths = ["dep:rdx-control"]
+experimental-lan = ["dep:rustls", "dep:ring", "dep:tokio-rustls", "dep:opaque-ke", "dep:rand08", "dep:zeroize", "dep:libc", "dep:zbus", "dep:futures-util"]
+
+[dependencies]
+libc = { version = "0.2", optional = true }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"], optional = true }
+ring = { version = "=0.17.14", optional = true }
+tokio-rustls = { version = "=0.26.5", default-features = false, features = ["ring"], optional = true }
+opaque-ke = { version = "=4.0.1", default-features = false, features = ["argon2", "std", "ristretto255"], optional = true }
+rand08 = { package = "rand", version = "=0.8.8", optional = true }
+# The binding of a Direct attempt is a hash in every build, also one without LAN.
+sha2 = "=0.10.9"
+zeroize = { version = "=1.9.0", optional = true }
+rdx-control = { path = "../rdx-control", optional = true }
+rdx-protocol = { path = "../rdx-protocol" }
+# The quality kinds a `control` signal carries. It has no dependencies of its own.
+rdx-input = { path = "../rdx-input" }
+base64 = "=0.22.1"
+# The response head of the local Tailscale API. It has no dependencies of its own.
+httparse = "=1.10.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["net", "io-util", "process", "time", "rt", "macros", "sync"] }
+getrandom = "0.2"
+socket2 = "0.6"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+# The tests run both ends of every exchange, so this crate's own tests and examples are always
+# built with the host's parts, whichever features the command names. What a build without
+# them holds is checked by building the library alone.
+rdx-session = { path = ".", features = ["host"] }
+
+[[example]]
+name = "lan_discovery"
+required-features = ["experimental-lan"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The `tailscale` lookup compares file owners with this account in every build, also without LAN.
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The `tailscale` lookup compares file owners with this account in every build, also without LAN.
+libc = "0.2"
+zbus = { version = "=5.19.0", default-features = false, features = ["tokio"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Each question to `tailscale.exe` starts it without a console window.
+rdx-windows-lifetime = { path = "../rdx-windows-lifetime" }
+# The `tailscale.exe` lookup reads who may change a file in every build, also without LAN.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_NetworkManagement_Dns", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_UI_Shell"] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+# A test asks whether the program a Tailscale question started has a console window.
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }

@@ -1,0 +1,18 @@
+[package]
+name = "rdx-update-sign"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# The publisher's tool: it makes the Ed25519 key a channel's `rdx update` manifests are signed
+# with, and signs them (scripts/publish_dev_build.sh, scripts/publish_release.sh). Nothing that
+# ships links it; `rdx`'s tests use it to sign as the publisher does.
+[dependencies]
+ring = "=0.17.14"
+zeroize = "=1.9.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

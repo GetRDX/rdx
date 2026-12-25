@@ -1,0 +1,75 @@
+[package]
+name = "rdx-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+# The macOS app links this crate, and the core inside it, as one static library
+# (`apps/macos/Package.swift`); the Windows shell uses it as a Rust library.
+crate-type = ["lib", "staticlib"]
+
+[features]
+default = []
+# The generated Swift bindings: the core's facade, and what this crate adds to it. Only the
+# macOS app's build turns it on (and enables `rdx-ops/in-app` for the Swift shell); the Windows
+# and Linux shells and GPUI interface enable `rdx-ops/in-app` directly so `rdx-agent` (linked
+# into standalone `rdx --features agent-mcp`) never pulls `in-app` into the standalone CLI.
+bindings = ["dep:uniffi", "rdx-viewer-core/bindings", "rdx-ops/in-app"]
+# The core's latency probe, session journal and fault injection. The core's build script
+# refuses it on any channel but development, and it needs a unix target.
+development = ["rdx-viewer-core/development"]
+# The headed agent (`owner::agent`): a development terminal drives a window the owner opened.
+# The owner refuses it on any channel but development.
+agent-mcp = ["rdx-client-owner/agent-mcp", "rdx-control/agent-mcp"]
+
+[build-dependencies]
+# The macOS network path shim, `native/network_path.c`.
+cc = "1"
+
+[dependencies]
+rdx-client-owner = { path = "../rdx-client-owner" }
+# The OS clipboard workers behind the core's `PlatformClipboard`.
+rdx-clipboard = { path = "../rdx-clipboard" }
+# Where the installed pairing store and the owner's runtime directory are, and the owner's
+# wire. The core itself never depends on it.
+rdx-control = { path = "../rdx-control" }
+rdx-devices = { path = "../rdx-devices" }
+rdx-input = { path = "../rdx-input" }
+# Never with `host`: the app joins hosts and is none.
+rdx-session = { path = "../rdx-session", features = ["experimental-lan", "installed-paths"] }
+rdx-viewer-core = { path = "../rdx-viewer-core" }
+rdx-words = { path = "../rdx-words" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "io-util"] }
+# The `bindings` feature only.
+uniffi = { version = "=0.32.2", default-features = false, optional = true }
+zeroize = "=1.9.0"
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+# Operational layer (repair_app). Never enables `rdx-session/host`, and never turns on
+# `rdx-ops/in-app` unconditionally (only `bindings` turns it on here; Windows/Linux shells and
+# `apps/interface` enable `rdx-ops/in-app` directly).
+rdx-ops = { path = "../rdx-ops" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# The owner's tests run a host end in process, so they build the session crate with its host
+# parts. A dev-dependency turns them on for test builds only: the library is still built
+# without them, which the gate's `app-no-host` step holds.
+rdx-session = { path = "../rdx-session", features = ["experimental-lan", "host"] }
+# The runner's tests drive the owner's side on a runtime of several threads, as a shell's
+# thread calls in from outside it.
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[target.'cfg(windows)'.dependencies]
+# This computer's interfaces, clipboard format metadata, the identity of the file the app
+# runs from, the foreground a launch hands the running app, and the start of the interface
+# (`interface_launch`, which calls `CreateProcessW` itself so that it inherits no handle).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }

@@ -1,0 +1,307 @@
+[
+  {
+    "name": "IPv4 literal",
+    "target": {
+      "kind": "literal",
+      "address": "{v4}:49379"
+    },
+    "valid": true
+  },
+  {
+    "name": "IPv6 literal",
+    "target": {
+      "kind": "literal",
+      "address": "[{v6}::1]:49379"
+    },
+    "valid": true
+  },
+  {
+    "name": "selected dual stack",
+    "target": {
+      "kind": "selected",
+      "endpoints": [
+        "{v4}:49379",
+        "[{v6}::1]:49379"
+      ],
+      "node": "synthetic_node"
+    },
+    "valid": true
+  },
+  {
+    "name": "selected IPv6 only",
+    "target": {
+      "kind": "selected",
+      "endpoints": [
+        "[{v6}::1]:49379"
+      ],
+      "node": "synthetic_node"
+    },
+    "valid": true
+  },
+  {
+    "name": "eight endpoints",
+    "target": {
+      "kind": "selected",
+      "endpoints": [
+        "[{v6}::1]:49379",
+        "[{v6}::2]:49379",
+        "[{v6}::3]:49379",
+        "[{v6}::4]:49379",
+        "[{v6}::5]:49379",
+        "[{v6}::6]:49379",
+        "[{v6}::7]:49379",
+        "[{v6}::8]:49379"
+      ],
+      "node": "synthetic_node"
+    },
+    "valid": true
+  },
+  {
+    "name": "bare IPv6",
+    "target": {
+      "kind": "literal",
+      "address": "{v6}::1:49379"
+    },
+    "valid": false
+  },
+  {
+    "name": "IPv6 zone",
+    "target": {
+      "kind": "literal",
+      "address": "[{v6}::1%1]:49379"
+    },
+    "valid": false
+  },
+  {
+    "name": "IPv6 zone zero",
+    "target": {
+      "kind": "literal",
+      "address": "[{v6}::1%0]:49379"
+    },
+    "valid": false
+  },
+  {
+    "name": "expanded IPv6",
+    "target": {
+      "kind": "literal",
+      "address": "[{v6}:0:0:0:0:1]:49379"
+    },
+    "valid": false
+  },
+  {
+    "name": "uppercase IPv6",
+    "target": {
+      "kind": "literal",
+      "address": "[{v6upper}::1]:49379"
+    },
+    "valid": false
+  },
+  {
+    "name": "wrong port",
+    "target": {
+      "kind": "literal",
+      "address": "{v4}:49380"
+    },
+    "valid": false
+  },
+  {
+    "name": "port zero padding",
+    "target": {
+      "kind": "literal",
+      "address": "{v4}:049379"
+    },
+    "valid": false
+  },
+  {
+    "name": "hostname",
+    "target": {
+      "kind": "literal",
+      "address": "synthetic.example.ts.net:49379"
+    },
+    "valid": false
+  },
+  {
+    "name": "URL",
+    "target": {
+      "kind": "literal",
+      "address": "http://{v4}:49379"
+    },
+    "valid": false
+  },
+  {
+    "name": "outside IPv4 range",
+    "target": {
+      "kind": "literal",
+      "address": "192.0.2.1:49379"
+    },
+    "valid": false
+  },
+  {
+    "name": "outside IPv6 range",
+    "target": {
+      "kind": "literal",
+      "address": "[2001:db8::1]:49379"
+    },
+    "valid": false
+  },
+  {
+    "name": "raw name",
+    "target": "synthetic",
+    "valid": false
+  },
+  {
+    "name": "old string target",
+    "target": "{v4}:49379",
+    "valid": false
+  },
+  {
+    "name": "empty endpoints",
+    "target": {
+      "kind": "selected",
+      "endpoints": [],
+      "node": "synthetic_node"
+    },
+    "valid": false
+  },
+  {
+    "name": "nine endpoints",
+    "target": {
+      "kind": "selected",
+      "endpoints": [
+        "[{v6}::1]:49379",
+        "[{v6}::2]:49379",
+        "[{v6}::3]:49379",
+        "[{v6}::4]:49379",
+        "[{v6}::5]:49379",
+        "[{v6}::6]:49379",
+        "[{v6}::7]:49379",
+        "[{v6}::8]:49379",
+        "[{v6}::9]:49379"
+      ],
+      "node": "synthetic_node"
+    },
+    "valid": false
+  },
+  {
+    "name": "duplicate endpoints",
+    "target": {
+      "kind": "selected",
+      "endpoints": [
+        "{v4}:49379",
+        "{v4}:49379"
+      ],
+      "node": "synthetic_node"
+    },
+    "valid": false
+  },
+  {
+    "name": "IPv6 before IPv4",
+    "target": {
+      "kind": "selected",
+      "endpoints": [
+        "[{v6}::1]:49379",
+        "{v4}:49379"
+      ],
+      "node": "synthetic_node"
+    },
+    "valid": false
+  },
+  {
+    "name": "invalid later endpoint",
+    "target": {
+      "kind": "selected",
+      "endpoints": [
+        "{v4}:49379",
+        "192.0.2.1:49379"
+      ],
+      "node": "synthetic_node"
+    },
+    "valid": false
+  },
+  {
+    "name": "empty node",
+    "target": {
+      "kind": "selected",
+      "endpoints": [
+        "{v4}:49379"
+      ],
+      "node": ""
+    },
+    "valid": false
+  },
+  {
+    "name": "oversized node",
+    "target": {
+      "kind": "selected",
+      "endpoints": [
+        "{v4}:49379"
+      ],
+      "node": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+    },
+    "valid": false
+  },
+  {
+    "name": "node whitespace",
+    "target": {
+      "kind": "selected",
+      "endpoints": [
+        "{v4}:49379"
+      ],
+      "node": "synthetic node"
+    },
+    "valid": false
+  },
+  {
+    "name": "nonascii node",
+    "target": {
+      "kind": "selected",
+      "endpoints": [
+        "{v4}:49379"
+      ],
+      "node": "synth\u00e9tique"
+    },
+    "valid": false
+  },
+  {
+    "name": "node control",
+    "target": {
+      "kind": "selected",
+      "endpoints": [
+        "{v4}:49379"
+      ],
+      "node": "synthetic\nnode"
+    },
+    "valid": false
+  },
+  {
+    "name": "unknown literal field",
+    "target": {
+      "kind": "literal",
+      "address": "{v4}:49379",
+      "node": "synthetic"
+    },
+    "valid": false
+  },
+  {
+    "name": "unknown selected field",
+    "target": {
+      "kind": "selected",
+      "endpoints": [
+        "{v4}:49379"
+      ],
+      "node": "synthetic_node",
+      "address": "{v4}:49379"
+    },
+    "valid": false
+  },
+  {
+    "name": "missing selected node",
+    "target": {
+      "kind": "selected",
+      "endpoints": [
+        "{v4}:49379"
+      ]
+    },
+    "valid": false
+  }
+]

@@ -1,0 +1,13 @@
+[package]
+name = "rdx-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# The invitation's code and its text are cleared when dropped.
+zeroize = "=1.9.0"

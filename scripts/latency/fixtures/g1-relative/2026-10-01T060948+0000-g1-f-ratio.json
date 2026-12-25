@@ -1,0 +1,35 @@
+{
+ "schema_version": 1,
+ "label": "g1-f-ratio",
+ "input": "key",
+ "pattern": "busy",
+ "events": [
+  {
+   "kind": "armed",
+   "native_presenter": "direct_media"
+  },
+  {
+   "kind": "trial",
+   "index": 1,
+   "outcome": "ok"
+  },
+  {
+   "kind": "dm_fallback",
+   "fault_onset_ms": 5000.0,
+   "terminal_ms": 5271.0,
+   "failed_ms": 5273.0,
+   "webrtc_frame_ms": 5361.0,
+   "clock_error_ms": 0.3
+  },
+  {
+   "kind": "trial",
+   "index": 2,
+   "outcome": "ok"
+  },
+  {
+   "kind": "done",
+   "reason": "completed",
+   "trials": 2
+  }
+ ]
+}

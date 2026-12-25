@@ -1,0 +1,9 @@
+// The generator's own module map for `rdx_appFFI`, with the header named by its place in the
+// repository's build output (`scripts/app_bindings.py` writes it there).
+module rdx_appFFI {
+    header "../../../../target/bindings/swift/rdx_appFFI.h"
+    export *
+    use "Darwin"
+    use "_Builtin_stdbool"
+    use "_Builtin_stdint"
+}

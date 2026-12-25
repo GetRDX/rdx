@@ -1,0 +1,22 @@
+{
+  "v": 1,
+  "answer": "account_devices",
+  "devices": [
+    {
+      "id": "0a1b2c3d",
+      "name": "rdx on macOS",
+      "signed_in": "2 days ago",
+      "last_active": "just now",
+      "ip": "192.0.2.10",
+      "is_current": true
+    },
+    {
+      "id": "9f8e7d6c",
+      "name": "Safari on iPhone",
+      "signed_in": "5 days ago",
+      "last_active": null,
+      "ip": null,
+      "is_current": false
+    }
+  ]
+}

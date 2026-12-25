@@ -1,0 +1,33 @@
+[package]
+name = "rdx-account"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# The RDX account this computer is signed in to, and the app plan that says whether app
+# streaming and agent control are this account's (`docs/app-plans.md`).
+[dependencies]
+# The key app plans are signed with is the guest plans' key, compiled into that crate.
+rdx-guest-link = { path = "../rdx-guest-link" }
+# Which addresses may carry a token: `https://`, or `http://` on a loopback IP address.
+rdx-control = { path = "../rdx-control" }
+# The session and the cached plan are small private files of the state directory.
+rdx-devices = { path = "../rdx-devices" }
+rdx-protocol = { path = "../rdx-protocol" }
+rdx-words = { path = "../rdx-words" }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+# The account service's calls, with the workspace's rustls, its `ring` provider and the
+# platform's verifier, as billing's calls are made.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-platform-verifier = "=0.7.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.53", features = ["rt", "time"] }
+zeroize = "=1.9.0"
+
+[dev-dependencies]
+rdx-devices = { path = "../rdx-devices", features = ["test-support"] }

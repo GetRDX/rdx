@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+import os, re, sys, time
+
+root = os.environ["STANDIN_ROOT"]
+mode = open(os.path.join(root, "mode"), encoding="utf-8").read().strip()
+socket = os.path.join(root, "default")
+
+
+def note(text):
+    with open(os.path.join(root, "log"), "a", encoding="utf-8") as handle:
+        handle.write(text + "\n")
+
+
+def fail(text):
+    note("fail " + text)
+    sys.stderr.write(text if text.endswith("\n") else text + "\n")
+    sys.exit(1)
+
+
+args = sys.argv[1:]
+note(" ".join(args))
+if args == ["-V"]:
+    print("tmux 3.6")
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "-f" and args[1] == "/dev/null":
+    args = args[2:]
+elif len(args) >= 4 and args[0] == "-S" and args[2] == "-f" and args[3] == "/dev/null":
+    args = args[4:]
+else:
+    fail("unexpected argv")
+
+if args[:3] == ["display-message", "-p", "#{socket_path}"]:
+    if mode == "fail-then-absent" and os.path.exists(os.path.join(root, "guarded")):
+        fail("no server running on /tmp/tmux-test/default")
+    print(socket)
+    sys.exit(0)
+if "show-options" in args:
+    print("A" * 43)
+    print("B" * 43)
+    sys.exit(0)
+if args[:2] == ["list-panes", "-a"]:
+    if mode == "block" and not os.path.exists(os.path.join(root, "released")):
+        open(os.path.join(root, "blocked"), "w").close()
+        release = os.path.join(root, "release")
+        deadline = time.time() + 15
+        while not os.path.exists(release):
+            if time.time() > deadline:
+                fail("list-panes was not released")
+            time.sleep(0.01)
+        open(os.path.join(root, "released"), "w").close()
+    print(
+        "STDIO_V2|$0|work|0|0|@0|0|shell|1|layout|0|0|%0|0||title|1|80|24|0|0|/tmp|sleep|7||sleep|0"
+    )
+    sys.exit(0)
+if args[:2] == ["if-shell", "-F"]:
+    if mode == "mismatch":
+        decoded = re.sub(
+            r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), args[4]
+        )
+        found = re.search(r"STDIO_SERVER_GUARD_MISMATCH_[A-Za-z0-9_-]+", decoded)
+        if not found:
+            fail("mismatch marker missing")
+        print(found.group(0))
+        sys.exit(0)
+    if mode == "fail-then-absent":
+        open(os.path.join(root, "guarded"), "w").close()
+        fail("server exited unexpectedly")
+    fail("if-shell in mode " + mode)
+fail("unhandled")

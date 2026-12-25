@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "answer": "account_plan",
+  "tier": "standard",
+  "lines": [],
+  "usage": {
+    "used_bytes": 12400000000,
+    "cap_bytes": 50000000000,
+    "fair_use": false,
+    "period_ends_at": 1794297600,
+    "passes": 3
+  },
+  "features": [
+    { "feature": "app_streaming", "unlocked": true },
+    { "feature": "guest_links", "unlocked": true }
+  ]
+}

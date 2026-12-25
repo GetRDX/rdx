@@ -1,0 +1,1 @@
+{"v":1,"answer":"access_list","rule":"older","devices":[{"name":"Den Phone","grant":"not_granted","refused_secs_ago":300},{"name":"Studio Laptop","grant":"not_granted","refused_secs_ago":null}],"unread":null,"refused_unreadable":false}

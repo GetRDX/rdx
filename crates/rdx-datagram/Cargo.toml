@@ -1,0 +1,22 @@
+[package]
+name = "rdx-datagram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+rust-version.workspace = true
+
+[features]
+# The default build holds no OS code and no `ring`, so it builds for wasm32-unknown-unknown as well as for every host.
+default = ["rustcrypto"]
+# ChaCha20-Poly1305 through `ring`, the backend RDX Direct seals its packets with.
+ring = ["dep:ring"]
+# ChaCha20-Poly1305 through RustCrypto's `chacha20poly1305`, which the guest page's wasm already links through `snow`.
+rustcrypto = ["dep:chacha20poly1305"]
+
+[dependencies]
+chacha20poly1305 = { version = "=0.10.1", default-features = false, optional = true }
+reed-solomon-simd = "=3.1.0"
+ring = { version = "=0.17.14", optional = true }
+zeroize = "=1.9.0"

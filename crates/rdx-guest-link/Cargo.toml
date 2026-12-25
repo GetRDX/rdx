@@ -1,0 +1,173 @@
+[package]
+name = "rdx-guest-link"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+x11 = ["dep:rdx-x11", "dep:rdx-input"]
+# The splice asks billing (`report-relay`) before it pairs a guest and reports what it copies.
+meter = ["dep:reqwest"]
+# The host reports its links to billing (`guest-links`) by their tickets, and asks which were
+# revoked.
+billing = ["dep:reqwest"]
+# The host's WebTransport client for the datagram lane (QUIC on quinn with rustls + ring), without
+# the splice's server-only certificate/parsing dependencies (`rcgen`, `rustls-webpki`, `time`).
+webtransport-client = [
+    "dep:quinn",
+    "dep:url",
+    "dep:web-transport-quinn",
+]
+# The splice's WebTransport endpoint of the guest datagram lane (docs/relay.md): QUIC on quinn,
+# with rustls and its `ring` provider, plus certificate verification and `--webtransport-self-signed`.
+webtransport = [
+    "webtransport-client",
+    "dep:rcgen",
+    "dep:rustls-webpki",
+    "dep:time",
+]
+# Browser Guest & Web Connect Direct P2P (issue #814 Phase 3B): pure-Rust sans-I/O WebRTC ICE +
+# DTLS + unreliable DataChannel (`str0m` + `dimpl`) backed by the workspace's `ring` + `rcgen`
+# crypto (zero OpenSSL, zero aws-lc-rs, zero crypto-bigint 0.5).
+webrtc-p2p = [
+    "dep:dimpl",
+    "dep:rcgen",
+    "dep:str0m",
+]
+
+# Admission stays in `rdx-guest::judge`.
+[dependencies]
+rdx-guest = { path = "../rdx-guest" }
+rdx-input = { path = "../rdx-input" }
+# The local control connection a host is asked for a link on (`control`), and its words.
+rdx-control = { path = "../rdx-control" }
+rdx-protocol = { path = "../rdx-protocol" }
+rdx-words = { path = "../rdx-words" }
+# A link's usage ticket and a splice's pipe name are base64url, as billing reads them.
+base64 = "=0.22.1"
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.2"
+# The guest's pictures, fitted and compressed on the desktop thread.
+jpeg-encoder = "=0.7.1"
+# The version of the page the splice serves is a SHA-256 of its files; the tests also sign the
+# untrusted `wss` splice's self-signed certificate with P-256, as Windows can judge.
+ring = "=0.17.14"
+# A `wss` splice: the workspace's rustls and its `ring` provider, with the operating system's
+# trust store through the verifier reqwest already uses.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-platform-verifier = "=0.7.0"
+# Billing's HTTP calls, with the `rustls` above and its `ring` provider handed in, never a
+# provider of reqwest's own choosing.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"], optional = true }
+# The relay's text messages of the datagram lane (`lane`), read with a duplicate key refused. Both
+# are already in every graph that links this crate, through `rdx-control`.
+serde = "1"
+serde_json = "1"
+# Tunes UDP socket send/receive buffers for direct P2P lanes without unsafe code.
+socket2 = "0.6"
+tokio = { version = "1.53", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "=0.26.5", default-features = false, features = ["ring"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+zeroize = "=1.9.0"
+# Zero-copy relay forwarding buffers (`Out::Binary(Bytes)` and datagram lanes).
+bytes = "=1.12.1"
+# The WebTransport endpoint (feature `webtransport`), at the versions G1's bench ran (#783).
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
+# The rig's self-signed certificate: ECDSA P-256, valid for 13 days.
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"], optional = true }
+# Whether `--webtransport-url` names a name the certificate covers.
+rustls-webpki = { version = "=0.103.16", default-features = false, features = ["alloc"], optional = true }
+time = { version = "=0.3.55", default-features = false, features = ["std"], optional = true }
+url = { version = "=2.5.9", optional = true }
+web-transport-quinn = { version = "=0.13.6", default-features = false, features = ["ring"], optional = true }
+# Sans-IO WebRTC DataChannel stack for browser direct P2P (`webrtc-p2p`), using our own `ring`
+# CryptoProvider so no OpenSSL / aws-lc-sys / crypto-bigint 0.5 enters the dependency graph.
+dimpl = { version = "=0.7.6", default-features = false, optional = true }
+str0m = { version = "=0.24.1", default-features = false, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rdx-input = { path = "../rdx-input", optional = true }
+rdx-x11 = { path = "../rdx-x11", optional = true }
+# Sets `TCP_NOTSENT_LOWAT` on host and splice TCP sockets without unsafe code.
+socket2 = { version = "0.6", features = ["all"] }
+
+# `build.rs` checks that a compiled-in plan key is an Ed25519 point, with the same version.
+[build-dependencies]
+ed25519-dalek = { version = "2", default-features = false }
+
+[dev-dependencies]
+# The billing functions the tests stand up on 127.0.0.1 read and answer JSON.
+serde_json = "1"
+# The guest's side decodes what it was sent, as the browser does.
+jpeg-decoder = { version = "=0.3.1", default-features = false }
+# An asker's connection with the smallest buffers, as one that never reads fills.
+libc = "0.2"
+tokio = { version = "1.53", features = ["test-util"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
+x11rb = { version = "=0.13.2", default-features = false }
+# The datagram probe's stand-in desktop encodes real H.264 that a browser decodes, with OpenH264
+# built from source; only the example links it, never the host or the splice.
+openh264 = { version = "=0.9.3", default-features = false, features = ["source"] }
+
+[[test]]
+name = "screen"
+path = "screen_check.rs"
+harness = false
+required-features = ["x11"]
+
+[[test]]
+name = "meter"
+required-features = ["meter"]
+
+# The page's side of a carrier is a real WebTransport client, on the crate's own quinn.
+[[test]]
+name = "lane"
+required-features = ["meter", "webtransport"]
+
+# A guest link's host with its datagram lane, against a splice with a WebTransport endpoint and a
+# real WebTransport client for the page's carrier.
+[[test]]
+name = "datagram"
+required-features = ["webtransport"]
+
+# A splice with the WebTransport endpoint and a host with real video, for a browser on this machine.
+[[example]]
+name = "datagram_probe"
+required-features = ["webtransport"]
+
+[[test]]
+name = "handout"
+
+# The direct machine, with billing on 127.0.0.1 and, in one test, the protected relay that hands
+# out its route.
+[[test]]
+name = "unproxied"
+required-features = ["meter"]
+
+[[test]]
+name = "web"
+required-features = ["meter"]
+
+[[test]]
+name = "billing"
+required-features = ["billing"]
+
+[[test]]
+name = "plan_fetch"
+required-features = ["billing"]
+
+[[bin]]
+name = "rdx-guest-splice"
+path = "src/bin/splice.rs"
+
+[[bin]]
+name = "rdx-guest-host"
+path = "src/bin/host.rs"
+
+[[bin]]
+name = "rdx-guest-plan"
+path = "src/bin/plan.rs"

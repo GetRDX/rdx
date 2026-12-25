@@ -1,0 +1,24 @@
+[package]
+name = "rdx-app-chrome"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# What the Windows and Linux shells and the GPUI interface show, as plain Rust. It
+# builds on macOS, Windows and Linux alike; the macOS Swift app does not depend on it.
+[dependencies]
+rdx-app = { path = "../rdx-app" }
+rdx-control = { path = "../rdx-control" }
+rdx-devices = { path = "../rdx-devices" }
+rdx-input = { path = "../rdx-input" }
+rdx-viewer-core = { path = "../rdx-viewer-core" }
+rdx-words = { path = "../rdx-words" }
+# The pairing code's QR invitation is drawn by each window; the version `rdx-control` draws it
+# with in the terminal, so no crate is added.
+qrcodegen-no-heap = { version = "=1.8.1", default-features = false }
+# A guest link comes to its window in a string that is wiped when dropped; the version the core
+# and `rdx-app` use, so no crate is added.
+zeroize = "=1.9.0"

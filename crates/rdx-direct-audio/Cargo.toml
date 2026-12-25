@@ -1,0 +1,29 @@
+[package]
+name = "rdx-direct-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# What the host and the viewer share of Direct audio (docs/superpowers/specs/2026-10-07-direct-audio-design.md):
+# the Opus wrappers, the AUDIO body, the silence rule and the viewer's buffer. No platform code.
+# A release host does not link it: there it is behind `rdx-host`'s `direct-audio` feature,
+# which the host's build script refuses outside the development channel. The viewer core
+# depends on it always, so every build of the RDX app links it, release builds included: the
+# app decodes AUDIO bodies a host sends with libopus (the release review's M2, accepted), and
+# `tests/fuzz.rs` puts random and mutated bodies through that path. THIRD-PARTY-NOTICES.md
+# carries libopus's notice, which the app's assembly puts in its resources.
+#
+# libopus 1.6.1, built statically by `opusic-sys` with CMake (§3.1). Both crates are pinned exactly, here and
+# nowhere else, so the bundled libopus cannot change without an edit to this file: `opusic-sys` is named
+# although only `opus` is called, because `opus` asks for `^0.7.3` of it. Default features only: the
+# bundled build, no `bindgen`, and libopus's DRED and OSCE stay off.
+#
+# `nnnoiseless` (pure-Rust RNNoise port, BSD-3-Clause, `default-features = false`) provides optional
+# off-RT microphone noise suppression on the viewer encoder path (notice in THIRD-PARTY-NOTICES.md).
+[dependencies]
+nnnoiseless = { version = "=0.5.2", default-features = false }
+opus = "=0.4.0"
+opusic-sys = "=0.7.5"

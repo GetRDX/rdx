@@ -1,0 +1,52 @@
+[package]
+name = "rdx-direct-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+rust-version.workspace = true
+
+[lib]
+name = "rdx_direct_media"
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = []
+# The impairment simulator and the UDP proxy (docs/direct.md §16.4) for harnesses and benches. It records
+# every datagram the viewer receives under a global lock and the host's send times (`sim::bench`), so a
+# build that only impairs a session turns on `impair`, which `sim` includes.
+sim = ["impair"]
+# The simulator's `Link` alone, with `ViewerEndpoint::set_impair` (the `impair` fault of the quality controls'
+# measurements): no recorder, no proxy. The viewer core's `development` feature turns it on.
+impair = []
+
+[dependencies]
+# The quality messages' codec and types (`rdx_input::quality`), which the host's policy reads and
+# writes. The crate otherwise carries RDXI bytes without looking into them.
+rdx-input = { path = "../rdx-input" }
+# The packet layer RDX Direct shares with the guest's datagram lane, on `ring` as the rest of this crate.
+rdx-datagram = { path = "../rdx-datagram", default-features = false, features = ["ring"] }
+ring = "=0.17.14"
+zeroize = "=1.9.0"
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_Threading", "Win32_System_Performance", "Win32_System_IO", "Win32_Security"] }
+
+[[example]]
+name = "dm_replay"
+# Runs the example's own unit tests (the replay cursor, hex and the manifest reader) under cargo test.
+test = true
+
+[[example]]
+name = "dm_loopback_bench"
+required-features = ["sim"]
+
+[[test]]
+name = "proxy_promptness"
+# Needs the UDP proxy; the gate's simulator step (`--features sim`) runs it, alone in its own binary.
+required-features = ["sim"]

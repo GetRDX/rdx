@@ -1,0 +1,13 @@
+# Default code owner for getrdx/rdx
+* @PanicIsReal
+
+# High-sensitivity repository, build, security, and formal verification paths
+/.github/ @PanicIsReal
+/scripts/ @PanicIsReal
+/.githooks/ @PanicIsReal
+/fixtures/ci-catalog.json @PanicIsReal
+/Cargo.toml @PanicIsReal
+/Cargo.lock @PanicIsReal
+/deny.toml @PanicIsReal
+/crates/rdx-ops/update-keys/ @PanicIsReal
+/formal/ @PanicIsReal

@@ -1,0 +1,29 @@
+[package]
+name = "gpui-pre-shared-string"
+version = "0.3.11"
+publish = true
+edition = { workspace = true }
+license = "Apache-2.0"
+description = "Zed's `gpui_shared_string` crate (gpui-pre snapshot of zed@f816e1f)"
+repository = "https://github.com/zed-industries/zed"
+
+[package.metadata.gpui-pre]
+zed-crate = "gpui_shared_string"
+zed-version = "0.1.0"
+zed-rev = "f816e1f9263e3a8ef63c4baaa02e1441ce1c6038"
+
+[lib]
+path = "gpui_shared_string.rs"
+test = false
+doctest = false
+name = "gpui_shared_string"
+
+[features]
+
+[dependencies]
+schemars = { workspace = true }
+serde = { workspace = true }
+smol_str = { version = "0.3.6", default-features = false, features = ["serde"] }
+
+[lints]
+workspace = true

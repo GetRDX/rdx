@@ -1,0 +1,84 @@
+[package]
+name = "rdx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+default-run = "rdx"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# Shared operational layer: host lifecycle, settings, status, inventory, access, components,
+# account, guest links, pairings, quality, codecs, discovery, viewer join, and updater.
+rdx-ops = { path = "../rdx-ops" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "=0.10.9"
+# The device list `rdx`, `rdx tui` and the app show, and the viewer settings they share.
+rdx-devices = { path = "../rdx-devices" }
+# The RDX account signed in here, and the app plan that gates `rdx stream` and `rdx mcp`.
+rdx-account = { path = "../rdx-account" }
+# `rdx mcp`, the agent's MCP server, which only development builds with the `agent-mcp` feature carry.
+rdx-agent = { path = "../rdx-agent", optional = true }
+rdx-session = { path = "../rdx-session", features = ["experimental-lan", "host-config"] }
+# The sentences more than one surface says.
+rdx-words = { path = "../rdx-words" }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+zeroize = "=1.9.0"
+# `rdx-setup` reads the Windows app archive; only stored and deflated members.
+zip = { version = "=9.0.5", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
+rdx-control = { path = "../rdx-control" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rdx-guest-link = { path = "../rdx-guest-link", features = ["x11", "billing"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rdx-guest-link = { path = "../rdx-guest-link", features = ["billing"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rdx-guest-link = { path = "../rdx-guest-link", features = ["billing"] }
+rdx-windows-lifetime = { path = "../rdx-windows-lifetime" }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+rdx-devices = { path = "../rdx-devices", features = ["test-support"] }
+rdx-ops = { path = "../rdx-ops", features = ["test-support"] }
+rdx-session = { path = "../rdx-session", features = ["experimental-lan", "host"] }
+tokio = { version = "1", features = ["sync", "test-util"] }
+
+[features]
+distribution-fixture = ["rdx-ops/distribution-fixture"]
+# `rdx mcp`: an MCP server on stdio that lets an agent operate a remote machine (docs/cli.md).
+# Headed mode speaks the owner wire's agent words and needs nothing of the app's own handling
+# of them.
+agent-mcp = ["dep:rdx-agent", "rdx-control/agent-mcp", "rdx-ops/agent-mcp"]
+development-catalog = ["rdx-ops/development-catalog"]
+macos-release-catalog = ["rdx-ops/macos-release-catalog"]
+windows-host-catalog = ["rdx-ops/windows-host-catalog"]
+# The RDX app's pin, read at build time from the file RDX_WINDOWS_APP_CATALOG names (scripts/windows/build_dev.ps1).
+windows-app-catalog = ["rdx-ops/windows-app-catalog"]
+# The Linux RDX app's pin, read at build time from the file RDX_LINUX_APP_CATALOG names (scripts/package_linux_app.py).
+linux-app-catalog = ["rdx-ops/linux-app-catalog"]
+# The Linux host's pin, read at build time from the file RDX_LINUX_HOST_CATALOG names
+# (scripts/package_linux_app.py --component host).
+linux-host-catalog = ["rdx-ops/linux-host-catalog"]
+# `rdx-setup`, the Windows setup program that installs the self-contained app it carries
+# (RDX_SETUP_PAYLOAD and RDX_SETUP_PAYLOAD_SHA256 at build time; src/setup.rs).
+setup = []
+
+[[bin]]
+name = "rdx-setup"
+path = "src/setup.rs"
+required-features = ["setup"]
+
+[[bin]]
+name = "rdx-component-fixture"
+path = "src/component_fixture.rs"
+required-features = ["distribution-fixture"]

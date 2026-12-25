@@ -1,0 +1,17 @@
+~begin
+~pids 7
+~n time,,interface,type,bytes_in,bytes_out,rcvsize,tc_class,arch,
+~n 12:00:00.000001,rdx-host.7,,,0,0,,,,
+~n 12:00:00.000002,udp4 192.0.2.10:49379<->*:*,en9,Wired,1800,0,786896,BE,so,
+~n 12:00:00.000003,udp4 192.0.2.10:49379<->198.51.100.20:61002,en9,Wired,400000,30000000,786896,BE,so,
+~n 12:00:00.000004,udp4 192.0.2.10:62000<->198.51.100.20:61000,en9,Wired,90000,4000000,786896,BE,so,
+~i en9: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+~i 	inet 192.0.2.10 netmask 0xffffff00 broadcast 192.0.2.255
+~i en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+~i 	inet 192.0.2.11 netmask 0xffffff00 broadcast 192.0.2.255
+~h Hardware Port: USB 10/100/1G/2.5G LAN
+~h Device: en9
+~h 
+~h Hardware Port: Wi-Fi
+~h Device: en0
+~end

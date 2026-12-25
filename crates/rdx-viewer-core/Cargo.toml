@@ -1,0 +1,102 @@
+[package]
+name = "rdx-viewer-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+# The latency probe, the session journal and fault injection. The build script refuses it on
+# any channel but development, so a release build holds none of it. The files they read and
+# write are unix files (the core runs on Apple platforms and Android). It turns on the Direct media
+# crate's `impair` (the `impair` fault: its simulator link, no recorder), never its `sim`, which makes
+# every receive loop record each datagram under a global lock.
+development = ["dep:serde_json", "dep:libc", "rdx-direct-media/impair"]
+# The generated Swift bindings of the facade, with UniFFI in proc-macro mode. Off by default,
+# and only the macOS app's build turns it on: the core without it pulls no `uniffi`, and the
+# Windows shell calls the facade as Rust.
+bindings = ["dep:uniffi"]
+
+[dependencies]
+# Cursor shapes arrive as PNG and are decoded here, in Rust, under the wire's own bounds.
+png = "=0.18.1"
+# The device list and the viewer settings, shared with `rdx` and `rdx tui`. It depends on
+# `rdx-session` as the core does, without `host` or `installed-paths`, and never on
+# `rdx-control`.
+rdx-devices = { path = "../rdx-devices" }
+# A session's sound: the AUDIO body, the jitter buffer and the Opus decoder (the Direct audio
+# design). Always, not behind a feature, so a release app links libopus too (THIRD-PARTY-NOTICES.md):
+# a session plays sound only when the host answers `audio`, and the decoder is the only codec it
+# brings.
+rdx-direct-audio = { path = "../rdx-direct-audio" }
+rdx-direct-media = { path = "../rdx-direct-media" }
+# A guest link the app opens (`facade::GuestSession`): the link, the handshake and the frames,
+# the same the browser's page runs.
+rdx-guest = { path = "../rdx-guest" }
+rdx-input = { path = "../rdx-input" }
+rdx-protocol = { path = "../rdx-protocol" }
+# Never with `host` or `installed-paths`: the core runs where there is no host and no installed
+# location, and is handed its store root.
+rdx-session = { path = "../rdx-session", features = ["experimental-lan"] }
+# The sentences the core says that `rdx` says too. It has no dependencies.
+rdx-words = { path = "../rdx-words" }
+# The `bindings` feature only. Without the default features: they pull a crate that needs a
+# newer Rust than the workspace's, and only the generator binary (`rdx-bindgen`) needs them.
+uniffi = { version = "=0.32.2", default-features = false, optional = true }
+# A guest link's splice: TCP, TLS for a `wss` address and the WebSocket upgrade, with the
+# versions `rdx-guest-link` dials a host's splice with. TLS is the workspace's rustls and its
+# `ring` provider, checked against the operating system's trust store.
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-platform-verifier = "=0.7.0"
+tokio-rustls = { version = "=0.26.5", default-features = false, features = ["ring"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+# Native viewer relayed QUIC/WebTransport datagram lane (`/l/<token>`), matching `rdx-guest-link`'s
+# exact pinned quinn + web-transport-quinn versions on `ring`.
+bytes = "=1.12.1"
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+ring = "=0.17.14"
+url = "=2.5.9"
+web-transport-quinn = { version = "=0.13.6", default-features = false, features = ["ring"] }
+# A guest link's pictures arrive as JPEG and are decoded here, in Rust, as the cursor's PNG is.
+jpeg-decoder = { version = "=0.3.1", default-features = false }
+# Wipes the shell's copy of a typed pairing code once it is read. The session crate pulls the
+# same version for its own copies.
+zeroize = "=1.9.0"
+# The session's own runtime: a session is driven from one thread the core owns.
+tokio = { version = "1", default-features = false, features = ["rt", "time", "sync", "macros", "net"] }
+# Records and requests of the `development` feature only.
+serde_json = { version = "1", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# The `development` feature checks who owns the files it reads and refuses links.
+libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+# The tests run a host end in process, so they build the session crate with its host parts.
+# A dev-dependency turns them on for test builds only: the library alone is still built
+# without them, which the gate's `clippy-core` step and its `cargo tree` check hold.
+rdx-session = { path = "../rdx-session", features = ["experimental-lan", "host"] }
+# A state folder of each test's own, for the names a test gives machines.
+rdx-devices = { path = "../rdx-devices", features = ["test-support"] }
+# `test-util` is the paused clock, for the rules that are a deadline.
+tokio = { version = "1", features = ["rt", "time", "sync", "macros", "net", "test-util"] }
+# A guest session's tests open links a real guest-link host minted, through its real splice on
+# 127.0.0.1, and a host of their own made of `rdx-guest`'s host side. Test builds only: the
+# library never depends on it, or on the `rdx-control` it pulls, which the gate's `clippy-core`
+# step's `cargo tree` holds.
+rdx-guest-link = { path = "../rdx-guest-link" }
+# The plans that host mints for, signed with a key of the tests' own.
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+# The tests' own host's pictures.
+jpeg-encoder = "=0.7.1"
+# The untrusted `wss` splice's self-signed certificate, signed with P-256 as Windows can judge.
+ring = "=0.17.14"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# The clock test reads the system's clock by its name.
+libc = "0.2"

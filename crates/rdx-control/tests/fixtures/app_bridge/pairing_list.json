@@ -1,0 +1,1 @@
+{"v":1,"answer":"pairings","pairings":[{"id":"p1","relationship":"joinable_host","status":"Active","label":"Studio","name":"Studio","is_typed_name":true,"address":"192.0.2.10"},{"id":"p2","relationship":"controls_this_computer","status":"Active","label":"Laptop","name":null,"is_typed_name":false,"address":null}],"lines":[]}

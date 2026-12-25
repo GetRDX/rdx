@@ -1,0 +1,35 @@
+~a 4 6 0 802.3
+~a 7 71 0 Native 802.11
+~a 12 24 0 Unspecified
+~ip 4 192.0.2.10
+~ip 4 2001:db8::10
+~ip 12 127.0.0.1
+~busy start 12
+~s start 4 1000000 2000000
+~s start 7 0 0
+~ready
+lookup executable_path
+c 4100 4000 2.500 host
+c 4200 4100 10.250 host
+@ 0
+~begin
+~u host 192.0.2.10 49379
+~u host 0.0.0.0 52011
+~u host 192.0.2.10 52012
+~end
+lookup executable_path
+c 4100 4000 2.520 host
+c 4200 4100 10.900 host
+@ 1003
+lookup executable_path
+c 4100 4000 2.540 host
+c 4200 4100 11.600 host
+@ 2001
+~begin
+~u host 192.0.2.10 49379
+~u host 192.0.2.10 52012
+~end
+~s end 4 3000000 92000000
+~s end 7 0 0
+~busy end 31
+~done

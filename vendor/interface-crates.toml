@@ -1,0 +1,202 @@
+# The crates vendored for the GPUI interface (apps/interface/), taken from crates.io by [patch.crates-io] in
+# apps/interface/Cargo.toml. For each copy: the sha256 of the published .crate file (the checksum in Cargo.lock), the
+# tree hash of the committed folder, and the files in which it differs from the published crate. Paths are relative to
+# the crate's folder. `must_vendor` names the crates that must come from here and never from a registry.
+# scripts/interface_vendor.py checks this file offline (`check`, in the release gate) and against crates.io
+# (`verify-upstream`). To refresh it after vendoring or bumping, print each folder's tree hash with
+# `scripts/interface_vendor.py hash vendor/<path>` and see the bump procedure in vendor/README.md.
+must_vendor = ["gpui-pre", "gpui-pre-*", "gpui-base"]
+
+[[crate]]
+name = "accesskit_atspi_common"
+version = "0.19.1"
+path = "accesskit/accesskit_atspi_common-0.19.1"
+crate_sha256 = "023da0e5097f46df7092d5280b02efb9bbf8d93298daeced42652463e357d636"
+tree_sha256 = "fbf2063412cfeb0f40570072b4a33c4321ecce59c10ff0c500b6b5e1f3e269a6"
+changed = ["src/adapter.rs", "src/node.rs"]
+
+[[crate]]
+name = "accesskit_consumer"
+version = "0.38.0"
+path = "accesskit/accesskit_consumer-0.38.0"
+crate_sha256 = "5d10a236f96f87d70732e44520046785431ef01d5bcd6b041317bfadd2f88245"
+tree_sha256 = "63cd1d4b7bf65e9eee0d42c13bddef4914846af156524a9435fe6c8e6402bcd5"
+changed = ["src/text.rs"]
+
+[[crate]]
+name = "accesskit_macos"
+version = "0.26.3"
+path = "accesskit/accesskit_macos-0.26.3"
+crate_sha256 = "ce02dc63b43f0c9296af9ac946312a2dc8814427d7a64d2d600971dac55b6076"
+tree_sha256 = "3af86117671008394c8b47bafcc71ac5aaed01fbcf43ec48da5f93b886ca1db1"
+changed = ["src/context.rs", "src/event.rs", "src/node.rs"]
+
+[[crate]]
+name = "accesskit_unix"
+version = "0.22.1"
+path = "accesskit/accesskit_unix-0.22.1"
+crate_sha256 = "03e156ed3802e35eefe894ef2671bc6c889303d8a7e110b5e1b48f504b91362f"
+tree_sha256 = "3c4b7f943134d782838d47ce91637873e6a576d771a7556acf2cc4fc9710e044"
+changed = ["src/atspi/bus.rs"]
+
+[[crate]]
+name = "accesskit_windows"
+version = "0.34.0"
+path = "accesskit/accesskit_windows-0.34.0"
+crate_sha256 = "106c2b961215864d1c2e703ee63269c25c4e80a577ffb2c1017b9c17dcdf83a1"
+tree_sha256 = "35ad82fa1192997eb3e957c85462aba35f49d4173df439d4b373366cdb595fb0"
+changed = ["Cargo.toml", "src/adapter.rs", "src/context.rs", "src/node.rs", "src/util.rs"]
+removed = [".cargo_vcs_info.json", "examples/hello_world.rs"]
+
+[[crate]]
+name = "gpui-base"
+version = "0.9.0"
+path = "gpui/gpui-base-0.9.0"
+crate_sha256 = "cff6377e30f0c857681662e7edc7286bf30f5606033390401b0706d7bd930833"
+tree_sha256 = "bc8549dad40fe3c339f795282687ab8a05fa6417b64f7bfacb01675c5b0d429b"
+changed = ["src/input/base/state.rs", "src/input/mod.rs"]
+added = ["src/input/base/a11y_text.rs"]
+
+[[crate]]
+name = "gpui-pre"
+version = "0.3.11"
+path = "gpui/gpui-pre-0.3.11"
+crate_sha256 = "9303c771abf2acff2a96d706f69d9a82088c4770173a07cce88f0002431d887d"
+tree_sha256 = "8aca825b21459721d68c2b5699465ad83d5ab62f0d679e0cc8e3c5cc01759e6e"
+changed = ["Cargo.toml", "Cargo.toml.orig"]
+removed = ["examples/image/black-cat-typing.gif", "examples/image/exif-orientation-rotate-180.jpg"]
+
+[[crate]]
+name = "gpui-pre-apple"
+version = "0.3.11"
+path = "gpui/gpui-pre-apple-0.3.11"
+crate_sha256 = "8c0bea8ffa563d3a1ada533e148bb55be7fb873c178979e889a3d1204f8e1b91"
+tree_sha256 = "1cd000be9f1c0bae452d6dcd02a59c18ccc79ed14c9940a92fcaa6cec1f983ec"
+changed = ["build.rs"]
+
+[[crate]]
+name = "gpui-pre-collections"
+version = "0.3.11"
+path = "gpui/gpui-pre-collections-0.3.11"
+crate_sha256 = "06882d54d40681ae3b145af9ef8a4021c2bf9967cc0a9fcf0cc50f003bf3cdf3"
+tree_sha256 = "0e37dd73ad1222272cfb439be799a810af4bb2baa13cd11109fea106d5af3f50"
+
+[[crate]]
+name = "gpui-pre-derive-refineable"
+version = "0.3.11"
+path = "gpui/gpui-pre-derive-refineable-0.3.11"
+crate_sha256 = "3999591b50cfd74f1734baf97fe802cce5f282d60d85b908e3393d534fbd50fb"
+tree_sha256 = "8c71842f20a31ca6390f8a77b2ec6de8856a22a58385ce62720b3cf21081bf73"
+
+[[crate]]
+name = "gpui-pre-http-client"
+version = "0.3.11"
+path = "gpui/gpui-pre-http-client-0.3.11"
+crate_sha256 = "a00ff0e68341f52c5903182d7e2e2d7dc247d87b0d9947ce3564e453720347a0"
+tree_sha256 = "2ec3364f2e3bfdfb4522a98eee15e5d88edf52e321d9da941909bea0128919e2"
+
+[[crate]]
+name = "gpui-pre-ios"
+version = "0.3.11"
+path = "gpui/gpui-pre-ios-0.3.11"
+crate_sha256 = "326382c3b3f004617ac0f61338594c00f053b08b7875f3486ea0f221e9b20a75"
+tree_sha256 = "cedc29ea4ceb1053b6c16b0deab51464a32956411fa404510c3dc75622cb7729"
+
+[[crate]]
+name = "gpui-pre-linux"
+version = "0.3.11"
+path = "gpui/gpui-pre-linux-0.3.11"
+crate_sha256 = "79cac5cbd3485c1e3db8eafd5dc69019188f5cb0a39846946af772efa386f624"
+tree_sha256 = "bff38e0a603531d6579647bea947a0fb8ad0e263af28e31c628f8e3c6a0c5ecb"
+
+[[crate]]
+name = "gpui-pre-macos"
+version = "0.3.11"
+path = "gpui/gpui-pre-macos-0.3.11"
+crate_sha256 = "d7410cfdaa1fa55a414346cc492d18ce340e3a8b6d0ac3213b984ed690c82b92"
+tree_sha256 = "f11fe5cb39f2c34b8e500dcfca14b4faba78ff9a0682f69dd71490748214004d"
+changed = ["src/window.rs"]
+
+[[crate]]
+name = "gpui-pre-macros"
+version = "0.3.11"
+path = "gpui/gpui-pre-macros-0.3.11"
+crate_sha256 = "ee1c52959baa6834db3183e86affe70242ca90b4fc64ed2ae6dd689a799ce78e"
+tree_sha256 = "db190a19e1f07c7d9ea10b93851313c22007a67bc5d6ddabd84632e0a39cce4b"
+
+[[crate]]
+name = "gpui-pre-platform"
+version = "0.3.11"
+path = "gpui/gpui-pre-platform-0.3.11"
+crate_sha256 = "175f55bd6a80ea3bb0cf44d9ba454a3312381d66e702b3b5e99f73a7ca1738ee"
+tree_sha256 = "b0b7b145375cd75ea73bec198d4641b360edc1a023e2ffc168ed8bdb3098fde7"
+
+[[crate]]
+name = "gpui-pre-refineable"
+version = "0.3.11"
+path = "gpui/gpui-pre-refineable-0.3.11"
+crate_sha256 = "097375d98fecafd6e00ec13c7711709cc6d827ccad385694ce9e2c2f570c02a5"
+tree_sha256 = "2be893dcf74192125757a5ac5247ce34878e8108dab9f1a1e9df575c0e5f47bd"
+
+[[crate]]
+name = "gpui-pre-scheduler"
+version = "0.3.11"
+path = "gpui/gpui-pre-scheduler-0.3.11"
+crate_sha256 = "93c3c9f76341cdf03801699d68876915b42d5858e80c52a141ebfc350358147b"
+tree_sha256 = "fbe47cd248f395dc11c68907bbee431b331b3902f9003c7073ae8d2c882d2df9"
+
+[[crate]]
+name = "gpui-pre-shared-string"
+version = "0.3.11"
+path = "gpui/gpui-pre-shared-string-0.3.11"
+crate_sha256 = "781aaf9a9c19e3367b94100c7b1a17283721766bc890909ce8aa34e8c5b1a99a"
+tree_sha256 = "ca374ff553614b9e9b25de707dfb66cea5f6963aa025e900fe26dcd4e34106ca"
+
+[[crate]]
+name = "gpui-pre-sum-tree"
+version = "0.3.11"
+path = "gpui/gpui-pre-sum-tree-0.3.11"
+crate_sha256 = "e0cb18765472fb2c64b7e6374f9a36f512ce25b1ccb3662fff51788564107eb3"
+tree_sha256 = "72b126e0d0e0b9821f06474ab83946fc0a207698fb343d2ec12c3c5aa7a13123"
+
+[[crate]]
+name = "gpui-pre-util"
+version = "0.3.11"
+path = "gpui/gpui-pre-util-0.3.11"
+crate_sha256 = "49036ad9887034f8d6652b65761ee1c1fdbd7d66be33a6088245fae54dc643e3"
+tree_sha256 = "c3dab9bda4cbd58a2330d98f516e1b1e2b6ec9a5ccedc61e8e791b3c117ffc60"
+
+[[crate]]
+name = "gpui-pre-web"
+version = "0.3.11"
+path = "gpui/gpui-pre-web-0.3.11"
+crate_sha256 = "ad51fcf6e251d45b092fd4a98a26325eb9cf6ad4e6228b0c6bc50672db9e0563"
+tree_sha256 = "8102895caf57f8b114335b38ccbdcd9676411c5ca7fb415b15ee84cf19760660"
+
+[[crate]]
+name = "gpui-pre-wgpu"
+version = "0.3.11"
+path = "gpui/gpui-pre-wgpu-0.3.11"
+crate_sha256 = "211cf352de1a0b0c9bea3f105df5572ce1d2c899389b924a888e5af36b50f93d"
+tree_sha256 = "b541cd4116d9510f9340cf298a2647a0f7d136576d09666f5b060cbd98553883"
+
+[[crate]]
+name = "gpui-pre-windows"
+version = "0.3.11"
+path = "gpui/gpui-pre-windows-0.3.11"
+crate_sha256 = "5141a3db59bab761a16ab19529fe4117a86e91922e8fc00af6dfc4829cb1744d"
+tree_sha256 = "70f3582ab09f7c4586522ca226b1715c057163efe50882a3c4c7cc2bfb469dbe"
+
+[[crate]]
+name = "gpui-pre-ztracing"
+version = "0.3.11"
+path = "gpui/gpui-pre-ztracing-0.3.11"
+crate_sha256 = "7ac9274f4fb36ce6bf128f9b48032196a3120cb858503af33ced6c21366cf2f7"
+tree_sha256 = "daea38ce4b802ccb8c3565d68da267a6c414f9e78237b01fcb861a3b821fb4ee"
+
+[[crate]]
+name = "gpui-pre-ztracing-macro"
+version = "0.3.11"
+path = "gpui/gpui-pre-ztracing-macro-0.3.11"
+crate_sha256 = "99b18b06f5026b3d312488eacfdddbe78f82b4bf32bb2d2bc3186e31e552b797"
+tree_sha256 = "881cc06df54ac5f033678a956ba02df3fb75e8679d5a5a45096bd15b069b3e2d"

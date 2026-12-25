@@ -1,0 +1,14 @@
+[package]
+name = "rdx-openh264"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# H.264 in software on Linux through Cisco's openh264 (BSD-2-Clause), as the system installs it.
+# The library the user installed through their OS is opened at run time with dlopen, never
+# linked, and this crate ships no codec: a machine without it says what to install. FFmpeg is deliberately not used (docs/direct.md §23.3).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

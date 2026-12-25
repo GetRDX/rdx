@@ -1,0 +1,66 @@
+[package]
+# The name is a placeholder until the owner names the interface.
+name = "rdx-interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "rdx-interface"
+path = "src/main.rs"
+
+[features]
+# Development faults (`--fault <kind>`, apps/interface/README.md). Without it the argument is refused as unknown.
+development = []
+# Shared optional catalog/fixture features forwarded to `rdx-ops`.
+macos-release-catalog = ["rdx-ops/macos-release-catalog"]
+development-catalog = ["rdx-ops/development-catalog"]
+windows-host-catalog = ["rdx-ops/windows-host-catalog"]
+linux-host-catalog = ["rdx-ops/linux-host-catalog"]
+distribution-fixture = ["rdx-ops/distribution-fixture"]
+
+[dependencies]
+async-channel.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui-base.workspace = true
+log.workspace = true
+rdx-app.workspace = true
+rdx-app-chrome.workspace = true
+rdx-control.workspace = true
+rdx-devices.workspace = true
+rdx-interface-signals.workspace = true
+rdx-ops.workspace = true
+rdx-viewer-core.workspace = true
+rdx-words.workspace = true
+zeroize.workspace = true
+
+# SIGTERM is Quit (`src/terminate.rs`). The version already in this workspace's lock, so no package joins the graph.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# RDX Host's window comes forward only once this app yields activation to it (`src/host_focus.rs`). The crates and
+# versions rdx-interface-signals already takes, so no package joins the graph.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+
+# Lets the RDX app take the foreground for a pasted guest link (`src/host_focus.rs`). The version rdx-interface-signals
+# already takes, so no package joins the graph.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
+# Reads the built program's version resource (`tests/exe_version_resource.rs`). The version rdx-interface already takes, so
+# no package joins the graph.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+# gpui-pre-platform's Linux backend has no display protocol by default: name both, or a Linux build can open no window.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }

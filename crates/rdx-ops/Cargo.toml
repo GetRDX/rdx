@@ -1,0 +1,107 @@
+[package]
+name = "rdx-ops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# Operational layer shared by the RDX apps and the `rdx` CLI: host lifecycle, settings, status,
+# inventory, access, permissions, firewall, startup, component verification/install, account,
+# guest links, pairings, quality, viewer settings, hardware codecs, discovery, viewer join, and
+# the updater. Never enables `rdx-session/host` and never depends on `rdx-host`, `rdx-media`,
+# `ratatui`, or `rdx-agent`.
+[dependencies]
+flate2 = "=1.1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "=0.10.9"
+tar = { version = "=0.4.46", default-features = false }
+# The device list, saved viewer settings, and shared row tones.
+rdx-devices = { path = "../rdx-devices" }
+# The RDX account signed in here, and the app plan that gates `rdx stream` and `rdx mcp`.
+rdx-account = { path = "../rdx-account" }
+# The one reader of a guest link an app is handed.
+rdx-guest = { path = "../rdx-guest" }
+# Non-listening, non-admitting host config, status readers, maintenance files, and offline LAN
+# store administration (`host-config`), never `host`.
+rdx-session = { path = "../rdx-session", features = ["experimental-lan", "host-config"] }
+# The sentences more than one surface says.
+rdx-words = { path = "../rdx-words" }
+# Control wire types, channel identity, and platform paths.
+rdx-control = { path = "../rdx-control" }
+# HTTPS downloads for component installation and updates, using the workspace's rustls + ring
+# provider and the platform's certificate verifier (no aws-lc-sys, no OpenSSL).
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-platform-verifier = "=0.7.0"
+# `rdx update` takes a manifest only with its channel's Ed25519 signature (src/update/publisher.rs).
+ring = "=0.17.14"
+# `rdx update` compares a published release's version with this build's.
+semver = "=1.0.28"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+zeroize = "=1.9.0"
+# `rdx update` reads the Windows build's archive; only stored and deflated members.
+zip = { version = "=9.0.5", default-features = false, features = ["deflate-flate2"] }
+
+[build-dependencies]
+serde_json = "1"
+sha2 = "=0.10.9"
+
+# `rdx host guest`: Linux runs the guest-link host in this process and shares its X11 screen.
+# A Mac asks the running RDX Host over its control socket, and Windows over its control pipe;
+# the tests play that host's side of the connection. Each asks billing's `issue-plan` for a plan
+# with the signed-in account.
+[target.'cfg(target_os = "linux")'.dependencies]
+rdx-guest-link = { path = "../rdx-guest-link", features = ["x11", "billing"] }
+# The file names of the openh264 releases the Linux app takes, for doctor (nothing is loaded).
+rdx-openh264 = { path = "../rdx-openh264" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rdx-guest-link = { path = "../rdx-guest-link", features = ["billing"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rdx-guest-link = { path = "../rdx-guest-link", features = ["billing"] }
+rdx-win-desktop = { path = "../rdx-win-desktop" }
+# `rdx viewer codec` lists the codecs this computer decodes in hardware, as the app's
+# presenter finds them (src/hardware_codecs.rs; Gdi for the primary display's adapter).
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
+windows-core = "=0.62.2"
+rdx-windows-lifetime = { path = "../rdx-windows-lifetime" }
+rdx-windows-task = { path = "../rdx-windows-task" }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dev-dependencies]
+# The guest-link tests sign their own plans.
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+rdx-devices = { path = "../rdx-devices", features = ["test-support"] }
+# The update tests sign manifests as the publish scripts do.
+rdx-update-sign = { path = "../rdx-update-sign" }
+tokio = { version = "1", features = ["sync", "test-util"] }
+
+[features]
+distribution-fixture = []
+# Wire-level agent helpers for `rdx mcp` (does not depend on `rdx-agent`).
+agent-mcp = ["rdx-control/agent-mcp"]
+development-catalog = []
+macos-release-catalog = []
+windows-host-catalog = []
+# The RDX app's pin, read at build time from the file RDX_WINDOWS_APP_CATALOG names (scripts/windows/build_dev.ps1).
+windows-app-catalog = []
+# The Linux RDX app's pin, read at build time from the file RDX_LINUX_APP_CATALOG names (scripts/package_linux_app.py).
+linux-app-catalog = []
+# The Linux host's pin, read at build time from the file RDX_LINUX_HOST_CATALOG names
+# (scripts/package_linux_app.py --component host).
+linux-host-catalog = []
+# Linked inside the RDX app (or the legacy bundled `rdx` helper): its app is the one that encloses
+# it, and it installs the host from the archive that app carries. On Windows it counts as a build
+# with the app (`windows-app-catalog`), whose catalog it then does not compile in.
+in-app = ["windows-app-catalog"]
+# Test-only fixtures used by `crates/rdx`'s dev-dependency tests; never enabled in shipped builds.
+test-support = ["rdx-devices/test-support"]

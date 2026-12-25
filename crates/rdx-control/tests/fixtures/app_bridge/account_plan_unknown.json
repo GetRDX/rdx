@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "answer": "account_plan",
+  "tier": "unknown",
+  "lines": ["Not signed in to an RDX account."],
+  "usage": null,
+  "features": [
+    { "feature": "app_streaming", "unlocked": false },
+    { "feature": "guest_links", "unlocked": false }
+  ]
+}

@@ -1,0 +1,36 @@
+[package]
+name = "rdx-app-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# The shell runs on Linux only. Every other build is the one line that says so, and pulls none
+# of the crates below: its rules (the command line, the frame sink's queue, the decoders' order,
+# colour, geometry and keys) are plain Rust and are tested everywhere.
+[target.'cfg(target_os = "linux")'.dependencies]
+# Built against GTK 4.8 and later (Debian 12, Ubuntu 24.04). GTK and GLib are LGPL system
+# libraries, linked dynamically; these bindings are MIT. Pinned to the version built in the
+# arm64 Ubuntu machine, the last line whose Rust version is within the workspace's.
+gtk = { package = "gtk4", version = "=0.10.3", features = ["v4_8"] }
+# dlopen of libepoxy's GL entry points, and syslog for the core's lines.
+libc = "0.2"
+rdx-app = { path = "../rdx-app" }
+# What the session window and the pill show and decide, shared with the Windows app.
+rdx-app-chrome = { path = "../rdx-app-chrome" }
+rdx-control = { path = "../rdx-control" }
+rdx-devices = { path = "../rdx-devices" }
+rdx-input = { path = "../rdx-input" }
+rdx-ops = { path = "../rdx-ops", features = ["in-app"] }
+# The software decoder: the system's openh264, opened at run time (never FFmpeg).
+rdx-openh264 = { path = "../rdx-openh264" }
+rdx-vaapi = { path = "../rdx-vaapi" }
+rdx-viewer-core = { path = "../rdx-viewer-core" }
+rdx-words = { path = "../rdx-words" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The openh264 decoder's test encodes its stream with the version `rdx-agent` already builds,
+# from source, independently of the system's library it decodes with.
+openh264 = { version = "=0.9.3", default-features = false, features = ["source"] }
