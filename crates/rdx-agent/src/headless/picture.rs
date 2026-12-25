@@ -16,6 +16,8 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -94,9 +96,21 @@ struct Shared {
     pictured: Condvar,
     /// The decode thread ended, however it did: no picture follows the newest any more.
     is_decoder_gone: AtomicBool,
+    #[cfg(test)]
+    before_decode: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 
 impl Shared {
+    #[cfg(test)]
+    fn wait_before_decode(&self) {
+        let Some((ready, resume)) = locked(&self.before_decode).take() else {
+            return;
+        };
+        if ready.send(()).is_ok() {
+            let _ = resume.recv_timeout(Duration::from_secs(30));
+        }
+    }
+
     /// Makes a report of `attempt`, unless the sink was told of another since, or closed.
     fn report(&self, attempt: u32, report: impl FnOnce(&ReportCalls)) {
         let state = locked(&self.reports);
@@ -262,6 +276,8 @@ fn run_decoder(shared: &Shared) {
     let mut decoder: Option<(u32, Decoder)> = None;
     let mut converted_at: Option<Instant> = None;
     while let Some((job, is_newest)) = shared.next_job() {
+        #[cfg(test)]
+        shared.wait_before_decode();
         if decoder.as_ref().map(|(attempt, _)| *attempt) != Some(job.attempt) {
             decoder = Decoder::new().ok().map(|decoder| (job.attempt, decoder));
         }
@@ -380,6 +396,14 @@ impl FrameSink {
             shared,
             decoder: Some(decoder),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_before_next_decode(&self) -> (Receiver<()>, Sender<()>) {
+        let (ready_tx, ready_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        *locked(&self.shared.before_decode) = Some((ready_tx, resume_rx));
+        (ready_rx, resume_tx)
     }
 
     /// What `rdx_viewer_session_attach_frame_sink` takes. Its pointer is good while `self`
