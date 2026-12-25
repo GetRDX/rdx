@@ -658,26 +658,22 @@ async fn relay_binary(socket: &mut RelaySocket, expected: &[u8]) {
     let message = tokio::time::timeout(Duration::from_secs(2), relay_message(socket))
         .await
         .expect("the current pairing carries its bytes");
-    assert!(matches!(message, Message::Binary(bytes) if bytes == expected));
+    assert!(matches!(message, Some(Ok(Message::Binary(bytes))) if bytes == expected));
 }
 
-async fn relay_message(socket: &mut RelaySocket) -> Message {
+async fn relay_message(
+    socket: &mut RelaySocket,
+) -> Option<tokio_tungstenite::tungstenite::Result<Message>> {
     loop {
-        let message = socket
-            .next()
-            .await
-            .expect("the relay socket stays open")
-            .expect("the relay socket carries a valid frame");
-        if matches!(message, Message::Ping(_)) {
-            socket.flush().await.unwrap();
-        } else {
+        let message = socket.next().await;
+        if !matches!(&message, Some(Ok(Message::Ping(_)))) {
             return message;
         }
     }
 }
 
 async fn relay_closed(socket: &mut RelaySocket) {
-    let message = tokio::time::timeout(Duration::from_secs(2), socket.next())
+    let message = tokio::time::timeout(Duration::from_secs(2), relay_message(socket))
         .await
         .expect("the retired connection closes");
     assert!(matches!(
