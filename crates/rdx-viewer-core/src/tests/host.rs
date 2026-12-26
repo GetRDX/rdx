@@ -28,7 +28,7 @@
 //! the desktop, so a window is `no_window`. A host can be made to hold its first still until
 //! it is cancelled, or to break the still's rules.
 
-use super::{Root, CODE, TURN};
+use super::{wait_until, Root, CODE, TURN};
 use rdx_direct_audio::{encode_body, AudioBody, BodyPoint, Flags, FRAME_SAMPLES};
 use rdx_direct_media::host::{
     AudioSink, EncodedFrame, FrameSink, HostAction, HostConfig, HostController, HostInputSink,
@@ -459,8 +459,14 @@ impl Encoder {
             encoder.codec.clone(),
         );
         std::thread::spawn(move || {
+            let period = Duration::from_secs(1) / 60;
+            let mut next_frame = Instant::now() + period;
             while !is_done.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(16));
+                wait_until(next_frame);
+                next_frame += period;
+                if next_frame <= Instant::now() {
+                    next_frame = Instant::now() + period;
+                }
                 let is_stopped = is_held.load(Ordering::Acquire);
                 if !is_running.load(Ordering::Acquire) || is_stopped || !sink.ready() {
                     continue;
@@ -1624,8 +1630,7 @@ impl Speaker {
                     stream = Some(Stream::new(attempt));
                 }
                 let stream = stream.as_mut().unwrap();
-                let wait = stream.due().saturating_duration_since(Instant::now());
-                std::thread::sleep(wait);
+                wait_until(stream.due());
                 let sound = *sound.lock().unwrap();
                 if let Some(body) = stream.next(sound) {
                     // A frame the sink refuses is lost, as a host's lane counts it.
