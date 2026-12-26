@@ -32,18 +32,10 @@ enum Report {
     },
 }
 
-#[derive(Default)]
-struct Said {
-    reports: Vec<Report>,
-    /// The frame whose decoded report waits until it is let go, as a slow core would.
-    hold: Option<u32>,
-    is_holding: bool,
-}
-
 /// The core's side of the reports: what the sink said, in order.
 #[derive(Default)]
 struct Recorder {
-    said: Mutex<Said>,
+    said: Mutex<Vec<Report>>,
     changed: Condvar,
 }
 
@@ -53,38 +45,12 @@ const BOUND: Duration = Duration::from_secs(30);
 impl Recorder {
     fn add(&self, report: Report) {
         let mut said = self.said.lock().unwrap();
-        said.reports.push(report);
-        self.changed.notify_all();
-        if let Report::Decoded { frame_id, .. } = report {
-            while said.hold == Some(frame_id) {
-                said.is_holding = true;
-                self.changed.notify_all();
-                said = self.changed.wait(said).unwrap();
-            }
-        }
-    }
-
-    fn hold(&self, frame_id: u32) {
-        self.said.lock().unwrap().hold = Some(frame_id);
-    }
-
-    /// Waits until the held report is being made.
-    fn wait_holding(&self) {
-        let said = self.said.lock().unwrap();
-        let (said, _) = self
-            .changed
-            .wait_timeout_while(said, BOUND, |said| !said.is_holding)
-            .unwrap();
-        assert!(said.is_holding, "the held report never came");
-    }
-
-    fn let_go(&self) {
-        self.said.lock().unwrap().hold = None;
+        said.push(report);
         self.changed.notify_all();
     }
 
     fn said(&self) -> Vec<Report> {
-        self.said.lock().unwrap().reports.clone()
+        self.said.lock().unwrap().clone()
     }
 
     /// The reports once there are `count`, or what there is after `bound`.
@@ -92,9 +58,9 @@ impl Recorder {
         let said = self.said.lock().unwrap();
         let (said, _) = self
             .changed
-            .wait_timeout_while(said, bound, |said| said.reports.len() < count)
+            .wait_timeout_while(said, bound, |said| said.len() < count)
             .unwrap();
-        said.reports.clone()
+        said.clone()
     }
 
     fn wait_for(&self, count: usize) -> Vec<Report> {
@@ -309,45 +275,51 @@ fn a_report_of_an_earlier_attempt_never_follows_the_next_ones_beginning() {
 
 #[test]
 fn a_decoder_that_falls_behind_asks_for_a_key_frame_and_drops_frames_until_it() {
-    // Frame 1 is an IDR, 2 to 20 P frames, 21 an IDR again.
-    let units = stream_with_keys(21, &[20]);
+    // P22 lets a decoder that buffers IDR21 emit it without requiring another test input.
+    let units = stream_with_keys(22, &[20]);
     let recorder = Recorder::default();
     let reports = recorder.reports();
     let mut sink = FrameSink::new().unwrap();
+    let (blocked, resume) = sink.pause_before_next_decode();
     let core = Core::attach(&sink, &reports);
     core.begin(1);
-    recorder.hold(1);
     core.frame(1, &units[0], true);
-    recorder.wait_holding();
-    // The decoder waits on a slow report; 16 frames fill its queue.
+    blocked
+        .recv_timeout(BOUND)
+        .expect("the decoder did not pause before decoding frame 1");
     for frame_id in 2..=17 {
         core.frame(frame_id, &units[frame_id as usize - 1], false);
     }
-    std::thread::scope(|scope| {
-        // The 17th waiting frame overflows the queue; its key-frame request waits for the
-        // report under way, which is let go once the request has had ample time to start.
-        scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(300));
-            recorder.let_go();
-        });
-        core.frame(18, &units[17], false);
-    });
+    core.frame(18, &units[17], false);
+    assert_eq!(
+        recorder.said(),
+        [Report::Keyframe {
+            frame_id: 18,
+            reason: 4,
+        }]
+    );
     core.frame(19, &units[18], false);
     core.frame(20, &units[19], false);
     core.frame(21, &units[20], true);
+    core.frame(22, &units[21], false);
+    resume.send(()).expect("the decoder stopped while paused");
 
-    let said = recorder.wait_for(5);
+    recorder.wait_for(5);
+    sink.close();
+    let said = recorder.said();
     let expected = [
-        shown(1).to_vec(),
         vec![Report::Keyframe {
             frame_id: 18,
             reason: 4,
         }],
+        shown(1).to_vec(),
         shown(21).to_vec(),
     ]
     .concat();
-    assert_eq!(said, expected);
-    sink.close();
+    assert!(
+        said == expected || said == [expected, shown(22).to_vec()].concat(),
+        "unexpected reports: {said:?}"
+    );
 }
 
 #[test]

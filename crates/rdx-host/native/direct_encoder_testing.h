@@ -36,6 +36,9 @@ uint32_t rdx_direct_encoder_test_render_code_page(uint8_t *bgra, uint32_t width,
     double scale, uint32_t seed);
 /* The host clock in microseconds (the clock of the encoder's timestamps). */
 int64_t rdx_direct_encoder_test_now_us(void);
+/* Proves that this process can produce one frame through accelerated low-latency H.264. Returns an OSStatus or a
+   RDX_TEST_* status. */
+int32_t rdx_direct_encoder_test_probe_h264(void);
 
 typedef struct rdx_direct_encoder_test_decoder rdx_direct_encoder_test_decoder;
 enum { RDX_DIRECT_ENCODER_TEST_DECODE_BGRA = 0, RDX_DIRECT_ENCODER_TEST_DECODE_420V = 1 };

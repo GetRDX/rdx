@@ -3,9 +3,9 @@
 //! the presenter's own rule finds a hardware decoder. `rdx viewer codec` and the interface list
 //! only these, so the terminal offers what the app's Settings offer.
 //!
-//! On macOS the rule is the presenter's exactly: VideoToolbox's answer for HEVC and AV1, and a
-//! hardware-required VideoToolbox HEVC Main 4:4:4 decompression session probe with a 4:4:4
-//! biplanar Metal/IOSurface output (`'444v'` or `'x444'`). On Windows it is the presenter's
+//! On macOS the rule is the presenter's exactly: VideoToolbox's answer for HEVC, a hardware-required
+//! AV1 Main 8-bit 4:2:0 session probe with an NV12 Metal/IOSurface output, and a hardware-required
+//! HEVC Main 4:4:4 session probe with a 4:4:4 biplanar output (`'444v'` or `'x444'`). On Windows it is the presenter's
 //! without its last step: the default adapter decodes the codec's D3D11 profile to its output
 //! format (NV12/P010 for HEVC, NV12 for AV1, AYUV for HEVC 4:4:4), and a registered decoder of
 //! it that works with Direct3D 11 is there (falling back to any output subtype for HEVC 4:4:4,
@@ -44,7 +44,7 @@ fn decodes(codec: Codec) -> bool {
     match codec {
         // `kCMVideoCodecType_HEVC` (hvc1) and `kCMVideoCodecType_AV1` (av01).
         Codec::Hevc => macos_probe::hardware_decode_supported(u32::from_be_bytes(*b"hvc1")),
-        Codec::Av1 => macos_probe::hardware_decode_supported(u32::from_be_bytes(*b"av01")),
+        Codec::Av1 => macos_probe::av1_supported(),
         Codec::Hevc444 => macos_probe::hevc_444_supported(),
     }
 }
@@ -61,7 +61,7 @@ fn decodes(_codec: Codec) -> bool {
 
 #[cfg(target_os = "macos")]
 mod macos_probe {
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void};
     use std::ptr;
 
     type CFTypeRef = *const c_void;
@@ -88,6 +88,12 @@ mod macos_probe {
         static kCFTypeDictionaryKeyCallBacks: DictionaryKeyCallBacks;
         static kCFTypeDictionaryValueCallBacks: DictionaryValueCallBacks;
         fn CFRelease(cf: CFTypeRef);
+        fn CFDataCreate(allocator: CFTypeRef, bytes: *const u8, length: isize) -> CFTypeRef;
+        fn CFStringCreateWithCString(
+            allocator: CFTypeRef,
+            text: *const c_char,
+            encoding: u32,
+        ) -> CFTypeRef;
         fn CFNumberCreate(allocator: CFTypeRef, kind: isize, value: *const c_void) -> CFTypeRef;
         fn CFDictionaryCreate(
             allocator: CFTypeRef,
@@ -101,6 +107,15 @@ mod macos_probe {
 
     #[link(name = "CoreMedia", kind = "framework")]
     unsafe extern "C" {
+        static kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: CFTypeRef;
+        fn CMVideoFormatDescriptionCreate(
+            allocator: CFTypeRef,
+            codec_type: u32,
+            width: i32,
+            height: i32,
+            extensions: CFTypeRef,
+            format_description_out: *mut CFTypeRef,
+        ) -> OSStatus;
         fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
             allocator: CFTypeRef,
             parameter_set_count: usize,
@@ -139,8 +154,14 @@ mod macos_probe {
 
     impl Owned {
         fn new(object: CFTypeRef) -> Option<Self> {
-            (!object.is_null()).then_some(Self(object))
+            (!object.is_null()).then(|| Self(object))
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn owned_rejects_null_without_releasing_it() {
+        assert!(Owned::new(ptr::null()).is_none());
     }
 
     impl Drop for Owned {
@@ -165,45 +186,7 @@ mod macos_probe {
         unsafe { VTIsHardwareDecodeSupported(codec_type) != 0 }
     }
 
-    /// Matches `HardwareHevc444Supported()` in `native/presenter/src/direct-presenter.mm`:
-    /// probes whether VideoToolbox can create a hardware-accelerated HEVC Main 4:4:4 (8-bit,
-    /// `chroma_format_idc = 3`) decompression session with a 4:4:4 biplanar Metal/IOSurface output.
-    pub(super) fn hevc_444_supported() -> bool {
-        if !hardware_decode_supported(u32::from_be_bytes(*b"hvc1")) {
-            return false;
-        }
-        // Minimal compliant H.265 Main 4:4:4 (RExt, profile_idc=4, Level 3.1, 256x256, 8-bit 4:4:4)
-        // VPS/SPS/PPS.
-        const VPS: [u8; 22] = [
-            0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0xbe, 0x08,
-            0x00, 0x00, 0x03, 0x00, 0x00, 0x5d, 0x2c, 0x09,
-        ];
-        const SPS: [u8; 27] = [
-            0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0xbe, 0x08, 0x00, 0x00, 0x03,
-            0x00, 0x00, 0x5d, 0x90, 0x01, 0x01, 0x00, 0x80, 0xb2, 0x97, 0x25, 0xe1, 0x04,
-        ];
-        const PPS: [u8; 6] = [0x44, 0x01, 0xc0, 0x71, 0x81, 0x12];
-
-        let sets = [VPS.as_ptr(), SPS.as_ptr(), PPS.as_ptr()];
-        let sizes = [VPS.len(), SPS.len(), PPS.len()];
-        let mut raw_format = ptr::null();
-        // SAFETY: three parameter sets whose pointers remain valid for the duration of the call.
-        let status = unsafe {
-            CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                ptr::null(),
-                sets.len(),
-                sets.as_ptr(),
-                sizes.as_ptr(),
-                4,
-                ptr::null(),
-                &mut raw_format,
-            )
-        };
-        let format = Owned::new(raw_format);
-        let Some(format) = format.filter(|_| status == 0) else {
-            return false;
-        };
-
+    fn hardware_session_supported(format: &Owned, pixel_formats: &[u32]) -> bool {
         // SAFETY: static CoreFoundation and VideoToolbox symbols, retained by CFDictionaryCreate.
         let Some(decoder) = Owned::new(unsafe {
             let keys = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder];
@@ -219,7 +202,6 @@ mod macos_probe {
         }) else {
             return false;
         };
-
         // SAFETY: empty dictionary (`count == 0`, null key/value pointers permitted by CoreFoundation).
         let Some(empty) = Owned::new(unsafe {
             CFDictionaryCreate(
@@ -233,10 +215,7 @@ mod macos_probe {
         }) else {
             return false;
         };
-
-        // '444v' (8-bit 4:4:4 biplanar), falling back to 'x444' (10-bit 4:4:4 biplanar).
-        const FORMATS: [u32; 2] = [u32::from_be_bytes(*b"444v"), u32::from_be_bytes(*b"x444")];
-        for pixel_format in FORMATS {
+        for &pixel_format in pixel_formats {
             let value = pixel_format as i32;
             // SAFETY: `value` is a live i32 for the duration of CFNumberCreate.
             let Some(number) = Owned::new(unsafe {
@@ -281,6 +260,129 @@ mod macos_probe {
             }
         }
         false
+    }
+
+    pub(super) fn av1_supported() -> bool {
+        const AV1: u32 = u32::from_be_bytes(*b"av01");
+        if !hardware_decode_supported(AV1) {
+            return false;
+        }
+        // AV1-ISOBMFF av1C derived from the presenter's real baseline fixture sequence header.
+        const AV1C: [u8; 17] = [
+            0x81, 0x00, 0x0c, 0x00, 0x0a, 0x0b, 0x00, 0x00, 0x00, 0x03, 0xbf, 0xfc, 0x79, 0xb5,
+            0xf2, 0x00, 0x80,
+        ];
+        const UTF8: u32 = 0x0800_0100;
+        // SAFETY: the bytes and terminated ASCII string remain live for their Create calls.
+        let (Some(record), Some(name)) = (
+            unsafe {
+                Owned::new(CFDataCreate(
+                    ptr::null(),
+                    AV1C.as_ptr(),
+                    AV1C.len() as isize,
+                ))
+            },
+            unsafe {
+                Owned::new(CFStringCreateWithCString(
+                    ptr::null(),
+                    c"av1C".as_ptr(),
+                    UTF8,
+                ))
+            },
+        ) else {
+            return false;
+        };
+        // SAFETY: the key and value are live CF objects retained by the created dictionaries.
+        let Some(atoms) = Owned::new(unsafe {
+            let keys = [name.0];
+            let values = [record.0];
+            CFDictionaryCreate(
+                ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            )
+        }) else {
+            return false;
+        };
+        // SAFETY: the static extension key and `atoms` are live and retained by the dictionary.
+        let Some(extensions) = Owned::new(unsafe {
+            let keys = [kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms];
+            let values = [atoms.0];
+            CFDictionaryCreate(
+                ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            )
+        }) else {
+            return false;
+        };
+        let mut raw_format = ptr::null();
+        // SAFETY: `extensions` is live for the call and the output points to a live local.
+        let status = unsafe {
+            CMVideoFormatDescriptionCreate(
+                ptr::null(),
+                AV1,
+                256,
+                144,
+                extensions.0,
+                &mut raw_format,
+            )
+        };
+        let format = Owned::new(raw_format);
+        let Some(format) = format.filter(|_| status == 0) else {
+            return false;
+        };
+        hardware_session_supported(&format, &[u32::from_be_bytes(*b"420v")])
+    }
+
+    /// Matches `HardwareHevc444Supported()` in `native/presenter/src/direct-presenter.mm`:
+    /// probes whether VideoToolbox can create a hardware-accelerated HEVC Main 4:4:4 (8-bit,
+    /// `chroma_format_idc = 3`) decompression session with a 4:4:4 biplanar Metal/IOSurface output.
+    pub(super) fn hevc_444_supported() -> bool {
+        if !hardware_decode_supported(u32::from_be_bytes(*b"hvc1")) {
+            return false;
+        }
+        // Minimal compliant H.265 Main 4:4:4 (RExt, profile_idc=4, Level 3.1, 256x256, 8-bit 4:4:4)
+        // VPS/SPS/PPS.
+        const VPS: [u8; 22] = [
+            0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0xbe, 0x08,
+            0x00, 0x00, 0x03, 0x00, 0x00, 0x5d, 0x2c, 0x09,
+        ];
+        const SPS: [u8; 27] = [
+            0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0xbe, 0x08, 0x00, 0x00, 0x03,
+            0x00, 0x00, 0x5d, 0x90, 0x01, 0x01, 0x00, 0x80, 0xb2, 0x97, 0x25, 0xe1, 0x04,
+        ];
+        const PPS: [u8; 6] = [0x44, 0x01, 0xc0, 0x71, 0x81, 0x12];
+
+        let sets = [VPS.as_ptr(), SPS.as_ptr(), PPS.as_ptr()];
+        let sizes = [VPS.len(), SPS.len(), PPS.len()];
+        let mut raw_format = ptr::null();
+        // SAFETY: three parameter sets whose pointers remain valid for the duration of the call.
+        let status = unsafe {
+            CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                ptr::null(),
+                sets.len(),
+                sets.as_ptr(),
+                sizes.as_ptr(),
+                4,
+                ptr::null(),
+                &mut raw_format,
+            )
+        };
+        let format = Owned::new(raw_format);
+        let Some(format) = format.filter(|_| status == 0) else {
+            return false;
+        };
+
+        // '444v' (8-bit 4:4:4 biplanar), falling back to 'x444' (10-bit 4:4:4 biplanar).
+        const FORMATS: [u32; 2] = [u32::from_be_bytes(*b"444v"), u32::from_be_bytes(*b"x444")];
+        hardware_session_supported(&format, &FORMATS)
     }
 }
 

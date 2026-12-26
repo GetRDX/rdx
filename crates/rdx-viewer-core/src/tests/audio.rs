@@ -8,7 +8,7 @@
 //! does.
 
 use super::host::{self, Command, Host, HostOptions, Sound};
-use super::{pair, wait_for, Root, Shell, Viewer, PATIENCE};
+use super::{pair, wait_for, wait_until, Root, Shell, Viewer, PATIENCE};
 use crate::audio_port::{rdx_viewer_audio_render, rdx_viewer_session_release_audio_port};
 use crate::facade::*;
 use crate::frame_sink::RdxViewerSession;
@@ -76,7 +76,7 @@ impl Device {
     /// One call, made when the device's period comes: its output reaches the device one
     /// period from now.
     fn pull(&mut self) -> Vec<f32> {
-        std::thread::sleep(self.next.saturating_duration_since(Instant::now()));
+        wait_until(self.next);
         self.next = self.next.max(Instant::now() - CALL) + CALL;
         let mut out = vec![f32::NAN; CALL_FRAMES as usize * 2];
         let output_time_us = crate::clock::now_us() + CALL.as_micros() as i64;

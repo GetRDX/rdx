@@ -4,10 +4,18 @@
 
 Open one pull request against `main` here for changes to the host, CLI, TUI, guest, and desktop viewers. Use a fork. You can contribute without Write access.
 
-1. Open a [contributor access request](.github/ISSUE_TEMPLATE/contributor_access.md) with a short description of the change. Wait until your handle appears in the [approved contributor list](.github/allowed-contributors.json) on `main`.
+1. Open a [contributor access request](.github/ISSUE_TEMPLATE/contributor_access.md) with a short description of the change. Wait for a maintainer to confirm that your handle appears in the [approved contributor list](.github/allowed-contributors.json) on `main` and your account can run CI.
 2. Prepare your branch with the privacy checks below. Review every commit before pushing it. Forks, branches, pull request text, comments, and CI logs may be visible immediately.
 3. A maintainer checks the author, latest revision, and any workflow or dependency changes before allowing external CI to run. Updates and reruns must come from approved accounts. The [contributor gate](.github/workflows/pr-contributor-gate.yml) checks the author when a pull request opens, reopens, or changes. It closes requests from unlisted authors and requests for which it cannot verify the list.
 4. Resolve review threads and keep the branch current. Permission to run CI and approval to merge are separate decisions.
+
+## Approve a contributor
+
+Maintainers review the account and proposed change first. Merge a pull request that adds the handle to the approved list, then add the same GitHub account to the repository’s Actions policy for code workflows. Keep approval for every external fork run enabled. Contributors do not need Write access.
+
+Only the contributor gate may use `pull_request_target`. It reads the approved list from the default branch and never checks out the proposed code. If the gate fails to start, resolve the policy error and verify a successful gate run on the current revision before merging.
+
+To revoke access, remove the account from the code workflow policy first. Cancel outstanding runs, review open pull requests and remove the handle from the list on `main`.
 
 ## CI and development builds
 

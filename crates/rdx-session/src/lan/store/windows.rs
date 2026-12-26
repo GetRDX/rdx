@@ -2295,15 +2295,20 @@ mod tests {
     #[test]
     fn kept_program_accepts_case_differences_and_concurrent_delete_handles_but_rejects_open_acls() {
         let fixture = Fixture::new();
-        let channel = fixture.root().parent().unwrap().to_path_buf();
+        let original_channel = fixture.root().parent().unwrap().to_path_buf();
+        let channel = std::fs::canonicalize(&original_channel).unwrap();
         let sid = current_sid().unwrap();
         let program = channel.join("rdx.exe");
         drop(stage_private(&program, b"bin", &sid).unwrap());
 
         assert!(is_kept_program(&program));
+        let original_program = original_channel.join("rdx.exe");
+        let canonical = std::fs::canonicalize(&program).unwrap();
+        if !same_canonical_path(&canonical, &original_program) {
+            assert!(!is_kept_program(&original_program));
+        }
 
         // Drive-letter and directory case differences in saved CLI paths must not cause refusal.
-        let canonical = std::fs::canonicalize(&program).unwrap();
         let plain = canonical
             .to_str()
             .unwrap()

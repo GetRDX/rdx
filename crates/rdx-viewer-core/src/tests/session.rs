@@ -838,8 +838,6 @@ fn an_app_window_gaining_focus_sends_this_computers_text_once_while_it_is_unchan
     );
     viewer.seen.wait_for_state(PRESENTING);
 
-    // The host takes part a moment after it let the viewer in: the change waits for it.
-    viewer.session.app_window_focus_changed(true);
     wait_for("the first text", || {
         logged(
             &viewer,

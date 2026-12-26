@@ -1082,6 +1082,12 @@ mod tests {
     #[test]
     #[ignore = "started by the tests below as a process that runs from a viewer tree"]
     fn a_stand_in_that_waits() {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let mut ready = std::io::stderr();
+            std::io::Write::write_all(&mut ready, &[0]).unwrap();
+            std::io::Write::flush(&mut ready).unwrap();
+        }
         let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
     }
 

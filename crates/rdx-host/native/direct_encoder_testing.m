@@ -40,6 +40,45 @@ CVPixelBufferRef rdx_direct_encoder_test_buffer(uint32_t width, uint32_t height,
     return pixels;
 }
 
+int32_t rdx_direct_encoder_test_probe_h264(void) {
+    @autoreleasepool {
+        NSDictionary *specification = @{
+            (id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES,
+            (id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl: @YES,
+        };
+        VTCompressionSessionRef session = NULL;
+        CVPixelBufferRef pixels = NULL;
+        __block int32_t outputStatus = RDX_TEST_NO_PICTURE;
+        OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, 640, 400, kCMVideoCodecType_H264,
+            (__bridge CFDictionaryRef)specification, NULL, kCFAllocatorDefault, NULL, NULL, &session);
+        if (status == noErr) status = VTCompressionSessionPrepareToEncodeFrames(session);
+        if (status == noErr) {
+            pixels = rdx_direct_encoder_test_buffer(640, 400, 0xffffff);
+            if (!pixels) status = RDX_TEST_FAILED;
+        }
+        if (status == noErr) {
+            status = VTCompressionSessionEncodeFrameWithOutputHandler(session, pixels, CMTimeMake(0, 1),
+                kCMTimeInvalid, NULL, NULL,
+                ^(OSStatus callbackStatus, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
+                    if (callbackStatus != noErr) {
+                        outputStatus = callbackStatus;
+                    } else if (sample && !(flags & kVTEncodeInfo_FrameDropped) &&
+                        CMSampleBufferDataIsReady(sample) && CMSampleBufferGetTotalSampleSize(sample) > 0) {
+                        outputStatus = noErr;
+                    }
+                });
+        }
+        if (status == noErr) status = VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
+        if (status == noErr) status = outputStatus;
+        if (session) {
+            VTCompressionSessionInvalidate(session);
+            CFRelease(session);
+        }
+        if (pixels) CVPixelBufferRelease(pixels);
+        return status;
+    }
+}
+
 /* BT.709 luma and colour differences of BGRA codes, in video range (16-235, 16-240). */
 static double rdx_test_luma(const uint8_t *bgra) {
     return 0.2126 * bgra[2] + 0.7152 * bgra[1] + 0.0722 * bgra[0];

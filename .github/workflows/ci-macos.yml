@@ -28,15 +28,16 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+          package-manager-cache: false
       - name: Install current stable Rust and ensure cmake
         run: |
           set -euo pipefail
@@ -47,6 +48,8 @@ jobs:
         with:
           shared-key: ci-macos
       - name: Clippy and test Rust workspace
+        env:
+          RUST_TEST_THREADS: '1'
         run: |
           set -euo pipefail
           ulimit -Sn 8192 2>/dev/null || true
@@ -79,21 +82,25 @@ jobs:
 
   desktop:
     name: macOS desktop bundle
+    # Request at most two Macs at once. GitHub cancelled jobs that waited too long for a runner.
+    needs: features
+    if: ${{ !cancelled() }}
     runs-on: macos-15
     timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: stable
       CARGO_BUILD_JOBS: 3
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24'
+          package-manager-cache: false
       - name: Check the native toolchain
         run: |
           set -euo pipefail
@@ -121,6 +128,7 @@ jobs:
           set -euo pipefail
           node native/presenter/build.mjs ios-check
           out="$RUNNER_TEMP/rdx-unsigned"
+          cargo fetch --locked --manifest-path apps/interface/Cargo.toml
           python3 scripts/app/check_nested_interface.py --out "$out"
           plutil -lint "$out"/*.app/Contents/Info.plist "$out"/*.app/Contents/Helpers/*.app/Contents/Info.plist
           git diff --exit-code HEAD -- Cargo.lock apps/interface/Cargo.lock
@@ -133,7 +141,7 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
       CARGO_BUILD_JOBS: 3
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
@@ -147,16 +155,20 @@ jobs:
       - name: Run macOS Python and native input fixtures
         run: scripts/python_tests.sh --macos-only
       - name: Check host, viewer, and CLI release settings with synthetic pins
+        env:
+          RUST_TEST_THREADS: '1'
         run: scripts/check_macos_features.sh
 
   preview:
     name: CLI preview (macos-15)
+    needs: macos
+    if: ${{ !cancelled() }}
     runs-on: macos-15
     timeout-minutes: 75
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
