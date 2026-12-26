@@ -649,7 +649,7 @@ impl PortFacts {
         for protocol in PROTOCOLS {
             let facts = self.facts(protocol);
             let active = facts.active_lan_profiles();
-            if active & PROFILE_PRIVATE != 0 || facts.is_public_network() {
+            if active & PROFILE_PRIVATE != 0 || self.is_public_network() {
                 let state = facts.state_on(Network::Lan, PROFILE_PRIVATE, Slot::Private, overflow);
                 self.record_plan(
                     &mut plan,
@@ -2824,6 +2824,69 @@ mod tests {
         public_and_domain_admitted.tcp.rdx_domain = RDX_ON;
         public_and_domain_admitted.udp.rdx_domain = RDX_ON;
         assert!(public_and_domain_admitted.only_public_network_blocking());
+    }
+
+    #[test]
+    fn asymmetric_public_profile_plans_private_rules_for_both_protocols() {
+        for (lan_profiles, domain_admitted) in [
+            (PROFILE_PUBLIC, false),
+            (PROFILE_DOMAIN | PROFILE_PUBLIC, true),
+        ] {
+            for tcp_allowed_on_public in [true, false] {
+                let mut before =
+                    with_lan_profiles(read(0, &[], RDX_ABSENT, RDX_ABSENT), lan_profiles);
+                if domain_admitted {
+                    for facts in [&mut before.tcp, &mut before.udp] {
+                        let idx = facts.rule_count as usize;
+                        facts.rules[idx] = rule(true, PROFILE_DOMAIN, false, false);
+                        facts.rule_count += 1;
+                        facts.rdx_domain = RDX_ON;
+                    }
+                }
+                let allowed_facts = if tcp_allowed_on_public {
+                    &mut before.tcp
+                } else {
+                    &mut before.udp
+                };
+                let idx = allowed_facts.rule_count as usize;
+                allowed_facts.rules[idx] = rule(true, PROFILE_PUBLIC, false, false);
+                allowed_facts.rule_count += 1;
+
+                assert!(before.is_public_network());
+                assert!(!before.only_public_network_blocking());
+                if tcp_allowed_on_public {
+                    assert_eq!(before.state(Protocol::Tcp, Network::Lan), State::Admitted);
+                    assert_eq!(
+                        before.state(Protocol::Udp, Network::Lan),
+                        State::PublicNetwork
+                    );
+                } else {
+                    assert_eq!(
+                        before.state(Protocol::Tcp, Network::Lan),
+                        State::PublicNetwork
+                    );
+                    assert_eq!(before.state(Protocol::Udp, Network::Lan), State::Admitted);
+                }
+
+                let plan = before.plan(Mode::Explicit);
+                assert_eq!(
+                    plan.changes,
+                    adds(&[private(Protocol::Tcp), private(Protocol::Udp)])
+                );
+                assert!(plan.lan && !plan.tailscale && plan.removals.is_empty());
+                assert!(!script_for(&plan, r"C:\RDX\rdx-host.exe").contains("-Profile Public"));
+
+                let mut after = before;
+                for facts in [&mut after.tcp, &mut after.udp] {
+                    let idx = facts.rule_count as usize;
+                    facts.rules[idx] = rule(true, PROFILE_PRIVATE, false, false);
+                    facts.rule_count += 1;
+                    facts.rdx_private = RDX_ON;
+                }
+                assert!(after.only_public_network_blocking());
+                assert!(after.plan(Mode::Explicit).is_empty());
+            }
+        }
     }
 
     #[test]

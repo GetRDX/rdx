@@ -189,8 +189,7 @@ impl Again {
 }
 
 fn network_names(lan: bool, tailscale: bool, lan_profiles: u32) -> Option<&'static str> {
-    let domain_only = lan_profiles
-        & (firewall::PROFILE_DOMAIN | firewall::PROFILE_PRIVATE | firewall::PROFILE_PUBLIC)
+    let domain_only = (lan_profiles & (firewall::PROFILE_DOMAIN | firewall::PROFILE_PRIVATE))
         == firewall::PROFILE_DOMAIN;
     match (lan, tailscale, domain_only) {
         (true, true, true) => Some("the domain network and Tailscale"),
@@ -509,12 +508,10 @@ fn push_unique_host(hosts: &mut Vec<PathBuf>, candidate: PathBuf) {
     let Ok(candidate_program) = rule_program(&candidate) else {
         return;
     };
+    let candidate_folded = candidate_program.as_str().to_lowercase();
     let duplicate = hosts.iter().any(|host| {
-        rule_program(host).is_ok_and(|existing| {
-            existing
-                .as_str()
-                .eq_ignore_ascii_case(candidate_program.as_str())
-        })
+        rule_program(host)
+            .is_ok_and(|existing| existing.as_str().to_lowercase() == candidate_folded)
     });
     if !duplicate {
         hosts.push(candidate);
@@ -1286,6 +1283,22 @@ pub(crate) mod tests {
         let second = PathBuf::from(r"C:\Program Files\RDX\rdx-host.exe");
         push_unique_host(&mut hosts, second.clone());
         assert_eq!(hosts, vec![PathBuf::from(r"C:\RDX\rdx-host.exe"), second]);
+
+        let unicode_first = PathBuf::from(r"C:\RDX\Zoë\rdx-host.exe");
+        let mut unicode_hosts = vec![unicode_first.clone()];
+        push_unique_host(
+            &mut unicode_hosts,
+            PathBuf::from(r"C:\RDX\ZOË\rdx-host.exe"),
+        );
+        push_unique_host(
+            &mut unicode_hosts,
+            PathBuf::from(r"\\?\C:\RDX\ZOË\RDX-HOST.EXE"),
+        );
+        assert_eq!(unicode_hosts, vec![unicode_first]);
+        assert_eq!(
+            rule_names(&program(r"C:\RDX\Zoë\rdx-host.exe"), "development"),
+            rule_names(&program(r"C:\RDX\ZOË\rdx-host.exe"), "development")
+        );
     }
 
     #[test]
@@ -1386,6 +1399,29 @@ pub(crate) mod tests {
             Some("Windows Defender Firewall now admits this host on the domain network and Tailscale.")
         );
 
+        let domain_and_public = HostInbound {
+            tcp: inbound(State::NoRule, State::Admitted),
+            udp: all(State::Admitted),
+            lan_profiles: firewall::PROFILE_DOMAIN | firewall::PROFILE_PUBLIC,
+        };
+        let domain_and_public_text = guidance_for(&domain_and_public, Again::Nothing).unwrap();
+        assert!(
+            domain_and_public_text.contains("on the domain network,"),
+            "{domain_and_public_text}"
+        );
+        assert!(
+            !domain_and_public_text.contains("private LAN"),
+            "{domain_and_public_text}"
+        );
+        assert_eq!(
+            network_names(
+                true,
+                true,
+                firewall::PROFILE_DOMAIN | firewall::PROFILE_PUBLIC
+            ),
+            Some("the domain network and Tailscale")
+        );
+
         let mixed = HostInbound {
             tcp: inbound(State::NoRule, State::Admitted),
             udp: all(State::Admitted),
@@ -1393,5 +1429,23 @@ pub(crate) mod tests {
         };
         let mixed_text = guidance_for(&mixed, Again::Nothing).unwrap();
         assert!(mixed_text.contains("on the private LAN,"), "{mixed_text}");
+
+        for lan_profiles in [
+            0,
+            firewall::PROFILE_PRIVATE,
+            firewall::PROFILE_PRIVATE | firewall::PROFILE_DOMAIN,
+            firewall::PROFILE_PUBLIC,
+        ] {
+            assert_eq!(
+                network_names(true, false, lan_profiles),
+                Some("the private LAN"),
+                "lan_profiles={lan_profiles:#x}"
+            );
+            assert_eq!(
+                network_names(true, true, lan_profiles),
+                Some("the private LAN and Tailscale"),
+                "lan_profiles={lan_profiles:#x}"
+            );
+        }
     }
 }
