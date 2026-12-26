@@ -49,6 +49,16 @@ FORBIDDEN_PRIVATE_WORKFLOWS = frozenset({
 })
 
 
+class NativeWorkflowEnvironmentContracts(unittest.TestCase):
+    def test_native_workflows_use_deterministic_direct_media_seed(self):
+        for workflow in ("ci-linux.yml", "ci-macos.yml", "ci-windows.yml"):
+            with self.subTest(workflow=workflow):
+                document = policy.parse_strict_workflow_yaml(
+                    (WORKFLOWS_DIR / workflow).read_text(encoding="utf-8")
+                )
+                self.assertEqual(document["env"]["RDX_DM_SEED"], "20261102")
+
+
 class PublicWorkflowSecurityContracts(unittest.TestCase):
     """Static supply-chain, parser-soundness, and runner-isolation invariants."""
 
