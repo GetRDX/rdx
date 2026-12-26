@@ -8,8 +8,9 @@ on:
 permissions:
   contents: read
 
+# The event is in the group so that a manual run on main does not queue behind the push run of the same commit.
 concurrency:
-  group: check-${{ github.ref }}
+  group: check-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -241,5 +242,9 @@ jobs:
           set -euo pipefail
           rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown --no-self-update
           scripts/ci_linux_tool.sh wasm-bindgen
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: check-guest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test packet backends and load the built guest page in the relay
         run: scripts/check_guest_package.sh
