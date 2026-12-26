@@ -44,9 +44,16 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update
           echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
           command -v cmake >/dev/null 2>&1 || brew install cmake
+      # Cargo compares the file times of path dependencies with the cached build, and a checkout makes every file new, so
+      # GPUI would be rebuilt each run. The cache key holds the contents of vendor/, so a fixed time cannot hide a change.
+      - name: Give the vendored crates a fixed file time
+        run: find vendor -exec touch -h -t 202001010000 {} +
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-macos
+          shared-key: ci-macos-${{ hashFiles('vendor/**') }}
+          workspaces: |
+            .
+            apps/interface
       - name: Clippy and test Rust workspace
         env:
           RUST_TEST_THREADS: '1'
@@ -107,6 +114,25 @@ jobs:
           xcrun --find metal
           rustup toolchain install stable --profile minimal --no-self-update
           command -v cmake >/dev/null 2>&1 || brew install cmake
+      # Cargo compares the file times of path dependencies with the cached build, and a checkout makes every file new, so
+      # GPUI would be rebuilt each run. The cache key holds the contents of vendor/, so a fixed time cannot hide a change.
+      - name: Give the vendored crates a fixed file time
+        run: find vendor -exec touch -h -t 202001010000 {} +
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-macos-desktop-${{ hashFiles('vendor/**') }}
+          workspaces: |
+            .
+            apps/interface
+          cache-directories: ${{ runner.temp }}/rdx-stamp
+      # The packaged interface build discards its C crates unless a stamp in its target names their flags, and the cache
+      # action drops loose files there, so the stamp is cached beside the build it describes.
+      - name: Restore the stamp of the cached interface build
+        run: |
+          set -euo pipefail
+          release=apps/interface/target/interface-bundle/release
+          mkdir -p "$RUNNER_TEMP/rdx-stamp" "$release"
+          find "$RUNNER_TEMP/rdx-stamp" -type f -exec cp {} "$release/" \;
       - name: Build Swift bindings and run SwiftPM tests
         run: |
           set -euo pipefail
@@ -122,6 +148,7 @@ jobs:
           node native/presenter/test-av1-parse.mjs
       - name: Compile the shared presenter and verify the unsigned interface bundle
         env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/apps/interface/target
           CARGO_PROFILE_RELEASE_LTO: 'off'
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: |
@@ -130,6 +157,7 @@ jobs:
           out="$RUNNER_TEMP/rdx-unsigned"
           cargo fetch --locked --manifest-path apps/interface/Cargo.toml
           python3 scripts/app/check_nested_interface.py --out "$out"
+          cp apps/interface/target/interface-bundle/release/.rdx-interface-c-flags "$RUNNER_TEMP/rdx-stamp/"
           plutil -lint "$out"/*.app/Contents/Info.plist "$out"/*.app/Contents/Helpers/*.app/Contents/Info.plist
           git diff --exit-code HEAD -- Cargo.lock apps/interface/Cargo.lock
 
@@ -152,6 +180,9 @@ jobs:
           set -euo pipefail
           rustup toolchain install stable --profile minimal --component clippy --no-self-update
           command -v cmake >/dev/null || brew install cmake
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-macos-features
       - name: Run macOS Python and native input fixtures
         run: scripts/python_tests.sh --macos-only
       - name: Check host, viewer, and CLI release settings with synthetic pins

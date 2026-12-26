@@ -8,8 +8,9 @@ on:
 permissions:
   contents: read
 
+# The event is in the group so that a manual run on main does not queue behind the push run of the same commit.
 concurrency:
-  group: ci-linux-${{ github.ref }}
+  group: ci-linux-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -58,9 +59,16 @@ jobs:
           set -euo pipefail
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update
           echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+      # Cargo compares the file times of path dependencies with the cached build, and a checkout makes every file new, so
+      # GPUI would be rebuilt each run. The cache key holds the contents of vendor/, so a fixed time cannot hide a change.
+      - name: Give the vendored crates a fixed file time
+        run: find vendor -exec touch -h -t 202001010000 {} +
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-linux
+          shared-key: ci-linux-${{ hashFiles('vendor/**') }}
+          workspaces: |
+            .
+            apps/interface
       - name: Check Rust formatting
         run: |
           set -euo pipefail
