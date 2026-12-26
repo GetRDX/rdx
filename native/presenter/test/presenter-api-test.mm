@@ -922,6 +922,51 @@ void ThePresenterDecodesHevcFromTheCore(const std::vector<AccessUnit>& units) {
   rdx_presenter_sink_destroy(sink);
 }
 
+bool FixtureAv1DecodesInHardware() {
+  rdx_av1::TemporalUnit unit;
+  CHECK(rdx_av1::AnalyzeTemporalUnit(av1_fixture::kUnit0.data(), av1_fixture::kUnit0.size(), {}, unit) ==
+        rdx_av1::Analysis::kOk);
+  const std::vector<uint8_t> record = rdx_av1::ConfigRecord(unit.sequence, unit.sequence_header_obu);
+  NSDictionary* extensions = @{
+    (__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms:
+        @{ @"av1C" : [NSData dataWithBytes:record.data() length:record.size()] },
+  };
+  CMVideoFormatDescriptionRef format = nullptr;
+  const OSStatus format_status = CMVideoFormatDescriptionCreate(
+      kCFAllocatorDefault, rdx_present::kVideoCodecTypeAv1, static_cast<int32_t>(unit.sequence.width),
+      static_cast<int32_t>(unit.sequence.height), (__bridge CFDictionaryRef)extensions, &format);
+  CHECK(format_status == noErr && format);
+  if (format_status != noErr || !format) {
+    if (format) CFRelease(format);
+    return false;
+  }
+
+  if (!VTIsHardwareDecodeSupported(rdx_present::kVideoCodecTypeAv1)) {
+    CFRelease(format);
+    return false;
+  }
+  NSDictionary* decoder = @{
+    (__bridge NSString*)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES,
+  };
+  NSDictionary* output = @{
+    (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+    (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey: @YES,
+    (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{},
+  };
+  VTDecompressionSessionRef session = nullptr;
+  const OSStatus status = VTDecompressionSessionCreate(kCFAllocatorDefault, format, (__bridge CFDictionaryRef)decoder,
+                                                       (__bridge CFDictionaryRef)output, nullptr, &session);
+  const bool supported = status == noErr && session;
+  const bool unavailable = status == kVTCouldNotFindVideoDecoderErr && !session;
+  CHECK(supported || unavailable);
+  if (session) {
+    VTDecompressionSessionInvalidate(session);
+    CFRelease(session);
+  }
+  CFRelease(format);
+  return supported;
+}
+
 // A presenter on a Mac with an AV1 decoder in hardware (the M3 and later) says so to the core, and decodes the AV1
 // temporal units of an attempt that runs in it, as the Windows host sends them (av1-fixture.h: libaom's, in the wire's
 // form). A Mac without one offers no AV1, and is not asked to decode it here. A new attempt's first frame must be a
@@ -935,10 +980,11 @@ void ThePresenterDecodesAv1FromTheCore() {
   if (!sink) return;
   rdx_frame_sink core{};
   rdx_presenter_sink_frame_sink(sink, &core);
-  const bool has_av1 = VTIsHardwareDecodeSupported(rdx_present::kVideoCodecTypeAv1);
+  const bool has_av1 = FixtureAv1DecodesInHardware();
+  CHECK((core.decoders & RDX_FRAME_CODEC_BIT(RDX_FRAME_CODEC_H264)) != 0);
   CHECK(((core.decoders & RDX_FRAME_CODEC_BIT(RDX_FRAME_CODEC_AV1)) != 0) == has_av1);
-  std::printf("presenter library: AV1 decode in hardware %s\n", has_av1 ? "yes, decoded" : "no, not asked");
   if (!has_av1) {
+    std::printf("presenter library: no AV1 hardware session, 0 decoded reports\n");
     rdx_presenter_close(rdx_presenter_sink_presenter(sink));
     rdx_presenter_sink_destroy(sink);
     return;
@@ -973,6 +1019,7 @@ void ThePresenterDecodesAv1FromTheCore() {
     std::lock_guard<std::mutex> guard(reports.mutex);
     CHECK(reports.key_requests.size() == 1 && reports.key_requests[0].reason == kRecoverStreamError);
     CHECK(reports.decoded.size() == units.size() + 1 && reports.failed.empty());
+    std::printf("presenter library: AV1 hardware session, %zu decoded reports\n", reports.decoded.size());
   }
   rdx_presenter_close(rdx_presenter_sink_presenter(sink));
   rdx_presenter_sink_destroy(sink);

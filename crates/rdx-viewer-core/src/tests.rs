@@ -114,6 +114,19 @@ fn wait_for(what: &str, is_so: impl FnMut() -> bool) {
     wait_for_within(PATIENCE, what, is_so);
 }
 
+fn wait_until(due: Instant) {
+    loop {
+        let left = due.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        std::thread::sleep((left / 5).clamp(Duration::from_micros(200), Duration::from_millis(2)));
+        #[cfg(not(target_os = "macos"))]
+        std::thread::sleep(left);
+    }
+}
+
 /// `wait_for` for something that cannot happen before `span` is out.
 fn wait_for_within(span: Duration, what: &str, mut is_so: impl FnMut() -> bool) {
     let until = Instant::now() + span;
