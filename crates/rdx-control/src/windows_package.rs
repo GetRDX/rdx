@@ -39,7 +39,7 @@ fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 
-fn reject_reparse_points(path: &Path) -> io::Result<()> {
+pub(crate) fn reject_reparse_points(path: &Path) -> io::Result<()> {
     for part in path.ancestors() {
         let attributes = fs::symlink_metadata(part)?.file_attributes();
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {

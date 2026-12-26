@@ -22,7 +22,10 @@ use windows_sys::Win32::{
             GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST, IF_TYPE_ETHERNET_CSMACD,
             IF_TYPE_IEEE80211, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2,
         },
-        Ndis::{IfOperStatusUp, NdisPhysicalMedium802_3, TUNNEL_TYPE_NONE},
+        Ndis::{
+            IfOperStatusUp, NdisPhysicalMedium802_3, NdisPhysicalMediumUnspecified,
+            NET_IF_ACCESS_BROADCAST, TUNNEL_TYPE_NONE,
+        },
     },
     Networking::WinSock::{
         IpDadStatePreferred, AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
@@ -37,7 +40,9 @@ const _: () = {
     assert!(windows_rule::IF_TYPE_ETHERNET_CSMACD == IF_TYPE_ETHERNET_CSMACD);
     assert!(windows_rule::IF_TYPE_SOFTWARE_LOOPBACK == IF_TYPE_SOFTWARE_LOOPBACK);
     assert!(windows_rule::IF_TYPE_IEEE80211 == IF_TYPE_IEEE80211);
+    assert!(windows_rule::NDIS_PHYSICAL_MEDIUM_UNSPECIFIED == NdisPhysicalMediumUnspecified);
     assert!(windows_rule::NDIS_PHYSICAL_MEDIUM_802_3 == NdisPhysicalMedium802_3);
+    assert!(windows_rule::NET_IF_ACCESS_BROADCAST == NET_IF_ACCESS_BROADCAST);
     assert!(windows_rule::IF_OPER_STATUS_UP == IfOperStatusUp);
     assert!(windows_rule::IP_DAD_STATE_PREFERRED == IpDadStatePreferred);
 };
@@ -130,6 +135,7 @@ fn interfaces(first: *const IP_ADAPTER_ADDRESSES_LH) -> Option<Vec<Interface>> {
             if_type: row.Type,
             flags: row.InterfaceAndOperStatusFlags._bitfield,
             physical_medium: row.PhysicalMediumType,
+            access_type: row.AccessType,
             oper_status: row.OperStatus,
             adapter_oper_status: current.OperStatus,
             is_tunnel: current.TunnelType != TUNNEL_TYPE_NONE || row.TunnelType != TUNNEL_TYPE_NONE,

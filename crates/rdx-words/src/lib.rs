@@ -102,6 +102,22 @@ pub const OPEN_LOCAL_NETWORK_SETTINGS: &str = "Open Local Network Settings";
 pub const LOCAL_NETWORK_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";
 
+pub const OPEN_WINDOWS_NETWORK_SETTINGS: &str = "Open Network Settings";
+
+pub const WINDOWS_NETWORK_SETTINGS_URL: &str = "ms-settings:network-status";
+
+pub const FIREWALL_PUBLIC_NETWORK: &str = "Windows has this network set to Public, so Windows \
+    Defender Firewall blocks local connections. Switch this network to Private in Windows Network \
+    Settings.";
+
+pub const FIREWALL_PUBLIC_NETWORK_UDP: &str = "Windows has this network set to Public, so Windows \
+    Defender Firewall blocks UDP video traffic for local connections. Switch this network to \
+    Private in Windows Network Settings.";
+
+pub const FIREWALL_PUBLIC_NETWORK_AFTER_ALLOW: &str = "Private network firewall rules are in \
+    place, but Windows still has this network set to Public. Switch this network to Private in \
+    Windows Network Settings.";
+
 /// What an empty Local group says once this network was searched to the end.
 pub const NONE_ON_THIS_NETWORK: &str = "None found on this network.";
 
@@ -151,6 +167,10 @@ pub const CONNECTION_FAILED_REASON: &str = "The host connection failed.";
 /// from to the invitation's Tailscale route.
 pub const PAIRING_TIMED_OUT: &str =
     "The host did not answer in time. Check that it is on and on this network, then try again.";
+
+pub const PAIRING_CONNECT_TIMED_OUT: &str = "Could not reach the host on this network. Check \
+    the host's firewall and network settings (on Windows, make sure the network profile is set \
+    to Private), then try again.";
 
 /// What a pairing ends with when the exchange answered that it is busy; it is said where
 /// [`PAIRING_TIMED_OUT`] is. That answer comes from this device's own limit on pairing work

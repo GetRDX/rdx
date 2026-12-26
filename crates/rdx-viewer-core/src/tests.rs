@@ -1762,6 +1762,61 @@ fn no_offer_is_made_while_no_listed_address_is_on_link() {
     assert_eq!(host.seen.offers().len(), 1);
 }
 
+#[test]
+fn empty_path_list_is_logged_distinctly_from_unusable_addresses() {
+    let host = Host::start(HostOptions {
+        list: Vec::new(),
+        ..HostOptions::default()
+    });
+    let viewer = Viewer::join_with(&host, true);
+    wait_for("the missing path list notice", || {
+        viewer
+            .lines()
+            .iter()
+            .any(|line| line == "path: host offered no path list")
+    });
+    let lines = viewer.lines().join("\n");
+    assert!(
+        !lines.contains("no offered address can be used from this network"),
+        "{lines}"
+    );
+    assert_eq!(host.seen.offers().len(), 0);
+    host.send(Command::List(vec![host::wired()]));
+    viewer.seen.wait_for_state(SessionState::Presenting);
+}
+
+#[test]
+fn unanswered_udp_hello_is_logged_without_addresses() {
+    let host = Host::start(HostOptions {
+        drops_udp_hello: true,
+        ..HostOptions::default()
+    });
+    let viewer = Viewer::join_with(&host, true);
+    wait_for("the unanswered UDP HELLO notice", || {
+        viewer
+            .lines()
+            .iter()
+            .any(|line| line == "path: UDP HELLO unanswered")
+    });
+    let path_lines: Vec<String> = viewer
+        .lines()
+        .into_iter()
+        .filter(|line| line.starts_with("path: "))
+        .collect();
+    assert!(
+        path_lines
+            .iter()
+            .any(|line| line == "path: UDP HELLO unanswered"),
+        "{path_lines:?}"
+    );
+    assert!(
+        path_lines
+            .iter()
+            .all(|line| !line.contains("127.0.0.1") && !line.contains("::1")),
+        "{path_lines:?}"
+    );
+}
+
 /// The watchdog: a presenter that stops answering holds the attempt's receive thread, so
 /// the endpoint cannot notice anything itself. After 3 s the core ends the attempt as
 /// `no_video`, and a presenter that answers again gets the next one.
