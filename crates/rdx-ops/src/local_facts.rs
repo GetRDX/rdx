@@ -600,13 +600,19 @@ mod tests {
         // A read that ends while the caller still waits is said, and the caller is asked
         // meanwhile.
         let asked = std::cell::Cell::new(0);
+        let (release, released) = std::sync::mpsc::channel();
         let said = lines_while(
-            || {
-                std::thread::sleep(Duration::from_millis(120));
+            move || {
+                released
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("caller did not poll before the deadline");
                 vec!["early".to_owned()]
             },
             &mut || {
                 asked.set(asked.get() + 1);
+                if asked.get() == 1 {
+                    release.send(()).expect("reader stopped before release");
+                }
                 true
             },
         );

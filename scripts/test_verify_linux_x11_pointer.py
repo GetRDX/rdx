@@ -8,10 +8,11 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import verify_linux_x11_desktop as desktop_verifier  # noqa: E402
-from verify_linux_x11_pointer import Xi2Parser, stop_desktop_example  # noqa: E402
+from verify_linux_x11_pointer import Xi2Parser, process_identity, stop_desktop_example  # noqa: E402
 
 # The RawMotion, Motion and DeviceChanged blocks are copied from a real Xvfb run;
 # the button blocks use the same layout (RawButtonPress 15, RawButtonRelease 16)
@@ -91,6 +92,17 @@ class Xi2ParserTest(unittest.TestCase):
             ("release", 4, 3, 0.0, 0.0),
             ("motion", 6, 0, 9.0, 0.0),
         ])
+
+
+class ProcessIdentityTest(unittest.TestCase):
+    def test_process_disappearing_during_stat_read_is_absent(self):
+        with mock.patch.object(pathlib.Path, "read_bytes", side_effect=ProcessLookupError):
+            self.assertIsNone(process_identity(123))
+
+    def test_stat_read_permission_error_propagates(self):
+        with mock.patch.object(pathlib.Path, "read_bytes", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                process_identity(123)
 
 
 @unittest.skipUnless(os.name == "posix", "requires POSIX process groups and signals")
