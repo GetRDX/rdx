@@ -8,8 +8,9 @@ on:
 permissions:
   contents: read
 
+# The event is in the group so that a manual run on main does not queue behind the push run of the same commit.
 concurrency:
-  group: ci-windows-${{ github.ref }}
+  group: ci-windows-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -21,11 +22,15 @@ env:
   RDX_CI_SOURCE_REVISION: '000000000000'
   RDX_DM_SEED: '20261102'
 
+# Branch protection requires the check names `Windows (windows-latest)` and `Windows interface and package`. Each is a gate
+# over parallel parts; add a new part to its gate's `needs`, or a failure in it would not block a merge.
 jobs:
-  windows:
-    name: Windows (windows-latest)
+  native:
+    name: Windows lint and native crates
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: stable
     defaults:
       run:
         shell: powershell
@@ -37,15 +42,12 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Install current stable Rust with clippy
-        run: |
-          $ErrorActionPreference = 'Stop'
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Add-Content -Path $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=stable"
+      - name: Use stable Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-windows
+          shared-key: ci-windows-native
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy and check Windows crates
         run: |
           $ErrorActionPreference = 'Stop'
@@ -66,7 +68,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p rdx-host --no-default-features --features windows-owned-session,windows-direct-session,guest-links --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Test Windows and core crates
+      - name: Test Windows crates
         run: |
           $ErrorActionPreference = 'Stop'
           cargo test --locked -p rdx-app-windows -p rdx-windows-lifetime -p rdx-windows-task -p rdx-win-desktop
@@ -75,7 +77,36 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p rdx-host --no-default-features --features windows-startup-owner --bin rdx-startup
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p rdx -p rdx-protocol -p rdx-control -p rdx-viewer-core -p rdx-guest-link -p rdx-direct-media -p rdx-devices -p rdx-account -p rdx-input -p rdx-clipboard -p rdx-client-owner -p rdx-app -- --skip automatic_bandwidth_respects_caps_and_remeasures_after_they_are_lifted
+          git diff --exit-code HEAD -- Cargo.lock apps/interface/Cargo.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  core:
+    name: Windows core tests
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Use stable Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-windows-core
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test core crates
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked -p rdx -p rdx-protocol -p rdx-control -p rdx-viewer-core -p rdx-devices -p rdx-account -p rdx-input -p rdx-clipboard -p rdx-client-owner -p rdx-app
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --doc -p rdx-control
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -84,37 +115,159 @@ jobs:
           git diff --exit-code HEAD -- Cargo.lock apps/interface/Cargo.lock
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-  interface:
-    name: Windows interface and package
+  media:
+    name: Windows media and guest link tests
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 40
     env:
       RUSTUP_TOOLCHAIN: stable
-      CARGO_PROFILE_RELEASE_LTO: 'off'
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    defaults:
+      run:
+        shell: powershell
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Use stable Rust and Clippy
+      - name: Use stable Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-windows-media
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # `rdx` turns on `billing` in the programs that ship; without `rdx` in this command it has to be named.
+      - name: Test Direct media and guest links
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked -p rdx-guest-link -p rdx-direct-media --features rdx-guest-link/billing -- --skip automatic_bandwidth_respects_caps_and_remeasures_after_they_are_lifted
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code HEAD -- Cargo.lock apps/interface/Cargo.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  windows:
+    name: Windows (windows-latest)
+    needs: [native, core, media]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RESULTS: ${{ join(needs.*.result, ' ') }}
+    steps:
+      - name: Require every part to succeed
+        run: |
+          set -euo pipefail
+          echo "$RESULTS"
+          for result in $RESULTS; do [[ "$result" == success ]]; done
+
+  interface-lint:
+    name: Windows interface lint
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Use stable Rust
         run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
-      - name: Clippy and test GPUI interface workspace
+      # Cargo compares the file times of path dependencies with the cached build, and a checkout makes every file new, so
+      # GPUI would be rebuilt each run. The cache key holds the contents of vendor/, so a fixed time cannot hide a change.
+      - name: Give the vendored crates a fixed file time
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $time = [DateTime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+          Get-ChildItem -LiteralPath vendor -Recurse -Force | ForEach-Object { $_.LastWriteTimeUtc = $time }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-windows-interface-lint-${{ hashFiles('vendor/**') }}
+          workspaces: apps/interface
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy GPUI interface workspace
         run: |
           $ErrorActionPreference = 'Stop'
           cargo clippy --locked --no-deps --manifest-path apps/interface/Cargo.toml --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --manifest-path apps/interface/Cargo.toml --workspace
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked --no-deps --manifest-path apps/interface/Cargo.toml --workspace --all-targets --features rdx-interface/development -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  interface-test:
+    name: Windows interface tests
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Use stable Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      # Cargo compares the file times of path dependencies with the cached build, and a checkout makes every file new, so
+      # GPUI would be rebuilt each run. The cache key holds the contents of vendor/, so a fixed time cannot hide a change.
+      - name: Give the vendored crates a fixed file time
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $time = [DateTime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+          Get-ChildItem -LiteralPath vendor -Recurse -Force | ForEach-Object { $_.LastWriteTimeUtc = $time }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-windows-interface-test-${{ hashFiles('vendor/**') }}
+          workspaces: apps/interface
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test GPUI interface workspace
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked --manifest-path apps/interface/Cargo.toml --workspace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --manifest-path apps/interface/Cargo.toml --workspace --features rdx-interface/development
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build and start the packaged interface without a window
+          git diff --exit-code HEAD -- Cargo.lock apps/interface/Cargo.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  interface-package:
+    name: Windows interface package
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    defaults:
+      run:
         shell: powershell
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Use stable Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      # Cargo compares the file times of path dependencies with the cached build, and a checkout makes every file new, so
+      # GPUI would be rebuilt each run. The cache key holds the contents of vendor/, so a fixed time cannot hide a change.
+      - name: Give the vendored crates a fixed file time
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $time = [DateTime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+          Get-ChildItem -LiteralPath vendor -Recurse -Force | ForEach-Object { $_.LastWriteTimeUtc = $time }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-windows-interface-package-${{ hashFiles('vendor/**') }}
+          workspaces: apps/interface -> ../../target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build and start the packaged interface without a window
         run: |
           $ErrorActionPreference = 'Stop'
           $out = Join-Path $env:RUNNER_TEMP 'rdx-interface-package'
@@ -122,6 +275,21 @@ jobs:
           .\scripts\windows\check_interface_package.ps1 -OutDir $out -StartWindowless
           git diff --exit-code HEAD -- Cargo.lock apps/interface/Cargo.lock
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  interface:
+    name: Windows interface and package
+    needs: [interface-lint, interface-test, interface-package]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RESULTS: ${{ join(needs.*.result, ' ') }}
+    steps:
+      - name: Require every part to succeed
+        run: |
+          set -euo pipefail
+          echo "$RESULTS"
+          for result in $RESULTS; do [[ "$result" == success ]]; done
 
   preview:
     name: CLI preview (windows-latest)
