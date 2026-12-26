@@ -69,6 +69,7 @@ jobs:
           workspaces: |
             .
             apps/interface
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check Rust formatting
         run: |
           set -euo pipefail

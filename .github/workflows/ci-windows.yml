@@ -47,6 +47,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-windows-native
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy and check Windows crates
         run: |
           $ErrorActionPreference = 'Stop'
@@ -101,6 +102,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-windows-core
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test core crates
         run: |
           $ErrorActionPreference = 'Stop'
@@ -135,6 +137,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-windows-media
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # `rdx` turns on `billing` in the programs that ship; without `rdx` in this command it has to be named.
       - name: Test Direct media and guest links
         run: |
@@ -185,6 +188,7 @@ jobs:
         with:
           shared-key: ci-windows-interface-lint-${{ hashFiles('vendor/**') }}
           workspaces: apps/interface
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy GPUI interface workspace
         run: |
           $ErrorActionPreference = 'Stop'
@@ -219,6 +223,7 @@ jobs:
         with:
           shared-key: ci-windows-interface-test-${{ hashFiles('vendor/**') }}
           workspaces: apps/interface
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test GPUI interface workspace
         run: |
           $ErrorActionPreference = 'Stop'
@@ -261,6 +266,7 @@ jobs:
         with:
           shared-key: ci-windows-interface-package-${{ hashFiles('vendor/**') }}
           workspaces: apps/interface -> ../../target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build and start the packaged interface without a window
         run: |
           $ErrorActionPreference = 'Stop'

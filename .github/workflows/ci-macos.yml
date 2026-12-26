@@ -54,6 +54,7 @@ jobs:
           workspaces: |
             .
             apps/interface
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy and test Rust workspace
         env:
           RUST_TEST_THREADS: '1'
@@ -125,6 +126,7 @@ jobs:
             .
             apps/interface
           cache-directories: ${{ runner.temp }}/rdx-stamp
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The packaged interface build discards its C crates unless a stamp in its target names their flags, and the cache
       # action drops loose files there, so the stamp is cached beside the build it describes.
       - name: Restore the stamp of the cached interface build
@@ -183,6 +185,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-macos-features
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run macOS Python and native input fixtures
         run: scripts/python_tests.sh --macos-only
       - name: Check host, viewer, and CLI release settings with synthetic pins
