@@ -263,8 +263,12 @@ async fn receive_sized<T: serde::de::DeserializeOwned>(
 }
 pub(super) fn exchange(error: super::ExchangeError) -> Error {
     match error {
-        super::ExchangeError::Timeout => Error::HandshakeTimeout,
-        super::ExchangeError::Transport => Error::Io,
+        super::ExchangeError::Timeout | super::ExchangeError::ConnectTimeout => {
+            Error::HandshakeTimeout
+        }
+        super::ExchangeError::Transport
+        | super::ExchangeError::ConnectRefused
+        | super::ExchangeError::Tls => Error::Io,
         super::ExchangeError::PeerMismatch => Error::TargetMismatch,
         super::ExchangeError::Busy => Error::Busy,
         super::ExchangeError::Protocol => Error::InvalidProtocol,

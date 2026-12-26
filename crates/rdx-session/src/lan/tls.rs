@@ -425,7 +425,7 @@ impl Channel {
                 socket,
             )
             .await
-            .map_err(|_| ExchangeError::Transport)?;
+            .map_err(|_| ExchangeError::Tls)?;
         Self::observe_alpn(TlsStream::Client(stream), &[DURABLE_ALPN])
     }
     /// [`Self::session_client`] with its failure as every other exchange reports one, for

@@ -7,6 +7,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 #include <netfw.h>
 #include <netlistmgr.h>
 #include <wbemidl.h>
@@ -74,9 +75,11 @@ struct RdxFirewallFacts {
     uint32_t enabled_profiles;
     uint32_t shielded_profiles;
     uint32_t tailscale_profile;
+    uint32_t lan_profiles;
     uint32_t rule_count;
     uint32_t truncated;
     uint32_t rdx_private;
+    uint32_t rdx_domain;
     uint32_t rdx_tailscale;
     Rule rules[kMaxRules];
 };
@@ -91,13 +94,15 @@ struct RdxPortFacts {
 };
 
 // Keep in step with `PortFacts` in src/firewall.rs, which asserts the same size.
-static_assert(sizeof(RdxPortFacts) == 11844, "RdxPortFacts layout differs from src/firewall.rs");
+static_assert(sizeof(RdxPortFacts) == 11860, "RdxPortFacts layout differs from src/firewall.rs");
 
 // RDX's own rule names for one read (InstanceIDs); any may be null.
 struct RdxRuleNames {
     const wchar_t* tcp_private;
+    const wchar_t* tcp_domain;
     const wchar_t* tcp_tailscale;
     const wchar_t* udp_private;
+    const wchar_t* udp_domain;
     const wchar_t* udp_tailscale;
 };
 
@@ -211,7 +216,35 @@ bool ports_include(const wchar_t* ports, uint16_t port) {
 // The Tailscale adapter: the one adapter whose description starts with "Tailscale" and that has
 // an address in Tailscale's shared 100.64/10 range. None when no adapter or several match, so
 // a rule is never bound to the wrong one.
-bool tailscale_adapter(std::wstring& alias, GUID& adapter) {
+bool adapter_guid(const IP_ADAPTER_ADDRESSES* entry, GUID& adapter) {
+    if (!entry->AdapterName || !*entry->AdapterName) return false;
+    std::wstring name;
+    for (const char* c = entry->AdapterName; *c; ++c) name.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*c)));
+    return SUCCEEDED(CLSIDFromString(name.c_str(), &adapter));
+}
+
+bool private_ipv4(const uint8_t* bytes) {
+    return bytes[0] == 10 || (bytes[0] == 172 && (bytes[1] & 0xf0) == 16) ||
+           (bytes[0] == 192 && bytes[1] == 168);
+}
+
+bool eligible_lan_row(const IP_ADAPTER_ADDRESSES* entry, const MIB_IF_ROW2& row) {
+    const bool ethernet = row.Type == IF_TYPE_ETHERNET_CSMACD &&
+                          (row.PhysicalMediumType == NdisPhysicalMedium802_3 ||
+                           row.PhysicalMediumType == NdisPhysicalMediumUnspecified);
+    const bool wifi = row.Type == IF_TYPE_IEEE80211;
+    return (ethernet || wifi) && entry->OperStatus == IfOperStatusUp && row.OperStatus == IfOperStatusUp &&
+           row.AccessType == NET_IF_ACCESS_BROADCAST &&
+           row.InterfaceAndOperStatusFlags.HardwareInterface &&
+           row.InterfaceAndOperStatusFlags.ConnectorPresent &&
+           entry->TunnelType == TUNNEL_TYPE_NONE && row.TunnelType == TUNNEL_TYPE_NONE;
+}
+
+void read_adapters(std::wstring& tailscale_alias, bool& has_tailscale, GUID& tailscale_guid,
+                   std::vector<GUID>& lan_adapters) {
+    has_tailscale = false;
+    tailscale_alias.clear();
+    lan_adapters.clear();
     ULONG size = 16 * 1024;
     std::vector<unsigned char> buffer;
     ULONG result = ERROR_BUFFER_OVERFLOW;
@@ -221,51 +254,110 @@ bool tailscale_adapter(std::wstring& alias, GUID& adapter) {
                                                    GAA_FLAG_SKIP_DNS_SERVER, nullptr,
                                       reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
     }
-    if (result != NO_ERROR) return false;
-    int found = 0;
+    if (result != NO_ERROR) return;
+    int tailscale_found = 0;
+    struct LanIpState {
+        int count = 0;
+        bool eligible = true;
+        bool has_guid = false;
+        GUID guid{};
+    };
+    std::unordered_map<uint32_t, LanIpState> lan_ips;
     for (auto* entry = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); entry; entry = entry->Next) {
         constexpr wchar_t kDescription[] = L"Tailscale";
-        if (!entry->Description || wcsncmp(entry->Description, kDescription, wcslen(kDescription)) != 0) continue;
+        const bool is_tailscale =
+            entry->Description && wcsncmp(entry->Description, kDescription, wcslen(kDescription)) == 0;
         bool shared = false;
-        for (auto* unicast = entry->FirstUnicastAddress; unicast && !shared; unicast = unicast->Next) {
+        MIB_IF_ROW2 row{};
+        row.InterfaceLuid = entry->Luid;
+        const bool row_ok = GetIfEntry2(&row) == NO_ERROR;
+        const bool nic_ok = row_ok && eligible_lan_row(entry, row);
+        GUID entry_guid{};
+        const bool guid_ok = adapter_guid(entry, entry_guid);
+        for (auto* unicast = entry->FirstUnicastAddress; unicast; unicast = unicast->Next) {
+            if (!unicast->Address.lpSockaddr ||
+                unicast->Address.iSockaddrLength < static_cast<int>(sizeof(sockaddr_in))) {
+                continue;
+            }
             const auto* address = reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr);
-            if (!address || address->sin_family != AF_INET) continue;
+            if (address->sin_family != AF_INET) continue;
             const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&address->sin_addr);
-            shared = bytes[0] == 100 && (bytes[1] & 0xc0) == 0x40;
+            if (is_tailscale && bytes[0] == 100 && (bytes[1] & 0xc0) == 0x40) shared = true;
+            const bool ip_eligible = nic_ok && private_ipv4(bytes) && unicast->DadState == IpDadStatePreferred &&
+                                     unicast->OnLinkPrefixLength >= 1 && unicast->OnLinkPrefixLength <= 30;
+            LanIpState& state = lan_ips[address->sin_addr.s_addr];
+            state.count += 1;
+            state.eligible = state.eligible && ip_eligible;
+            if (state.count == 1 && guid_ok) {
+                state.has_guid = true;
+                state.guid = entry_guid;
+            }
         }
-        if (!shared) continue;
-        if (++found > 1) return false;
-        std::wstring name;
-        for (const char* c = entry->AdapterName; c && *c; ++c) name.push_back(static_cast<wchar_t>(*c));
-        if (!entry->FriendlyName || !*entry->FriendlyName || wcslen(entry->FriendlyName) >= kAliasUnits ||
-            FAILED(CLSIDFromString(name.c_str(), &adapter))) {
-            return false;
+        if (is_tailscale && shared) {
+            ++tailscale_found;
+            if (tailscale_found == 1 && entry->FriendlyName && *entry->FriendlyName &&
+                wcslen(entry->FriendlyName) < kAliasUnits && guid_ok) {
+                tailscale_alias = entry->FriendlyName;
+                tailscale_guid = entry_guid;
+                has_tailscale = true;
+            } else {
+                tailscale_alias.clear();
+                has_tailscale = false;
+            }
         }
-        alias = entry->FriendlyName;
     }
-    return found == 1;
+    if (tailscale_found != 1) {
+        tailscale_alias.clear();
+        has_tailscale = false;
+    }
+    for (const auto& pair : lan_ips) {
+        const LanIpState& state = pair.second;
+        if (state.count != 1 || !state.eligible || !state.has_guid) continue;
+        bool seen = false;
+        for (const GUID& existing : lan_adapters) {
+            if (IsEqualGUID(existing, state.guid)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) lan_adapters.push_back(state.guid);
+    }
 }
 
-uint32_t adapter_profile(const GUID& adapter) {
+uint32_t category_profile(NLM_NETWORK_CATEGORY category) {
+    switch (category) {
+        case NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED: return NET_FW_PROFILE2_DOMAIN;
+        case NLM_NETWORK_CATEGORY_PRIVATE: return NET_FW_PROFILE2_PRIVATE;
+        default: return NET_FW_PROFILE2_PUBLIC;
+    }
+}
+
+std::vector<std::pair<GUID, uint32_t>> read_connection_profiles() {
+    std::vector<std::pair<GUID, uint32_t>> result;
     ComPtr<INetworkListManager> manager;
-    if (FAILED(CoCreateInstance(__uuidof(NetworkListManager), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&manager)))) return 0;
+    if (FAILED(CoCreateInstance(__uuidof(NetworkListManager), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&manager)))) {
+        return result;
+    }
     ComPtr<IEnumNetworkConnections> connections;
-    if (FAILED(manager->GetNetworkConnections(&connections)) || !connections) return 0;
+    if (FAILED(manager->GetNetworkConnections(&connections)) || !connections) return result;
     for (;;) {
         ComPtr<INetworkConnection> connection;
         ULONG fetched = 0;
-        if (connections->Next(1, &connection, &fetched) != S_OK || !fetched) return 0;
+        if (connections->Next(1, &connection, &fetched) != S_OK || !fetched) return result;
         GUID id{};
-        if (FAILED(connection->GetAdapterId(&id)) || !IsEqualGUID(id, adapter)) continue;
+        if (FAILED(connection->GetAdapterId(&id))) continue;
         ComPtr<INetwork> network;
         NLM_NETWORK_CATEGORY category{};
-        if (FAILED(connection->GetNetwork(&network)) || FAILED(network->GetCategory(&category))) return 0;
-        switch (category) {
-            case NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED: return NET_FW_PROFILE2_DOMAIN;
-            case NLM_NETWORK_CATEGORY_PRIVATE: return NET_FW_PROFILE2_PRIVATE;
-            default: return NET_FW_PROFILE2_PUBLIC;
-        }
+        if (FAILED(connection->GetNetwork(&network)) || !network || FAILED(network->GetCategory(&category))) continue;
+        result.emplace_back(id, category_profile(category));
     }
+}
+
+uint32_t adapter_profile(const std::vector<std::pair<GUID, uint32_t>>& connections, const GUID& adapter) {
+    for (const auto& pair : connections) {
+        if (IsEqualGUID(pair.first, adapter)) return pair.second;
+    }
+    return 0;
 }
 
 // Policy is read from WMI (root\StandardCimv2, the NetSecurity classes behind Get-NetFirewallRule)
@@ -752,10 +844,12 @@ bool com_rules(const Deadline& deadline, const std::wstring& program, const std:
 
 // The protocol RDX's rule or Windows' prompt rule `id` is for, from its name; 0 for any other.
 long named_protocol(const std::wstring& id, const RdxRuleNames& names) {
-    if (same_name(id, names.tcp_private) || same_name(id, names.tcp_tailscale) || starts_with(id, L"TCP Query User{")) {
+    if (same_name(id, names.tcp_private) || same_name(id, names.tcp_domain) ||
+        same_name(id, names.tcp_tailscale) || starts_with(id, L"TCP Query User{")) {
         return kProtocolTcp;
     }
-    if (same_name(id, names.udp_private) || same_name(id, names.udp_tailscale) || starts_with(id, L"UDP Query User{")) {
+    if (same_name(id, names.udp_private) || same_name(id, names.udp_domain) ||
+        same_name(id, names.udp_tailscale) || starts_with(id, L"UDP Query User{")) {
         return kProtocolUdp;
     }
     return 0;
@@ -923,8 +1017,19 @@ bool read_profiles(RdxFirewallFacts* facts, std::wstring& alias) {
         if (enabled == VARIANT_TRUE) facts->enabled_profiles |= profile;
         if (shielded == VARIANT_TRUE) facts->shielded_profiles |= profile;
     }
-    GUID adapter{};
-    if (tailscale_adapter(alias, adapter)) facts->tailscale_profile = adapter_profile(adapter);
+    bool has_tailscale = false;
+    GUID tailscale_guid{};
+    std::vector<GUID> lan_adapters;
+    read_adapters(alias, has_tailscale, tailscale_guid, lan_adapters);
+    if (has_tailscale || !lan_adapters.empty()) {
+        const auto connections = read_connection_profiles();
+        if (has_tailscale) facts->tailscale_profile = adapter_profile(connections, tailscale_guid);
+        for (const GUID& lan : lan_adapters) {
+            for (const auto& pair : connections) {
+                if (IsEqualGUID(pair.first, lan)) facts->lan_profiles |= pair.second;
+            }
+        }
+    }
     return true;
 }
 }
@@ -933,9 +1038,13 @@ namespace {
 // Records the state of RDX's own rule `id` in `facts`; false when the rule may not become a
 // fact (a Tailscale rule bound elsewhere never counts).
 bool own_rule(const std::wstring& id, const StoredRule& rule, const wchar_t* private_name,
-              const wchar_t* tailscale_name, RdxFirewallFacts* facts) {
+              const wchar_t* domain_name, const wchar_t* tailscale_name, RdxFirewallFacts* facts) {
     if (same_name(id, private_name)) {
         facts->rdx_private = rule.enabled ? kRdxOn : kRdxOff;
+        return true;
+    }
+    if (same_name(id, domain_name)) {
+        facts->rdx_domain = rule.enabled ? kRdxOn : kRdxOff;
         return true;
     }
     if (same_name(id, tailscale_name)) {
@@ -990,16 +1099,20 @@ extern "C" int rdx_firewall_inspect(const wchar_t* program, uint16_t port, const
         // A turned-off rule is a fact only when Windows added it from its prompt: Windows' own
         // turned-off built-in rules never count.
         if (!rule.enabled && !prompt) {
-            own_rule(id, rule, names->tcp_private, names->tcp_tailscale, &facts->tcp);
-            own_rule(id, rule, names->udp_private, names->udp_tailscale, &facts->udp);
+            own_rule(id, rule, names->tcp_private, names->tcp_domain, names->tcp_tailscale, &facts->tcp);
+            own_rule(id, rule, names->udp_private, names->udp_domain, names->udp_tailscale, &facts->udp);
             continue;
         }
         const Rule fact{rule.allow ? 1u : 0u, rule.profiles, rule.interface_scoped ? 1u : 0u,
                         rule.includes_tailscale ? 1u : 0u, scope, rule.enabled ? 0u : 1u, prompt ? 1u : 0u};
         const bool tcp = concerns(rule, host_program, port, kProtocolTcp);
         const bool udp = concerns(rule, host_program, port, kProtocolUdp);
-        if (own_rule(id, rule, names->tcp_private, names->tcp_tailscale, &facts->tcp) && tcp) record(&facts->tcp, fact);
-        if (own_rule(id, rule, names->udp_private, names->udp_tailscale, &facts->udp) && udp) record(&facts->udp, fact);
+        if (own_rule(id, rule, names->tcp_private, names->tcp_domain, names->tcp_tailscale, &facts->tcp) && tcp) {
+            record(&facts->tcp, fact);
+        }
+        if (own_rule(id, rule, names->udp_private, names->udp_domain, names->udp_tailscale, &facts->udp) && udp) {
+            record(&facts->udp, fact);
+        }
         if (prompt && rule.enabled && !rule.allow && rule.profiles == NET_FW_PROFILE2_PRIVATE && (tcp || udp)) {
             list_prompt_block(facts, id);
         }

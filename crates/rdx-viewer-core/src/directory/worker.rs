@@ -874,7 +874,14 @@ impl Worker {
             // The new pairing is listed at once, whoever is still told of it.
             self.pace.asked(now);
         }
-        if let Err(ExchangeError::Transport | ExchangeError::Timeout) = result {
+        if let Err(
+            ExchangeError::Transport
+            | ExchangeError::ConnectTimeout
+            | ExchangeError::ConnectRefused
+            | ExchangeError::Tls
+            | ExchangeError::Timeout,
+        ) = result
+        {
             // No exchange with that address: the next code a person sends goes to the
             // next address of the host.
             entry.turn();

@@ -2002,6 +2002,11 @@ impl Running {
             Next::Wait => format!("attempt ended {}, none follows", reason.name()),
             Next::Fail(_) => format!("attempt ended {}, final", reason.name()),
         };
+        if matches!(reason, Reason::HandshakeTimeout | Reason::NoHello) {
+            self.shared
+                .log
+                .notice(LogCategory::Path, "UDP HELLO unanswered".into());
+        }
         self.shared.log.notice(LogCategory::Attempt, line);
         #[cfg(feature = "development")]
         self.record_retry(now, reason, next);
@@ -2089,6 +2094,12 @@ impl Running {
             } else if now >= self.list_awaited_since + LIST_WAIT {
                 // The host owes its list as the session's first message.
                 self.list_awaited_since = now;
+                self.shared.log.repeating(
+                    LogLevel::Notice,
+                    LogCategory::Path,
+                    "host offered no path list",
+                    now,
+                );
                 if let Some(over) = self.after_end(now, Reason::AnswerTimeout, None) {
                     return Ok(Some(over));
                 }

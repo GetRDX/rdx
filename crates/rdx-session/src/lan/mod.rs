@@ -139,6 +139,9 @@ pub enum ExchangeError {
     /// The host took the enrollment request and then closed the exchange. A host does that
     /// when it has no usable code: none open, one that expired, or one whose starts are used up.
     Declined,
+    ConnectTimeout,
+    ConnectRefused,
+    Tls,
     Timeout,
     Expired,
     Exhausted,
@@ -156,6 +159,9 @@ impl std::fmt::Display for ExchangeError {
             Self::Protocol => "invalid enrollment message",
             Self::Transport => "enrollment transport failed",
             Self::Declined => "host ended the enrollment",
+            Self::ConnectTimeout => "enrollment TCP connect timed out",
+            Self::ConnectRefused => "enrollment TCP connection refused",
+            Self::Tls => "enrollment TLS handshake failed",
             Self::Timeout => "enrollment deadline exceeded",
             Self::Expired => "enrollment window expired",
             Self::Exhausted => "enrollment attempts exhausted",
