@@ -3177,33 +3177,38 @@ mod tests {
                 } else {
                     proof.clone()
                 };
-                let hello = viewer::write(
+                viewer::write(
                     &mut stream,
                     viewer::Message::ViewerHello {
                         nonce: hello_nonce,
                         owner: OwnerInstance::from_bytes([7; 32]),
                     },
-                );
+                )
+                .unwrap();
                 if mode == "viewer_codec_expect_close" {
-                    assert_rejected_unread(hello, |()| viewer::read(&mut stream).unwrap_err());
-                } else if mode == "viewer_codec_hello" {
-                    hello.unwrap();
+                    signal_pipe_ready();
+                }
+                if mode == "viewer_codec_hello" {
                     assert_eq!(
                         viewer::read(&mut stream).unwrap(),
                         viewer::Message::ViewerAttached { nonce: proof }
                     );
                 } else {
-                    hello.unwrap();
                     assert_eq!(
                         viewer::read(&mut stream).unwrap_err().kind(),
                         io::ErrorKind::UnexpectedEof
                     );
                 }
             }
-            "rejected_unread" => assert_rejected_unread(
-                connect_bootstrap(&path, &proof, Instant::now() + IO_TIMEOUT),
-                |mut stream| read_socket(&mut stream, IO_TIMEOUT).unwrap_err(),
-            ),
+            "rejected_unread" => {
+                let mut stream =
+                    connect_bootstrap(&path, &proof, Instant::now() + IO_TIMEOUT).unwrap();
+                signal_pipe_ready();
+                assert_eq!(
+                    read_socket(&mut stream, IO_TIMEOUT).unwrap_err().kind(),
+                    io::ErrorKind::UnexpectedEof
+                );
+            }
             "correct" | "wrong" => {
                 let proof = if mode == "correct" {
                     proof
@@ -3225,8 +3230,7 @@ mod tests {
                     &[0, 0, 0, 8, b'{']
                 };
                 stream.write_all(bytes).unwrap();
-                println!("RDX_PIPE_READY");
-                io::stdout().flush().unwrap();
+                signal_pipe_ready();
                 assert_eq!(
                     read_socket(&mut stream, IO_TIMEOUT).unwrap_err().kind(),
                     io::ErrorKind::UnexpectedEof
@@ -3234,8 +3238,7 @@ mod tests {
             }
             "close_then_correct" => {
                 drop(connect(&path, Instant::now() + IO_TIMEOUT).unwrap());
-                println!("RDX_PIPE_READY");
-                io::stdout().flush().unwrap();
+                signal_pipe_ready();
                 let mut stream =
                     connect_bootstrap(&path, &proof, Instant::now() + IO_TIMEOUT).unwrap();
                 assert_eq!(
@@ -3275,7 +3278,9 @@ mod tests {
             "host_released" => {
                 PipeListener::bind_host().unwrap();
             }
-            "idle" => thread::sleep(Duration::from_secs(2)),
+            "idle" => {
+                io::stdin().read_line(&mut String::new()).unwrap();
+            }
             "foreground_host"
             | "foreground_lease_lost"
             | "foreground_late_lease_lost"
@@ -3649,17 +3654,9 @@ mod tests {
         );
     }
 
-    /// A server that rejects a child by its process ID closes the pipe without reading the
-    /// child's hello, so the child meets that close either at its hello write, when the
-    /// close came first ("The pipe is being closed"), or at its read of the reply.
-    fn assert_rejected_unread<T>(hello: io::Result<T>, read_reply: impl FnOnce(T) -> io::Error) {
-        match hello {
-            Ok(sent) => assert_eq!(read_reply(sent).kind(), io::ErrorKind::UnexpectedEof),
-            Err(error) => assert!(
-                matches!(error.raw_os_error(), Some(code) if code as u32 == ERROR_NO_DATA || code as u32 == ERROR_BROKEN_PIPE || code as u32 == ERROR_PIPE_NOT_CONNECTED),
-                "hello failed other than by the server's close: {error}"
-            ),
-        }
+    fn signal_pipe_ready() {
+        println!("RDX_PIPE_READY");
+        io::stdout().flush().unwrap();
     }
 
     /// The client end of the pipe at `path`, without the check of the server's identity that
@@ -3710,6 +3707,22 @@ mod tests {
             .unwrap()
     }
 
+    fn ready_child(bootstrap: &Bootstrap, mode: &str) -> std::process::Child {
+        use std::io::BufRead;
+        let mut process = child(bootstrap, mode);
+        {
+            let mut output = io::BufReader::new(process.stdout.as_mut().unwrap());
+            loop {
+                let mut line = String::new();
+                assert_ne!(output.read_line(&mut line).unwrap(), 0);
+                if line.contains("RDX_PIPE_READY") {
+                    break;
+                }
+            }
+        }
+        process
+    }
+
     #[test]
     fn child_proof_and_close() {
         let bootstrap = Bootstrap::new().unwrap();
@@ -3732,18 +3745,9 @@ mod tests {
 
     #[test]
     fn partial_child_frames_reach_deadline() {
-        use std::io::BufRead;
         for mode in ["partial_header", "partial_body"] {
             let bootstrap = Bootstrap::new().unwrap();
-            let mut stalled = child(&bootstrap, mode);
-            let mut output = io::BufReader::new(stalled.stdout.take().unwrap());
-            loop {
-                let mut line = String::new();
-                assert_ne!(output.read_line(&mut line).unwrap(), 0);
-                if line.contains("RDX_PIPE_READY") {
-                    break;
-                }
-            }
+            let mut stalled = ready_child(&bootstrap, mode);
             let started = Instant::now();
             let error = bootstrap
                 .accept(Instant::now() + Duration::from_secs(2))
@@ -3759,17 +3763,8 @@ mod tests {
 
     #[test]
     fn closed_client_before_accept_does_not_stall_listener() {
-        use std::io::BufRead;
         let bootstrap = Bootstrap::new().unwrap();
-        let mut child = child(&bootstrap, "close_then_correct");
-        let mut output = io::BufReader::new(child.stdout.take().unwrap());
-        loop {
-            let mut line = String::new();
-            assert_ne!(output.read_line(&mut line).unwrap(), 0);
-            if line.contains("RDX_PIPE_READY") {
-                break;
-            }
-        }
+        let mut child = ready_child(&bootstrap, "close_then_correct");
         drop(bootstrap.accept(Instant::now() + IO_TIMEOUT).unwrap());
         assert!(child.wait().unwrap().success());
     }
@@ -4115,8 +4110,8 @@ mod tests {
         assert!(wrong_nonce.wait().unwrap().success());
 
         let bootstrap = Bootstrap::new().unwrap();
-        let mut wrong_child = child(&bootstrap, "idle");
-        let mut actual = child(&bootstrap, "viewer_codec_expect_close");
+        let mut wrong_child = child_with_input(&bootstrap, "idle", Stdio::piped());
+        let mut actual = ready_child(&bootstrap, "viewer_codec_expect_close");
         assert_eq!(
             bootstrap
                 .accept_viewer_child(&wrong_child, Instant::now() + IO_TIMEOUT)
@@ -4132,8 +4127,8 @@ mod tests {
     #[test]
     fn bootstrap_requires_exact_child_process() {
         let bootstrap = Bootstrap::new().unwrap();
-        let mut wrong_process = child(&bootstrap, "idle");
-        let mut actual = child(&bootstrap, "rejected_unread");
+        let mut wrong_process = child_with_input(&bootstrap, "idle", Stdio::piped());
+        let mut actual = ready_child(&bootstrap, "rejected_unread");
         assert_eq!(
             bootstrap
                 .accept_child(&wrong_process, Instant::now() + IO_TIMEOUT)
