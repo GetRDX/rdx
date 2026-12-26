@@ -167,7 +167,7 @@ class RawStream:
 def process_identity(pid):
     try:
         stat = pathlib.Path(f"/proc/{pid}/stat").read_bytes()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return None
     fields = stat[stat.rfind(b")") + 2:].split()
     return {"pid": pid, "start_ticks": int(fields[19])}
