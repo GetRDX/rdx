@@ -48,15 +48,29 @@ impl Encoder {
     /// key frame is `delta_bytes` long.
     fn start(sink: FrameSink, delta_bytes: usize) -> (Self, std::thread::JoinHandle<()>) {
         let running = Arc::new(AtomicBool::new(false));
+        let worker_running = Arc::downgrade(&running);
         let force_key = Arc::new(AtomicBool::new(true));
         let encoder = Self {
-            running: running.clone(),
+            running,
             force_key: force_key.clone(),
         };
         let thread = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(20);
+            let frame_interval = Duration::from_millis(16);
+            let mut next_frame = Instant::now() + frame_interval;
             while Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(16));
+                let Some(running) = worker_running.upgrade() else {
+                    break;
+                };
+                let max_sleep = if cfg!(target_os = "macos") && running.load(Ordering::Acquire) {
+                    Duration::from_micros(500)
+                } else {
+                    frame_interval
+                };
+                while let Some(left) = next_frame.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(left.min(max_sleep));
+                }
+                next_frame = Instant::now() + frame_interval;
                 if !running.load(Ordering::Acquire) || !sink.ready() {
                     continue;
                 }
@@ -196,7 +210,16 @@ impl Harness {
         let deadline = Instant::now() + limit;
         while Instant::now() < deadline {
             self.poll_host();
-            while let Ok(note) = self.notes.recv_timeout(Duration::from_millis(2)) {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(2));
+            for note in self
+                .notes
+                .recv_timeout(wait)
+                .into_iter()
+                .chain(self.notes.try_iter())
+                .take(32)
+            {
                 match note {
                     Note::Frame { id, key, length } => {
                         self.frames.push((id, key, length));
@@ -217,7 +240,7 @@ impl Harness {
                 }
             }
             if until(self) {
-                return true;
+                return Instant::now() < deadline;
             }
         }
         false

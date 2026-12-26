@@ -1030,31 +1030,76 @@ mod tests {
         edit(DETAILS)
     }
 
-    /// A stand-in host bundle whose startup controller is a script that answers one request
-    /// with `registration`, through LaunchServices as the installed host's own would. As a
-    /// real controller does, it takes a bootstrap only in its build's runtime directory,
-    /// `runtime`, and otherwise ends without connecting; it takes `delay_secs` to connect.
+    fn answer_test_startup_controller() -> io::Result<bool> {
+        use std::os::unix::net::UnixStream;
+
+        let executable = std::env::current_exe()?;
+        if !executable.ends_with("RDX Host.app/Contents/MacOS/suite") {
+            return Ok(false);
+        }
+        let contents = executable
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| invalid("test controller location is invalid"))?;
+        let (runtime, report, delay_secs): (PathBuf, StartupReport, u64) =
+            serde_json::from_slice(&fs::read(contents.join("Resources/answer.json"))?)?;
+        let socket = PathBuf::from(
+            std::env::var_os("RDX_TEST_CONTROLLER_SOCKET")
+                .ok_or_else(|| invalid("test controller socket is missing"))?,
+        );
+        let nonce = std::env::var("RDX_TEST_CONTROLLER_NONCE")
+            .map_err(|_| invalid("test controller nonce is missing"))?;
+        if socket.parent() != Some(runtime.as_path()) {
+            return Err(invalid("test controller runtime mismatch"));
+        }
+        thread::sleep(Duration::from_secs(delay_secs));
+        let mut stream = UnixStream::connect(socket)?;
+        write(
+            &mut stream,
+            Message::StartupHello {
+                nonce: nonce.clone(),
+            },
+        )?;
+        match read_socket(&mut stream, Duration::from_secs(5))? {
+            Message::StartupRequest {
+                nonce: request_nonce,
+                action: StartupAction::Inspect,
+            } if request_nonce == nonce => (),
+            _ => return Err(invalid("test controller request mismatch")),
+        }
+        write(&mut stream, Message::StartupResult { nonce, report })?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut byte = [0];
+        if stream.read(&mut byte)? != 0 {
+            return Err(invalid("test controller expected connection end"));
+        }
+        Ok(true)
+    }
+
     fn host_answering(
         root: &Path,
         registration: rdx_control::StartupRegistration,
         runtime: &Path,
         delay_secs: u64,
     ) -> io::Result<PathBuf> {
-        let bundle = root.join("RDX Host.app");
+        let case = rdx_control::nonce()?;
+        let bundle = root.join(&case).join("RDX Host.app");
         let contents = bundle.join("Contents");
         fs::create_dir_all(contents.join("MacOS"))?;
         fs::create_dir_all(contents.join("Resources"))?;
         fs::write(
             contents.join("Info.plist"),
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>controller</string>
-<key>CFBundleIdentifier</key><string>dev.panicisreal.rdx.test.startup-controller</string>
+<key>CFBundleIdentifier</key><string>dev.panicisreal.rdx.test.startup-controller.{case}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSUIElement</key><true/>
 </dict></plist>
-"#,
+"#
+            ),
         )?;
         fs::write(
             contents.join("Resources/rdx-startup.json"),
@@ -1064,48 +1109,31 @@ mod tests {
                 "lifetime_transfer": true, "minimum_os": "13.0",
             }))?,
         )?;
-        let frame = |message| -> io::Result<String> {
-            let mut bytes = Vec::new();
-            write(&mut bytes, message)?;
-            String::from_utf8(bytes.split_off(4)).map_err(|_| invalid("frame is not text"))
-        };
-        let placeholder = || "NONCE_PLACEHOLDER".to_owned();
-        let hello = frame(Message::StartupHello {
-            nonce: placeholder(),
-        })?;
-        let result = frame(Message::StartupResult {
-            nonce: placeholder(),
-            report: StartupReport {
-                registration,
-                hosting: rdx_control::StartupHosting::Absent {},
-                recovery: None,
-            },
-        })?;
+        fs::write(
+            contents.join("Resources/answer.json"),
+            serde_json::to_vec(&(
+                runtime,
+                StartupReport {
+                    registration,
+                    hosting: rdx_control::StartupHosting::Absent {},
+                    recovery: None,
+                },
+                delay_secs,
+            ))?,
+        )?;
+        fs::copy(std::env::current_exe()?, contents.join("MacOS/suite"))?;
         let script = contents.join("MacOS/controller");
         fs::write(
             &script,
-            format!(
-                r#"#!/usr/bin/python3
-import os, socket, struct, sys, time
-_, action, path, nonce = sys.argv
-if os.path.dirname(path) != {runtime:?}:
-    sys.exit(1)
-time.sleep({delay_secs})
-def send(connection, text):
-    body = text.replace("NONCE_PLACEHOLDER", nonce).encode()
-    connection.sendall(struct.pack(">I", len(body)) + body)
-connection = socket.socket(socket.AF_UNIX)
-connection.connect(path)
-send(connection, {hello:?})
-length = struct.unpack(">I", connection.recv(4, socket.MSG_WAITALL))[0]
-connection.recv(length, socket.MSG_WAITALL)
-send(connection, {result:?})
-connection.recv(1)
+            r#"#!/bin/sh
+if [ "$#" -ne 3 ] || [ "$1" != "startup-control" ]; then
+    exit 2
+fi
+directory=${0%/*}
+export RDX_TEST_CONTROLLER_SOCKET="$2"
+export RDX_TEST_CONTROLLER_NONCE="$3"
+exec "$directory/suite" --exact installed::tests::a_host_is_replaced_only_when_it_is_not_set_to_start_at_sign_in --quiet
 "#,
-                runtime = runtime
-                    .to_str()
-                    .ok_or_else(|| invalid("runtime is not text"))?,
-            ),
         )?;
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
@@ -1120,6 +1148,9 @@ connection.recv(1)
     /// and one that takes neither bootstrap is not known to be unregistered.
     #[test]
     fn a_host_is_replaced_only_when_it_is_not_set_to_start_at_sign_in() -> io::Result<()> {
+        if answer_test_startup_controller()? {
+            return Ok(());
+        }
         use rdx_control::StartupRegistration::{Enabled, NotRegistered};
         let root = std::env::temp_dir().join(format!("rdx-sign-in-{}", rdx_control::nonce()?));
         let resources = root.join("RDX Host.app/Contents/Resources");
@@ -1136,15 +1167,14 @@ connection.recv(1)
         let asked = |registration, runtime: &Path, delay_secs| -> io::Result<_> {
             let outcome =
                 require_no_sign_in(&host_answering(&root, registration, runtime, delay_secs)?);
-            fs::remove_dir_all(&bundle)?;
             Ok(outcome.map_err(|error| error.to_string()))
         };
         // One that its startup controller says is registered is refused; one it says is not
         // registered may be replaced.
         let mut answered = Vec::new();
-        for runtime in [&current, &earlier] {
+        for (runtime_name, runtime) in [("current", &current), ("earlier", &earlier)] {
             answered.push((
-                runtime,
+                runtime_name,
                 asked(Enabled, runtime, 0)?,
                 asked(NotRegistered, runtime, 0)?,
             ));
@@ -1162,12 +1192,12 @@ connection.recv(1)
             assert_eq!(
                 registered,
                 Err("destination_conflict: RDX Host is set to start at sign-in: run rdx host --daemon-remove before updating it, then rdx host --daemon again".to_owned()),
-                "{runtime:?}"
+                "{runtime} runtime"
             );
             assert!(is_sign_in_refusal(&io::Error::other(
                 registered.unwrap_err()
             )));
-            assert_eq!(unregistered, Ok(()), "{runtime:?}");
+            assert_eq!(unregistered, Ok(()), "{runtime} runtime");
         }
         assert_eq!(slow, Ok(()));
         assert!(
