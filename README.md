@@ -1,5 +1,12 @@
 # RDX
 
+[![Check](https://github.com/getrdx/rdx/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/getrdx/rdx/actions/workflows/check.yml)
+[![CI (Linux)](https://github.com/getrdx/rdx/actions/workflows/ci-linux.yml/badge.svg?branch=main)](https://github.com/getrdx/rdx/actions/workflows/ci-linux.yml)
+[![CI (macOS)](https://github.com/getrdx/rdx/actions/workflows/ci-macos.yml/badge.svg?branch=main)](https://github.com/getrdx/rdx/actions/workflows/ci-macos.yml)
+[![CI (Windows)](https://github.com/getrdx/rdx/actions/workflows/ci-windows.yml/badge.svg?branch=main)](https://github.com/getrdx/rdx/actions/workflows/ci-windows.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+[![Rust 1.88+ stable](https://img.shields.io/badge/rust-1.88%2B%20stable-orange)](Cargo.toml)
+
 Remote desktop from your terminal (`0.3.0`) — [github.com/getrdx/rdx](https://github.com/getrdx/rdx).
 
 Run `rdx host` on the computer you want to reach, then `rdx join <target>` from another device. RDX opens a native viewer window with the remote screen, keyboard, mouse, system audio, optional microphone forwarding, and clipboard transfer.
@@ -41,21 +48,14 @@ See [FEATURES.md](FEATURES.md) for verified hardware evidence versus unverified 
 ### Common Commands
 
 ```sh
-# Build the workspace (locked to Cargo.lock)
 cargo build --locked
-
-# Run read-only local diagnostics
 cargo run --locked -- doctor
-
-# Run workspace tests
 cargo test --locked --workspace
-
-# Run privacy and public workflow checks
 python3 scripts/privacy_check.py --worktree
-python3 -m unittest discover -s scripts -t scripts -p 'test_public_workflows.py' -v
+scripts/python_tests.sh
 ```
 
-For the full CLI and TUI command reference, see [docs/cli.md](docs/cli.md).
+The GPUI desktop interface lives in a separate Cargo workspace (`apps/interface/Cargo.toml`). On headless Linux without a D-Bus Secret Service keyring or display server, run the headless-clean test subset and full formatting, Clippy, Node, and policy commands documented in [CONTRIBUTING.md](CONTRIBUTING.md#testing--honest-verification). For the full CLI and TUI command reference, see [docs/cli.md](docs/cli.md).
 
 ## Formal Verification (TLA+ Access Rule Model)
 
@@ -108,7 +108,8 @@ Only public verification keys are stored in the repository; private signing keys
 
 ## Community & Security
 
-- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for the contributor allowlist process, GitHub-hosted CI setup, and privacy/git-hygiene requirements.
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for the contributor allowlist process, workspace layout, CI checks, and privacy/git-hygiene requirements.
+- **Support & Issues:** See [SUPPORT.md](SUPPORT.md) for diagnostics, troubleshooting docs, and [GitHub Issues](https://github.com/getrdx/rdx/issues/new/choose).
 - **Security:** Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/getrdx/rdx/security/advisories/new) — see [SECURITY.md](SECURITY.md).
 - **Code of Conduct:** See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
