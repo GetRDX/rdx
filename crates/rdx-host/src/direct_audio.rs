@@ -648,21 +648,31 @@ impl Control {
             .store(bitrate_bps.unwrap_or(0), Ordering::Release);
     }
 
-    /// The point full, and sound shared until [`Self::set_sharing`] says otherwise.
+    #[cfg(any(
+        test,
+        all(
+            feature = "guest-links",
+            any(
+                all(target_os = "macos", feature = "public-session"),
+                all(target_os = "windows", feature = "windows-owned-session")
+            )
+        )
+    ))]
     pub(crate) fn new() -> Self {
+        Self::with_sharing(true)
+    }
+
+    pub(crate) fn with_sharing(is_sharing: bool) -> Self {
         Self {
             point: AtomicU8::new(point_code(SoundPoint::Full)),
             narrow_bitrate_bps: AtomicU32::new(0),
-            gate: AtomicU64::new(1),
-            opened_at_us: AtomicI64::new(i64::MIN),
+            gate: AtomicU64::new(u64::from(is_sharing)),
+            opened_at_us: AtomicI64::new(if is_sharing { i64::MIN } else { i64::MAX }),
             is_busy: AtomicBool::new(false),
             has_ended: AtomicBool::new(false),
         }
     }
 
-    /// From the next block on, every block is discarded before the encoder while sound is
-    /// not shared, and the first one encoded after any change starts a new stream, with
-    /// RESET. `now_us` is the moment of the change on the capture clock. Never blocks.
     pub(crate) fn set_sharing(&self, is_sharing: bool, now_us: i64) {
         let gate = self.gate.load(Ordering::SeqCst);
         if (gate & 1 == 1) != is_sharing {
@@ -675,10 +685,6 @@ impl Control {
         }
     }
 
-    /// Whether no block the thread took before the last [`Self::set_sharing`] is still on its
-    /// way to the sink. The gate is stored before this is read, and the thread says it is
-    /// busy before it reads the gate, both in one order every thread sees: so once this
-    /// answers true, every block the thread takes from here on is under the new gate.
     pub(crate) fn is_quiet(&self) -> bool {
         !self.is_busy.load(Ordering::SeqCst)
     }
@@ -688,7 +694,6 @@ impl Control {
     }
 }
 
-/// One session's sound: its encoder thread, fed by the session's audio feed.
 pub(crate) struct AudioLane {
     control: Arc<Control>,
     feed: Arc<AudioFeed>,
@@ -696,11 +701,12 @@ pub(crate) struct AudioLane {
 }
 
 impl AudioLane {
-    /// Starts the encoder thread, at the capture threads' priority, over `feed` and
-    /// sending through `sink`. The point is full and sound is shared until the session says
-    /// otherwise.
-    pub(crate) fn start(sink: AudioSink, feed: Arc<AudioFeed>) -> io::Result<Self> {
-        let control = Arc::new(Control::new());
+    pub(crate) fn start(
+        sink: AudioSink,
+        feed: Arc<AudioFeed>,
+        is_sharing: bool,
+    ) -> io::Result<Self> {
+        let control = Arc::new(Control::with_sharing(is_sharing));
         let thread = {
             let (control, feed) = (Arc::clone(&control), Arc::clone(&feed));
             thread::Builder::new()
@@ -1532,5 +1538,31 @@ pub(crate) mod tests {
         assert_eq!(report.ended_by, Some(ENDED_BY_CAPTURE));
         assert!(control.has_ended());
         assert_eq!(report.sent, 0);
+    }
+
+    #[test]
+    fn a_control_started_off_discards_until_shared_and_resets_on_opt_in() {
+        let control = Control::with_sharing(false);
+        let mut lane = Gated {
+            gate: control.gate.load(Ordering::SeqCst),
+            control,
+            stream: Stream::new(),
+            next_block: 0,
+            sent: Vec::new(),
+            asked: Cell::new(0),
+        };
+        lane.blocks(4);
+        assert_eq!(lane.asked.get(), 0);
+        assert_eq!(lane.stream.report().encode.count, 0);
+        assert!(lane.sent.is_empty());
+        lane.control.set_sharing(true, lane.between());
+        lane.blocks(2);
+        assert_eq!(
+            lane.sent,
+            [
+                (0, Gated::capture_us(4), true),
+                (1, Gated::capture_us(5), false),
+            ]
+        );
     }
 }

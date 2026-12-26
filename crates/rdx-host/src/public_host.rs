@@ -1849,10 +1849,8 @@ async fn listen(shared: &Shared, admitted: mpsc::SyncSender<AdmittedDesktop>) ->
                 // Opened before the answer, so that the host does not say `off` while a
                 // session it answered `audio` or `microphone` has not gone by that.
                 let sound = shared.sound.open();
-                let shares = sound.now().shares;
                 let mic_session = shared.mic.open();
-                let allows_mic = mic_session.now().allows;
-                let service = desktop_service(serves_direct, identity.as_ref(), shares, allows_mic);
+                let service = desktop_service(serves_direct, identity.as_ref(), true, true);
                 let admission = tokio::select! {
                     result = request.desktop(&service) => Some(result),
                     () = wait_for_admission_blocked(shared) => None,

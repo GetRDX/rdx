@@ -265,10 +265,6 @@ pub(crate) async fn serve(
     feed.set_pixels_wanted(false);
     let direct_capture = Arc::new(DirectCapture::default());
     let shared = Shared::new(feed, session.features(), &direct_capture, mic_active);
-    #[cfg(feature = "direct-audio")]
-    let sound_capture = sound
-        .as_ref()
-        .map(|_| sound::SessionSound::start(&shared.audio));
     let host: Arc<dyn EncoderHost> = shared.clone();
     direct_capture.set_encoder_host(Arc::downgrade(&host));
     let pump = Pump::spawn(&shared);
@@ -279,7 +275,6 @@ pub(crate) async fn serve(
         .and_then(|_| start_direct(&shared, &direct_capture, &session, wake.clone()));
     let mut ended = match started {
         Some(direct) => {
-            // The route setting routes a session that was let in over Tailscale.
             let offer = routes.open(session.lan_approval().is_some());
             let watcher = tokio::spawn(stop_on(stop, Arc::clone(&shared)));
             let settings = Settings { offer, sound, mic };
@@ -300,14 +295,12 @@ pub(crate) async fn serve(
         None => None,
     };
     let run = outcome(ended.as_ref(), shared.fault.get().copied());
-    // As for a session over a WebRTC peer: the session says why it was ended for access.
     let access_end = run.is_err().then(|| session.access_end()).flatten();
     shared.stop();
     let is_input_clean = match pump {
         Ok(pump) => join_pump(pump).await,
         Err(_) => true,
     };
-    // Every worker the pump bound has stopped and added its counts.
     let input_tally = shared.input_tally();
     let mut lease_totals = shared
         .input
@@ -326,9 +319,8 @@ pub(crate) async fn serve(
         crate::direct_media::log_note(&rdx_words::host::input_refused(refused));
     }
     let is_capture_stopped = stop_capture(capture).await;
-    // After the loop, which stopped the session's sound lane.
     #[cfg(feature = "direct-audio")]
-    if let Some(sound_capture) = sound_capture {
+    if let Some(sound_capture) = shared.take_sound_capture() {
         sound_capture.stop().await;
     }
     let (frames, is_clipboard_clean) = ended.as_ref().map_or((0, true), |ended| {
@@ -527,10 +519,10 @@ pub(crate) struct Shared {
     encoder: Mutex<Option<Attached>>,
     /// The encoder this host's sessions use, chosen once per process; None for none.
     backend: Option<Backend>,
-    /// The session's sound, which capture publishes into and its lane takes from.
     #[cfg(feature = "direct-audio")]
     audio: Arc<crate::audio_feed::AudioFeed>,
-    /// Live remote-microphone indicator shared with the host viewing notice.
+    #[cfg(feature = "direct-audio")]
+    sound_capture: Mutex<Option<sound::SessionSound>>,
     mic_active: Arc<AtomicBool>,
 }
 
@@ -556,13 +548,10 @@ impl Shared {
             .contains(FEATURE_APP_WINDOW)
             .then(|| Arc::new(app_window::AppLane::new(&bell)));
         if app.is_some() {
-            // Duplication goes on for input's binding alone, with no encoder attached: it is
-            // recreated when lost all the same.
             feed.hold_output();
         }
         let displays = features.contains(FEATURE_DISPLAYS).then(|| {
             WindowsDisplays::new(
-                // A session of one window stays on the window's output.
                 FeedOutputs::new(feed.clone(), app.is_some()),
                 Arc::clone(direct),
                 input.clone(),
@@ -593,8 +582,18 @@ impl Shared {
             backend,
             #[cfg(feature = "direct-audio")]
             audio: Arc::default(),
+            #[cfg(feature = "direct-audio")]
+            sound_capture: Mutex::new(None),
             mic_active,
         })
+    }
+
+    #[cfg(feature = "direct-audio")]
+    fn take_sound_capture(&self) -> Option<sound::SessionSound> {
+        self.sound_capture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     fn wake_loop(&self) {
@@ -759,6 +758,20 @@ impl PeerlessHost for Shared {
     #[cfg(feature = "direct-audio")]
     fn audio_feed(&self) -> Arc<crate::audio_feed::AudioFeed> {
         Arc::clone(&self.audio)
+    }
+
+    #[cfg(feature = "direct-audio")]
+    fn ensure_sound_capture(&self) {
+        if self.is_stopping() {
+            return;
+        }
+        let mut capture = self
+            .sound_capture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if capture.is_none() {
+            *capture = Some(sound::SessionSound::start(&self.audio));
+        }
     }
 
     fn is_stopping(&self) -> bool {

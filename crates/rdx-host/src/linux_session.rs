@@ -1055,18 +1055,16 @@ async fn public_serve(
                 #[cfg(feature = "linux-direct-session")]
                 let sound = direct.sound.as_ref().map(|sharing| sharing.open());
                 #[cfg(feature = "linux-direct-session")]
-                let shares = sound.as_ref().is_some_and(|sound| sound.now().shares);
+                let has_sound = sound.is_some();
                 #[cfg(not(feature = "linux-direct-session"))]
-                let shares = false;
+                let has_sound = false;
                 #[cfg(feature = "linux-direct-session")]
                 let mic = direct.mic.as_ref().map(|allowing| allowing.open());
                 #[cfg(feature = "linux-direct-session")]
-                let allows_mic = mic.as_ref().is_some_and(|mic| mic.now().allows);
+                let has_mic = mic.is_some();
                 #[cfg(not(feature = "linux-direct-session"))]
-                let allows_mic = false;
-                // A handshake can take until its own deadline, and a stop meanwhile drops the
-                // admission: the loop then stops the way it always does.
-                let service = desktop_service(&direct, shares, allows_mic);
+                let has_mic = false;
+                let service = desktop_service(&direct, has_sound, has_mic);
                 let admission = tokio::select! {
                     result = request.desktop(&service) => Some(result),
                     () = wait_for_stop(&state.control) => None,

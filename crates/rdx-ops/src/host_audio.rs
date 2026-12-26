@@ -121,7 +121,7 @@ mod running {
     const SAVED_OFF: &str = "Saved: a host that goes by this setting shares no sound.";
     /// What is known when the word that confirms the change is in the report: the host reads
     /// the setting once a second, and its report says what was asked for.
-    const FOLLOWED_ON: &str = "The running host reads this setting once a second, and its report now says it shares sound. A viewer that joined while sound was off gets none until it joins again.";
+    const FOLLOWED_ON: &str = "The running host reads this setting once a second, and its report now says it shares sound.";
     const FOLLOWED_OFF: &str = "The running host reads this setting once a second, and its report now says it shares no sound.";
     /// Said when the wait ends without the word that confirms the change. The host may
     /// still be at it, or nothing could be read of what it does.

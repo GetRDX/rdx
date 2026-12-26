@@ -75,7 +75,7 @@ pub fn set_installed(audio: bool) -> io::Result<()> {
 
 fn read_in(directory: &Path) -> AudioSetting {
     let bytes = match sibling::read_private(directory, FILE_NAME, LIMIT) {
-        Ok(None) => return AudioSetting::On,
+        Ok(None) => return AudioSetting::Off,
         Ok(Some(bytes)) => bytes,
         Err(_) => return AudioSetting::Unreadable,
     };
@@ -107,22 +107,21 @@ mod tests {
     use AudioSetting::{Off, On, Unreadable};
 
     #[test]
-    fn a_missing_setting_shares_sound_and_saved_choices_round_trip() {
+    fn a_missing_setting_shares_no_sound_and_saved_choices_round_trip() {
         let directory = PrivateTestDirectory::new();
-        assert_eq!(read_in(directory.path()), On);
-        // A computer on which RDX never ran has no channel directory either.
-        assert_eq!(read_in(&directory.path().join("missing")), On);
-        write_in(directory.path(), false).unwrap();
         assert_eq!(read_in(directory.path()), Off);
         assert!(!Off.shares());
-        // The bytes are what a host of another build reads.
-        let saved = std::fs::read(directory.path().join(FILE_NAME)).unwrap();
-        assert_eq!(saved, br#"{"schema_version":1,"audio":false}"#);
+        assert_eq!(read_in(&directory.path().join("missing")), Off);
         write_in(directory.path(), true).unwrap();
         assert_eq!(read_in(directory.path()), On);
         assert!(On.shares());
         let saved = std::fs::read(directory.path().join(FILE_NAME)).unwrap();
         assert_eq!(saved, br#"{"schema_version":1,"audio":true}"#);
+        write_in(directory.path(), false).unwrap();
+        assert_eq!(read_in(directory.path()), Off);
+        assert!(!Off.shares());
+        let saved = std::fs::read(directory.path().join(FILE_NAME)).unwrap();
+        assert_eq!(saved, br#"{"schema_version":1,"audio":false}"#);
     }
 
     /// Each is saved the way the setting is, so that only what it holds is wrong with it.
