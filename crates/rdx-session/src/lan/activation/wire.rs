@@ -450,6 +450,17 @@ fn classify_connect_error(error: &std::io::Error) -> ExchangeError {
     }
 }
 
+fn connect_timeout_error(
+    remaining: std::time::Duration,
+    limit: std::time::Duration,
+) -> ExchangeError {
+    if remaining < limit {
+        ExchangeError::Timeout
+    } else {
+        ExchangeError::ConnectTimeout
+    }
+}
+
 async fn connect_tcp(
     target: SocketAddr,
     limit: std::time::Duration,
@@ -457,13 +468,13 @@ async fn connect_tcp(
 ) -> Result<TcpStream, ExchangeError> {
     let remaining = until.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Err(ExchangeError::ConnectTimeout);
+        return Err(ExchangeError::Timeout);
     }
     let wait = std::cmp::min(limit, remaining);
     match tokio::time::timeout(wait, TcpStream::connect(target)).await {
         Ok(Ok(socket)) => Ok(socket),
         Ok(Err(error)) => Err(classify_connect_error(&error)),
-        Err(_) => Err(ExchangeError::ConnectTimeout),
+        Err(_) => Err(connect_timeout_error(remaining, limit)),
     }
 }
 
@@ -678,7 +689,15 @@ mod connect_tests {
         assert_eq!(refused.err(), Some(ExchangeError::ConnectRefused));
 
         let expired = connect_tcp(closed, LAN_CONNECT_WITHIN, Instant::now()).await;
-        assert_eq!(expired.err(), Some(ExchangeError::ConnectTimeout));
+        assert_eq!(expired.err(), Some(ExchangeError::Timeout));
+        assert_eq!(
+            connect_timeout_error(std::time::Duration::from_secs(1), LAN_CONNECT_WITHIN),
+            ExchangeError::Timeout
+        );
+        assert_eq!(
+            connect_timeout_error(std::time::Duration::from_secs(5), LAN_CONNECT_WITHIN),
+            ExchangeError::ConnectTimeout
+        );
 
         assert_eq!(
             classify_connect_error(&io::Error::from(io::ErrorKind::ConnectionRefused)),

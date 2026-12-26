@@ -845,6 +845,14 @@ async fn pairing_distinguishes_refused_tls_and_connect_timeout() {
         )),
         ExchangeError::Transport
     );
-    let expired_connect = f.helper.pair(f.target, code(), Instant::now()).await;
-    assert_eq!(expired_connect.err(), Some(ExchangeError::ConnectTimeout));
+    let expired_deadline = f.helper.pair(f.target, code(), Instant::now()).await;
+    assert_eq!(expired_deadline.err(), Some(ExchangeError::Timeout));
+    assert_eq!(
+        connect_timeout_error(Duration::from_secs(1), LAN_CONNECT_WITHIN),
+        ExchangeError::Timeout
+    );
+    assert_eq!(
+        connect_timeout_error(Duration::from_secs(5), LAN_CONNECT_WITHIN),
+        ExchangeError::ConnectTimeout
+    );
 }

@@ -1769,11 +1769,11 @@ fn empty_path_list_is_logged_distinctly_from_unusable_addresses() {
         ..HostOptions::default()
     });
     let viewer = Viewer::join_with(&host, true);
-    wait_for("the empty path list notice", || {
+    wait_for("the missing path list notice", || {
         viewer
             .lines()
             .iter()
-            .any(|line| line == "path: host offered empty path list")
+            .any(|line| line == "path: host offered no path list")
     });
     let lines = viewer.lines().join("\n");
     assert!(

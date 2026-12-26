@@ -402,12 +402,6 @@ impl Facts {
     }
 
     fn state_on(&self, network: Network, profile: u32, slot: Slot, overflow: bool) -> State {
-        if network == Network::Lan && profile == PROFILE_PUBLIC {
-            return match self.coverage_on(Network::Lan, PROFILE_PUBLIC) {
-                Coverage::Allowed | Coverage::NotEnforced | Coverage::Unknown => State::Admitted,
-                Coverage::Shielded | Coverage::Blocked | Coverage::Missing => State::PublicNetwork,
-            };
-        }
         let blocked = match self.coverage_on(network, profile) {
             Coverage::Allowed | Coverage::NotEnforced | Coverage::Unknown => {
                 return State::Admitted
@@ -548,6 +542,23 @@ impl PortFacts {
 
     pub fn is_public_network(&self) -> bool {
         self.tcp.is_public_network() || self.udp.is_public_network()
+    }
+
+    pub fn only_public_network_blocking(&self) -> bool {
+        if !self.is_public_network() {
+            return false;
+        }
+        let overflow = self.prompt_block_overflow != 0;
+        PROTOCOLS.into_iter().all(|protocol| {
+            let facts = self.facts(protocol);
+            let tailscale_ok = facts.state(Network::Tailscale, overflow) == State::Admitted;
+            let private_ok = facts.state_on(Network::Lan, PROFILE_PRIVATE, Slot::Private, overflow)
+                == State::Admitted;
+            let domain_ok = facts.active_lan_profiles() & PROFILE_DOMAIN == 0
+                || facts.state_on(Network::Lan, PROFILE_DOMAIN, Slot::Domain, overflow)
+                    == State::Admitted;
+            tailscale_ok && private_ok && domain_ok
+        })
     }
 
     pub fn lan_profiles(&self) -> u32 {
@@ -2714,6 +2725,170 @@ mod tests {
             ])
         );
         assert!(!script_for(&plan, r"C:\RDX\rdx-host.exe").contains("-Profile Public"));
+    }
+
+    #[test]
+    fn only_public_network_blocking_requires_all_non_public_profiles_admitted() {
+        let private_only = with_lan_profiles(
+            read(
+                0,
+                &[rule(true, PROFILE_PRIVATE, false, false)],
+                RDX_ON,
+                RDX_ABSENT,
+            ),
+            PROFILE_PRIVATE,
+        );
+        assert!(!private_only.only_public_network_blocking());
+
+        let public_only = with_lan_profiles(
+            read(
+                0,
+                &[rule(true, PROFILE_PRIVATE, false, false)],
+                RDX_ON,
+                RDX_ABSENT,
+            ),
+            PROFILE_PUBLIC,
+        );
+        assert!(public_only.only_public_network_blocking());
+
+        let public_with_tailscale_admitted = with_lan_profiles(
+            read(
+                PROFILE_PUBLIC,
+                &[
+                    rule(true, PROFILE_PRIVATE, false, false),
+                    rule(true, ALL, true, true),
+                ],
+                RDX_ON,
+                RDX_ON,
+            ),
+            PROFILE_PUBLIC,
+        );
+        assert!(public_with_tailscale_admitted.only_public_network_blocking());
+
+        let mut public_with_private_shielded = public_only;
+        public_with_private_shielded.tcp.shielded_profiles = PROFILE_PRIVATE;
+        public_with_private_shielded.udp.shielded_profiles = PROFILE_PRIVATE;
+        assert!(!public_with_private_shielded.only_public_network_blocking());
+
+        let public_with_private_missing =
+            with_lan_profiles(read(0, &[], RDX_ABSENT, RDX_ABSENT), PROFILE_PUBLIC);
+        assert!(!public_with_private_missing.only_public_network_blocking());
+
+        let public_with_tailscale_blocked = with_lan_profiles(
+            read(
+                PROFILE_PUBLIC,
+                &[
+                    rule(true, PROFILE_PRIVATE, false, false),
+                    rule(true, ALL, true, true),
+                    rule(false, ALL, true, true),
+                ],
+                RDX_ON,
+                RDX_ON,
+            ),
+            PROFILE_PUBLIC,
+        );
+        assert!(!public_with_tailscale_blocked.only_public_network_blocking());
+
+        let mut public_with_udp_tailscale_blocked = public_with_tailscale_admitted;
+        let idx = public_with_udp_tailscale_blocked.udp.rule_count as usize;
+        public_with_udp_tailscale_blocked.udp.rules[idx] = rule(false, ALL, true, true);
+        public_with_udp_tailscale_blocked.udp.rule_count += 1;
+        assert!(!public_with_udp_tailscale_blocked.only_public_network_blocking());
+
+        let public_and_domain_blocked = with_lan_profiles(
+            read(
+                0,
+                &[
+                    rule(true, PROFILE_PRIVATE, false, false),
+                    rule(false, PROFILE_DOMAIN, false, false),
+                ],
+                RDX_ON,
+                RDX_ABSENT,
+            ),
+            PROFILE_PUBLIC | PROFILE_DOMAIN,
+        );
+        assert!(!public_and_domain_blocked.only_public_network_blocking());
+
+        let mut public_and_domain_admitted = with_lan_profiles(
+            read(
+                0,
+                &[
+                    rule(true, PROFILE_PRIVATE, false, false),
+                    rule(true, PROFILE_DOMAIN, false, false),
+                ],
+                RDX_ON,
+                RDX_ABSENT,
+            ),
+            PROFILE_PUBLIC | PROFILE_DOMAIN,
+        );
+        public_and_domain_admitted.tcp.rdx_domain = RDX_ON;
+        public_and_domain_admitted.udp.rdx_domain = RDX_ON;
+        assert!(public_and_domain_admitted.only_public_network_blocking());
+    }
+
+    #[test]
+    fn domain_prompt_blocks_stay_blocked_and_leave_removals_empty() {
+        let domain_only = with_lan_profiles(
+            read(0, &[prompt(false, PROFILE_DOMAIN)], RDX_ABSENT, RDX_ABSENT),
+            PROFILE_DOMAIN,
+        );
+        assert_eq!(
+            domain_only.state(Protocol::Tcp, Network::Lan),
+            State::Blocked
+        );
+        assert_eq!(
+            domain_only.state(Protocol::Udp, Network::Lan),
+            State::Blocked
+        );
+        assert!(domain_only.plan(Mode::Automatic).is_empty());
+        assert!(domain_only.plan(Mode::Explicit).is_empty());
+
+        let combined_rule = with_lan_profiles(
+            read(
+                0,
+                &[prompt(false, PROFILE_PRIVATE | PROFILE_DOMAIN)],
+                RDX_ABSENT,
+                RDX_ABSENT,
+            ),
+            PROFILE_PRIVATE | PROFILE_DOMAIN,
+        );
+        assert_eq!(
+            combined_rule.state(Protocol::Tcp, Network::Lan),
+            State::Blocked
+        );
+        assert!(combined_rule.plan(Mode::Automatic).is_empty());
+        assert!(combined_rule.plan(Mode::Explicit).is_empty());
+
+        let mut mixed_separate = with_lan_profiles(
+            read(
+                0,
+                &[
+                    prompt(false, PROFILE_PRIVATE),
+                    prompt(false, PROFILE_DOMAIN),
+                ],
+                RDX_ABSENT,
+                RDX_ABSENT,
+            ),
+            PROFILE_PRIVATE | PROFILE_DOMAIN,
+        );
+        list_prompt_blocks(&mut mixed_separate, &[TCP_PROMPT, UDP_PROMPT]);
+        assert_eq!(
+            mixed_separate.state(Protocol::Tcp, Network::Lan),
+            State::Blocked
+        );
+        let plan = mixed_separate.plan(Mode::Automatic);
+        assert_eq!(
+            plan.changes,
+            adds(&[private(Protocol::Tcp), private(Protocol::Udp)])
+        );
+        assert_eq!(
+            plan.removals,
+            vec![TCP_PROMPT.to_owned(), UDP_PROMPT.to_owned()]
+        );
+        let script = script_for(&plan, r"C:\RDX\rdx-host.exe");
+        assert!(script.contains("-Profile Private"));
+        assert!(!script.contains("-Profile Domain"));
+        assert!(script.contains("$_.Profile -eq 'Private'"));
     }
 
     #[test]

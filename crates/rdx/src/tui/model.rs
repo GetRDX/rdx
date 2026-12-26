@@ -1103,7 +1103,7 @@ mod tests {
         assert_eq!(
             row(Some(FirewallReport {
                 state: "unreadable",
-                lan_profile: "none active",
+                lan_profile: "unknown",
                 note: "Could not read firewall.".into(),
             })),
             Some(("unreadable", Tone::Muted, "Could not read firewall.".into()))

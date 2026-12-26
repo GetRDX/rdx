@@ -2286,4 +2286,51 @@ mod tests {
             serde_json::from_str::<Envelope<Request>>(r#"{"v":1,"op":"status","v":1}"#).is_err()
         );
     }
+
+    #[test]
+    fn firewall_state_round_trips_and_accepts_legacy_payloads() {
+        let public = FirewallState {
+            in_place: false,
+            public_network: true,
+            can_allow: false,
+            lines: vec!["Public network.".into()],
+        };
+        let encoded = serde_json::to_value(&public).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "in_place": false,
+                "public_network": true,
+                "can_allow": false,
+                "lines": ["Public network."],
+            })
+        );
+        let decoded: FirewallState = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, public);
+
+        let legacy: FirewallState =
+            serde_json::from_str(r#"{"in_place":false,"lines":["Rules are missing."]}"#).unwrap();
+        assert_eq!(
+            legacy,
+            FirewallState {
+                in_place: false,
+                public_network: false,
+                can_allow: true,
+                lines: vec!["Rules are missing.".into()],
+            }
+        );
+        let reencoded = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(
+            reencoded,
+            serde_json::json!({
+                "in_place": false,
+                "lines": ["Rules are missing."],
+            })
+        );
+
+        assert!(serde_json::from_str::<FirewallState>(
+            r#"{"in_place":false,"lines":[],"unexpected":true}"#
+        )
+        .is_err());
+    }
 }

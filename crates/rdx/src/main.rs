@@ -1574,9 +1574,6 @@ fn local_network_line(report: &DoctorReport) -> String {
     local_network.map_or_else(|| "not checked".into(), LocalNetworkReport::describe)
 }
 
-/// Windows asks no permission of a program to use the local network, so there is nothing
-/// to read where macOS has a switch for the viewer. Rules of the firewall are a separate
-/// matter that doctor does not check.
 #[cfg(target_os = "windows")]
 fn local_network_line(report: &DoctorReport) -> String {
     if report

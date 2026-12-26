@@ -1543,9 +1543,36 @@ impl WindowsHostClient {
         process_elevated(raw(&self.process))
     }
 
+    fn is_live_peer(&self) -> bool {
+        let is_open = unsafe {
+            PeekNamedPipe(
+                raw(&self.stream.handle),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        } != 0;
+        is_open
+            && process_exit(raw(&self.process), Instant::now()).is_ok_and(|exited| !exited)
+            && peer_pid(&self.stream).is_ok_and(|current| current == self.process_id)
+    }
+
     pub fn executable_path(&self) -> io::Result<PathBuf> {
+        if !self.is_live_peer() {
+            return Err(invalid("local host pipe peer is no longer active"));
+        }
+        crate::windows_authenticode::admit(crate::windows_authenticode::own_signer(), || {
+            let probe = crate::windows_authenticode::probe_process_image(raw(&self.process));
+            if !self.is_live_peer() {
+                return crate::windows_authenticode::SignerProbe::Error;
+            }
+            probe
+        })
+        .map_err(|_| invalid("local host executable failed publisher verification"))?;
         let mut buffer = vec![0u16; 512];
-        loop {
+        let path = loop {
             let mut length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
             let ok = unsafe {
                 QueryFullProcessImageNameW(raw(&self.process), 0, buffer.as_mut_ptr(), &mut length)
@@ -1553,7 +1580,7 @@ impl WindowsHostClient {
             if ok != 0 {
                 let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize]));
                 if path.is_absolute() {
-                    return Ok(path);
+                    break path;
                 }
                 return Err(invalid("host executable path is not absolute"));
             }
@@ -1563,7 +1590,18 @@ impl WindowsHostClient {
                 continue;
             }
             return Err(io::Error::from_raw_os_error(error as i32));
+        };
+        if !path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("rdx-host.exe"))
+        {
+            return Err(invalid("host executable name is not rdx-host.exe"));
         }
+        crate::windows_package::reject_reparse_points(&path)?;
+        if !self.is_live_peer() {
+            return Err(invalid("local host pipe peer changed during verification"));
+        }
+        Ok(path)
     }
 
     pub fn inspect(&mut self, duration: Duration) -> io::Result<HostObservation> {

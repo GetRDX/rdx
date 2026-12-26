@@ -1296,6 +1296,24 @@ fn public_network_firewall_warns_on_this_pc_welcome_and_pairing_section() {
 }
 
 #[test]
+fn firewall_card_hides_allow_button_when_non_public_cannot_be_allowed() {
+    let mut shielded = status(running("vacant"), None);
+    let detail = "Windows Defender Firewall blocks all incoming connections on the private LAN, so other devices there cannot connect. RDX does not change that setting.";
+    shielded.firewall = Some(FirewallState {
+        in_place: false,
+        public_network: false,
+        can_allow: false,
+        lines: vec![detail.to_owned()],
+    });
+    let hub = with(Page::ThisPc, shielded);
+    let blocks = hub.blocks(Page::ThisPc);
+    assert!(texts(&blocks).contains(&words::FIREWALL.to_owned()));
+    assert!(texts(&blocks).contains(&detail.to_owned()));
+    assert!(button(&controls(&blocks), crate::words::ALLOW).is_none());
+    assert!(button(&controls(&blocks), rdx_words::OPEN_WINDOWS_NETWORK_SETTINGS).is_none());
+}
+
+#[test]
 fn a_pairing_code_shows_with_its_countdown_and_goes_when_it_ends() {
     let mut hub = with(Page::ThisPc, status(running("vacant"), None));
     assert_eq!(hub.act(Page::ThisPc, Act::ShowCode, "", ""), [Job::Code]);

@@ -1171,7 +1171,9 @@ async fn serve(
         binding_bytes[31] ^= 1;
     }
     controller.set_binding(binding_bytes).unwrap();
-    controller.set_paths(&options.list).unwrap();
+    if !options.list.is_empty() {
+        controller.set_paths(&options.list).unwrap();
+    }
     let encoder = Encoder::start(controller.frame_sink());
     // The speaker runs only where the session settled the feature, as a host's lane does.
     let speaker = session.features().contains(FEATURE_AUDIO).then(|| {

@@ -104,6 +104,13 @@ impl HostInbound {
         self.tcp.lan == State::PublicNetwork || self.udp.lan == State::PublicNetwork
     }
 
+    fn is_admitted(&self) -> bool {
+        self.tcp.lan == State::Admitted
+            && self.tcp.tailscale == State::Admitted
+            && self.udp.lan == State::Admitted
+            && self.udp.tailscale == State::Admitted
+    }
+
     fn summary_state(&self) -> &'static str {
         let all = [
             self.tcp.lan,
@@ -181,12 +188,17 @@ impl Again {
     }
 }
 
-fn network_names(lan: bool, tailscale: bool) -> Option<&'static str> {
-    match (lan, tailscale) {
-        (true, true) => Some("the private LAN and Tailscale"),
-        (true, false) => Some("the private LAN"),
-        (false, true) => Some("Tailscale"),
-        (false, false) => None,
+fn network_names(lan: bool, tailscale: bool, lan_profiles: u32) -> Option<&'static str> {
+    let domain_only = lan_profiles
+        & (firewall::PROFILE_DOMAIN | firewall::PROFILE_PRIVATE | firewall::PROFILE_PUBLIC)
+        == firewall::PROFILE_DOMAIN;
+    match (lan, tailscale, domain_only) {
+        (true, true, true) => Some("the domain network and Tailscale"),
+        (true, false, true) => Some("the domain network"),
+        (true, true, false) => Some("the private LAN and Tailscale"),
+        (true, false, false) => Some("the private LAN"),
+        (false, true, _) => Some("Tailscale"),
+        (false, false, _) => None,
     }
 }
 
@@ -230,7 +242,11 @@ fn guidance_for(inbound: &HostInbound, again: Again) -> Option<String> {
     let again = again.text();
     let mut lines = Vec::new();
     for state in REPORTED {
-        let networks = network_names(inbound.tcp.lan == state, inbound.tcp.tailscale == state);
+        let networks = network_names(
+            inbound.tcp.lan == state,
+            inbound.tcp.tailscale == state,
+            inbound.lan_profiles,
+        );
         lines.extend(networks.and_then(|networks| tcp_line(state, networks, again)));
     }
     let tcp = &inbound.tcp;
@@ -239,6 +255,7 @@ fn guidance_for(inbound: &HostInbound, again: Again) -> Option<String> {
         let networks = network_names(
             udp.lan == state && tcp.lan == State::Admitted,
             udp.tailscale == state && tcp.tailscale == State::Admitted,
+            inbound.lan_profiles,
         );
         lines.extend(networks.and_then(|networks| udp_line(state, networks, again)));
     }
@@ -277,8 +294,8 @@ fn change_list(plan: &Plan) -> String {
 }
 
 /// The line printed just before the change runs (and before Windows' prompt, if any).
-fn request_line(plan: &Plan, route: Route) -> String {
-    let networks = network_names(plan.lan, plan.tailscale).unwrap_or("its networks");
+fn request_line(plan: &Plan, route: Route, lan_profiles: u32) -> String {
+    let networks = network_names(plan.lan, plan.tailscale, lan_profiles).unwrap_or("its networks");
     let approval = if route == Route::Uac {
         " Windows may ask for administrator approval."
     } else {
@@ -290,8 +307,8 @@ fn request_line(plan: &Plan, route: Route) -> String {
     )
 }
 
-fn success_line(lan: bool, tailscale: bool) -> Option<String> {
-    network_names(lan, tailscale)
+fn success_line(lan: bool, tailscale: bool, lan_profiles: u32) -> Option<String> {
+    network_names(lan, tailscale, lan_profiles)
         .map(|networks| format!("Windows Defender Firewall now admits this host on {networks}."))
 }
 
@@ -397,7 +414,7 @@ pub(crate) fn admit_before_listening(
         return Ok(());
     }
     match rule_program(host) {
-        Ok(program) => change(host, &plan, &program, output, check),
+        Ok(program) => change(host, &plan, &program, before.lan_profiles(), output, check),
         Err(error) => writeln!(
             output,
             "The host path cannot be named in a Windows Defender Firewall rule: {error}."
@@ -411,6 +428,7 @@ fn change(
     host: &Path,
     plan: &Plan,
     program: &RuleProgram,
+    lan_profiles: u32,
     output: &mut impl Write,
     check: &mut impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
@@ -419,7 +437,7 @@ fn change(
     if route == Route::NoDesktop {
         return writeln!(output, "{NO_DESKTOP}");
     }
-    writeln!(output, "{}", request_line(plan, route))?;
+    writeln!(output, "{}", request_line(plan, route, lan_profiles))?;
     output.flush()?;
     let script = firewall::change_script(&[ProgramChanges {
         plan,
@@ -429,8 +447,11 @@ fn change(
     let line = match run(&script, route, check)? {
         Elevation::Exited(0) => {
             let after = firewall::inspect(host, rdx_control::PUBLIC_PORT, Some(&names));
-            let (lan, tailscale) = after.map_or((false, false), |read| admitted(plan, &read));
-            success_line(lan, tailscale)
+            let (lan, tailscale) = after
+                .as_ref()
+                .map_or((false, false), |read| admitted(plan, read));
+            let after_profiles = after.as_ref().map_or(lan_profiles, PortFacts::lan_profiles);
+            success_line(lan, tailscale, after_profiles)
         }
         outcome => failure_text(outcome),
     };
@@ -447,6 +468,7 @@ struct Target {
     names: RuleNames,
     plan: Plan,
     inbound: HostInbound,
+    only_public_network_blocking: bool,
 }
 
 impl Target {
@@ -467,6 +489,7 @@ impl Target {
         Ok(Self {
             plan: read.plan(Mode::Explicit),
             inbound: host_inbound(&read),
+            only_public_network_blocking: read.only_public_network_blocking(),
             host,
             program,
             names,
@@ -474,14 +497,26 @@ impl Target {
     }
 }
 
+fn is_host_executable_name(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("rdx-host.exe"))
+}
+
 fn push_unique_host(hosts: &mut Vec<PathBuf>, candidate: PathBuf) {
-    let same = |left: &Path, right: &Path| {
-        rule_program(left)
-            .ok()
-            .zip(rule_program(right).ok())
-            .is_some_and(|(left, right)| left.as_str().eq_ignore_ascii_case(right.as_str()))
+    if !is_host_executable_name(&candidate) {
+        return;
+    }
+    let Ok(candidate_program) = rule_program(&candidate) else {
+        return;
     };
-    if !hosts.iter().any(|host| same(host, &candidate)) {
+    let duplicate = hosts.iter().any(|host| {
+        rule_program(host).is_ok_and(|existing| {
+            existing
+                .as_str()
+                .eq_ignore_ascii_case(candidate_program.as_str())
+        })
+    });
+    if !duplicate {
         hosts.push(candidate);
     }
 }
@@ -513,6 +548,25 @@ fn remaining(targets: &[Target]) -> Option<String> {
         }
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn after_allow_error(after: &[Target]) -> Option<io::Error> {
+    let lines = remaining(after)?;
+    let only_public = after
+        .iter()
+        .any(|target| target.inbound.is_public_network())
+        && after.iter().all(|target| {
+            target.plan.is_empty()
+                && (target.inbound.is_admitted() || target.only_public_network_blocking)
+        });
+    if only_public {
+        return Some(io::Error::other(
+            rdx_words::FIREWALL_PUBLIC_NETWORK_AFTER_ALLOW,
+        ));
+    }
+    Some(io::Error::other(format!(
+        "Rules were changed, but inbound connections are still not admitted everywhere.\n{lines}"
+    )))
 }
 
 fn explicit_failure(outcome: Elevation) -> io::Error {
@@ -624,13 +678,15 @@ pub fn allow(output: &mut impl Write) -> io::Result<()> {
         return Err(io::Error::other("Windows cannot ask for administrator approval in this session (it has no desktop). No firewall rules changed."));
     }
     let mut plan = Plan::default();
+    let mut lan_profiles = 0u32;
     for target in &targets {
         plan.lan |= target.plan.lan;
         plan.tailscale |= target.plan.tailscale;
         plan.changes.extend(target.plan.changes.iter().copied());
         plan.removals.extend(target.plan.removals.iter().cloned());
+        lan_profiles |= target.inbound.lan_profiles;
     }
-    writeln!(output, "{}", request_line(&plan, route))?;
+    writeln!(output, "{}", request_line(&plan, route, lan_profiles))?;
     output.flush()?;
     let entries: Vec<ProgramChanges<'_>> = targets
         .iter()
@@ -653,21 +709,13 @@ pub fn allow(output: &mut impl Write) -> io::Result<()> {
                 "Rules were changed, but the firewall policy could not be read back to confirm them.",
             )
         })?;
-    if let Some(lines) = remaining(&after) {
-        if after.iter().all(|target| target.plan.is_empty())
-            && after
-                .iter()
-                .any(|target| target.inbound.is_public_network())
-        {
-            return Err(io::Error::other(
-                rdx_words::FIREWALL_PUBLIC_NETWORK_AFTER_ALLOW,
-            ));
-        }
-        return Err(io::Error::other(format!(
-            "Rules were changed, but inbound connections are still not admitted everywhere.\n{lines}"
-        )));
+    if let Some(error) = after_allow_error(&after) {
+        return Err(error);
     }
-    match success_line(plan.lan, plan.tailscale) {
+    let after_lan_profiles = after
+        .iter()
+        .fold(0u32, |bits, target| bits | target.inbound.lan_profiles);
+    match success_line(plan.lan, plan.tailscale, after_lan_profiles) {
         Some(line) => writeln!(output, "{line}"),
         None => Ok(()),
     }
@@ -792,11 +840,11 @@ pub(crate) mod tests {
     #[test]
     fn the_request_names_each_change_and_says_windows_may_ask_only_when_it_can() {
         assert_eq!(
-            request_line(&plan(true, true), Route::Uac),
+            request_line(&plan(true, true), Route::Uac, 0),
             "Updating Windows Defender Firewall so other devices on the private LAN and Tailscale can connect to this host: adding inbound rules for rdx-host.exe. Windows may ask for administrator approval."
         );
         assert_eq!(
-            request_line(&plan(true, false), Route::Elevated),
+            request_line(&plan(true, false), Route::Elevated, 0),
             "Updating Windows Defender Firewall so other devices on the private LAN can connect to this host: adding inbound rules for rdx-host.exe."
         );
         let mut everything = plan(false, true);
@@ -809,7 +857,7 @@ pub(crate) mod tests {
         everything
             .removals
             .push("TCP Query User{x}C:\\RDX\\rdx-host.exe".into());
-        assert!(request_line(&everything, Route::Elevated).ends_with(
+        assert!(request_line(&everything, Route::Elevated, 0).ends_with(
             "on Tailscale can connect to this host: adding inbound rules for rdx-host.exe, turning RDX's rules back on and removing the block rules Windows added for it from its own prompt."
         ));
         let mut only_removal = Plan {
@@ -819,16 +867,16 @@ pub(crate) mod tests {
         only_removal
             .removals
             .push("TCP Query User{x}C:\\RDX\\rdx-host.exe".into());
-        assert!(request_line(&only_removal, Route::Uac).contains(
+        assert!(request_line(&only_removal, Route::Uac, 0).contains(
             "connect to this host: removing the block rules Windows added for it from its own prompt. Windows may ask"
         ));
         assert_eq!(
-            success_line(true, true).as_deref(),
+            success_line(true, true, 0).as_deref(),
             Some(
                 "Windows Defender Firewall now admits this host on the private LAN and Tailscale."
             )
         );
-        assert_eq!(success_line(false, false), None);
+        assert_eq!(success_line(false, false, 0), None);
     }
 
     /// The tests that leave a change for the next one to wait for, or that start a change that
@@ -1023,7 +1071,12 @@ pub(crate) mod tests {
             texts.extend(failure_text(outcome));
         }
         for route in [Route::Elevated, Route::Uac, Route::NoDesktop] {
-            texts.push(request_line(&plan(true, true), route));
+            texts.push(request_line(&plan(true, true), route, 0));
+            texts.push(request_line(
+                &plan(true, true),
+                route,
+                firewall::PROFILE_DOMAIN,
+            ));
         }
         for again in AGAIN {
             for tcp in STATES {
@@ -1093,5 +1146,252 @@ pub(crate) mod tests {
             );
             assert!(!text.contains("next start"));
         }
+    }
+
+    fn target_for(
+        path: &str,
+        inbound: HostInbound,
+        plan: Plan,
+        only_public_network_blocking: bool,
+    ) -> Target {
+        let prog = program(path);
+        let names = rule_names(&prog, "development");
+        Target {
+            host: PathBuf::from(path),
+            program: prog,
+            names,
+            plan,
+            inbound,
+            only_public_network_blocking,
+        }
+    }
+
+    #[test]
+    fn summary_state_and_priority_cover_all_firewall_states() {
+        let cases = [
+            (
+                development(
+                    inbound(State::PublicNetwork, State::Shielded),
+                    all(State::Admitted),
+                ),
+                "public network",
+            ),
+            (
+                development(
+                    inbound(State::Shielded, State::Blocked),
+                    all(State::Admitted),
+                ),
+                "shielded",
+            ),
+            (
+                development(inbound(State::Admitted, State::Blocked), all(State::NoRule)),
+                "blocked",
+            ),
+            (
+                development(
+                    inbound(State::PromptBlocked, State::Admitted),
+                    all(State::Admitted),
+                ),
+                "blocked",
+            ),
+            (
+                development(
+                    inbound(State::Admitted, State::Admitted),
+                    inbound(State::TurnedOff, State::NoRule),
+                ),
+                "turned off",
+            ),
+            (
+                development(
+                    inbound(State::Admitted, State::Admitted),
+                    inbound(State::NoRule, State::Unconfirmed),
+                ),
+                "missing",
+            ),
+            (
+                development(
+                    inbound(State::Admitted, State::Unconfirmed),
+                    all(State::Admitted),
+                ),
+                "unconfirmed",
+            ),
+            (
+                development(all(State::Admitted), all(State::Admitted)),
+                "admitted",
+            ),
+        ];
+        for (inbound, expected) in cases {
+            assert_eq!(inbound.summary_state(), expected);
+        }
+
+        let ordered = [
+            "public network",
+            "shielded",
+            "blocked",
+            "turned off",
+            "missing",
+            "unconfirmed",
+            "admitted",
+        ];
+        for pair in ordered.windows(2) {
+            assert!(
+                state_priority(pair[0]) > state_priority(pair[1]),
+                "{} vs {}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn remaining_deduplicates_identical_lines_across_targets() {
+        let first = target_for(
+            r"C:\RDX\a\rdx-host.exe",
+            development(inbound(State::NoRule, State::Blocked), all(State::Admitted)),
+            Plan::default(),
+            false,
+        );
+        let second = target_for(
+            r"C:\RDX\b\rdx-host.exe",
+            development(
+                inbound(State::NoRule, State::Admitted),
+                inbound(State::Admitted, State::TurnedOff),
+            ),
+            Plan::default(),
+            false,
+        );
+        let text = remaining(&[first, second]).expect("remaining lines");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains("block rule for this host on Tailscale"));
+        assert!(lines[1].contains("no inbound rule for this host on the private LAN"));
+        assert!(lines[2].contains("UDP rule for this host on Tailscale is turned off"));
+    }
+
+    #[test]
+    fn push_unique_host_rejects_invalid_and_non_host_paths_and_deduplicates() {
+        let mut hosts = vec![PathBuf::from(r"C:\RDX\rdx-host.exe")];
+        push_unique_host(&mut hosts, PathBuf::from(r"\\?\C:\RDX\RDX-HOST.EXE"));
+        push_unique_host(&mut hosts, PathBuf::from(r"C:\RDX\other.exe"));
+        push_unique_host(&mut hosts, PathBuf::from(r"C:\RDX\rdx.exe"));
+        push_unique_host(
+            &mut hosts,
+            PathBuf::from(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\RDX\rdx-host.exe"),
+        );
+        push_unique_host(&mut hosts, PathBuf::from(r"C:\RDX.\rdx-host.exe"));
+        let too_long = format!(r"C:\{}\rdx-host.exe", "a".repeat(260));
+        push_unique_host(&mut hosts, PathBuf::from(too_long));
+        assert_eq!(hosts, vec![PathBuf::from(r"C:\RDX\rdx-host.exe")]);
+
+        let second = PathBuf::from(r"C:\Program Files\RDX\rdx-host.exe");
+        push_unique_host(&mut hosts, second.clone());
+        assert_eq!(hosts, vec![PathBuf::from(r"C:\RDX\rdx-host.exe"), second]);
+    }
+
+    #[test]
+    fn after_allow_error_returns_public_after_allow_only_when_no_other_blocker_remains() {
+        let public_only = target_for(
+            r"C:\RDX\rdx-host.exe",
+            HostInbound {
+                tcp: inbound(State::PublicNetwork, State::Admitted),
+                udp: inbound(State::PublicNetwork, State::Admitted),
+                lan_profiles: firewall::PROFILE_PUBLIC,
+            },
+            Plan::default(),
+            true,
+        );
+        let admitted_second = target_for(
+            r"C:\Program Files\RDX\rdx-host.exe",
+            development(all(State::Admitted), all(State::Admitted)),
+            Plan::default(),
+            false,
+        );
+        assert_eq!(
+            after_allow_error(&[public_only, admitted_second])
+                .unwrap()
+                .to_string(),
+            rdx_words::FIREWALL_PUBLIC_NETWORK_AFTER_ALLOW
+        );
+
+        let public_and_tailscale_blocked = target_for(
+            r"C:\RDX\rdx-host.exe",
+            HostInbound {
+                tcp: inbound(State::PublicNetwork, State::Blocked),
+                udp: inbound(State::PublicNetwork, State::Blocked),
+                lan_profiles: firewall::PROFILE_PUBLIC,
+            },
+            Plan::default(),
+            false,
+        );
+        let tailscale_error = after_allow_error(&[public_and_tailscale_blocked])
+            .unwrap()
+            .to_string();
+        assert_ne!(
+            tailscale_error,
+            rdx_words::FIREWALL_PUBLIC_NETWORK_AFTER_ALLOW
+        );
+        assert!(tailscale_error.contains(rdx_words::FIREWALL_PUBLIC_NETWORK));
+        assert!(tailscale_error.contains("block rule for this host on Tailscale"));
+
+        let public_and_private_shielded = target_for(
+            r"C:\RDX\rdx-host.exe",
+            HostInbound {
+                tcp: inbound(State::PublicNetwork, State::Admitted),
+                udp: inbound(State::PublicNetwork, State::Admitted),
+                lan_profiles: firewall::PROFILE_PUBLIC,
+            },
+            Plan::default(),
+            false,
+        );
+        let shielded_error = after_allow_error(&[public_and_private_shielded])
+            .unwrap()
+            .to_string();
+        assert_ne!(
+            shielded_error,
+            rdx_words::FIREWALL_PUBLIC_NETWORK_AFTER_ALLOW
+        );
+        assert!(shielded_error.contains("not admitted everywhere"));
+    }
+
+    #[test]
+    fn domain_only_profile_uses_domain_network_wording() {
+        let domain_inbound = HostInbound {
+            tcp: inbound(State::NoRule, State::Admitted),
+            udp: all(State::Admitted),
+            lan_profiles: firewall::PROFILE_DOMAIN,
+        };
+        let text = guidance_for(&domain_inbound, Again::Nothing).unwrap();
+        assert!(text.contains("on the domain network,"), "{text}");
+        assert!(!text.contains("private LAN"), "{text}");
+
+        let domain_and_tailscale = HostInbound {
+            tcp: all(State::Blocked),
+            udp: all(State::Admitted),
+            lan_profiles: firewall::PROFILE_DOMAIN,
+        };
+        let both = guidance_for(&domain_and_tailscale, Again::Nothing).unwrap();
+        assert!(
+            both.contains("on the domain network and Tailscale,"),
+            "{both}"
+        );
+
+        assert!(request_line(
+            &plan(true, false),
+            Route::Elevated,
+            firewall::PROFILE_DOMAIN
+        )
+        .contains("on the domain network can connect"));
+        assert_eq!(
+            success_line(true, true, firewall::PROFILE_DOMAIN).as_deref(),
+            Some("Windows Defender Firewall now admits this host on the domain network and Tailscale.")
+        );
+
+        let mixed = HostInbound {
+            tcp: inbound(State::NoRule, State::Admitted),
+            udp: all(State::Admitted),
+            lan_profiles: firewall::PROFILE_PRIVATE | firewall::PROFILE_DOMAIN,
+        };
+        let mixed_text = guidance_for(&mixed, Again::Nothing).unwrap();
+        assert!(mixed_text.contains("on the private LAN,"), "{mixed_text}");
     }
 }

@@ -169,8 +169,8 @@ pub const PAIRING_TIMED_OUT: &str =
     "The host did not answer in time. Check that it is on and on this network, then try again.";
 
 pub const PAIRING_CONNECT_TIMED_OUT: &str = "Could not reach the host on this network. Check \
-    Windows Defender Firewall on the host and make sure its network profile is set to Private, \
-    then try again.";
+    the host's firewall and network settings (on Windows, make sure the network profile is set \
+    to Private), then try again.";
 
 /// What a pairing ends with when the exchange answered that it is busy; it is said where
 /// [`PAIRING_TIMED_OUT`] is. That answer comes from this device's own limit on pairing work

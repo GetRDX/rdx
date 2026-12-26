@@ -219,7 +219,7 @@ bool ports_include(const wchar_t* ports, uint16_t port) {
 bool adapter_guid(const IP_ADAPTER_ADDRESSES* entry, GUID& adapter) {
     if (!entry->AdapterName || !*entry->AdapterName) return false;
     std::wstring name;
-    for (const char* c = entry->AdapterName; *c; ++c) name.push_back(static_cast<wchar_t>(*c));
+    for (const char* c = entry->AdapterName; *c; ++c) name.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*c)));
     return SUCCEEDED(CLSIDFromString(name.c_str(), &adapter));
 }
 
@@ -276,7 +276,7 @@ void read_adapters(std::wstring& tailscale_alias, bool& has_tailscale, GUID& tai
         const bool guid_ok = adapter_guid(entry, entry_guid);
         for (auto* unicast = entry->FirstUnicastAddress; unicast; unicast = unicast->Next) {
             if (!unicast->Address.lpSockaddr ||
-                static_cast<size_t>(unicast->Address.iSockaddrLength) < sizeof(sockaddr_in)) {
+                unicast->Address.iSockaddrLength < static_cast<int>(sizeof(sockaddr_in))) {
                 continue;
             }
             const auto* address = reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr);
@@ -348,7 +348,7 @@ std::vector<std::pair<GUID, uint32_t>> read_connection_profiles() {
         if (FAILED(connection->GetAdapterId(&id))) continue;
         ComPtr<INetwork> network;
         NLM_NETWORK_CATEGORY category{};
-        if (FAILED(connection->GetNetwork(&network)) || FAILED(network->GetCategory(&category))) continue;
+        if (FAILED(connection->GetNetwork(&network)) || !network || FAILED(network->GetCategory(&category))) continue;
         result.emplace_back(id, category_profile(category));
     }
 }

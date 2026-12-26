@@ -1734,14 +1734,12 @@ impl Running {
             // Offering would spend one of the host's offers on an attempt that sends
             // nothing. The interfaces are read again soon.
             self.next_offer_at = Some(now + NO_ADDRESS_RECHECK);
-            let line = if list.entries.is_empty() {
-                "host offered empty path list"
-            } else {
-                "no offered address can be used from this network"
-            };
-            self.shared
-                .log
-                .repeating(LogLevel::Notice, LogCategory::Path, line, now);
+            self.shared.log.repeating(
+                LogLevel::Notice,
+                LogCategory::Path,
+                "no offered address can be used from this network",
+                now,
+            );
             return;
         }
         self.attempts += 1;
@@ -2096,6 +2094,12 @@ impl Running {
             } else if now >= self.list_awaited_since + LIST_WAIT {
                 // The host owes its list as the session's first message.
                 self.list_awaited_since = now;
+                self.shared.log.repeating(
+                    LogLevel::Notice,
+                    LogCategory::Path,
+                    "host offered no path list",
+                    now,
+                );
                 if let Some(over) = self.after_end(now, Reason::AnswerTimeout, None) {
                     return Ok(Some(over));
                 }
