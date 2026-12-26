@@ -1158,11 +1158,27 @@ pub enum PremiumFeature {
     GuestLinks,
 }
 
+fn default_can_allow() -> bool {
+    true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FirewallState {
     /// The host's rules are in place for the program that hosts.
     pub in_place: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub public_network: bool,
+    #[serde(default = "default_can_allow", skip_serializing_if = "is_true")]
+    pub can_allow: bool,
     pub lines: Vec<String>,
 }
 

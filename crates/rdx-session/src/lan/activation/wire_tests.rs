@@ -461,7 +461,7 @@ async fn a_pairing_expecting_another_host_spends_no_try_and_saves_nothing() {
     other_instance[0] ^= 1;
     for _ in 0..STARTS_PER_WINDOW {
         for (expected_key, expected_instance, refusal) in [
-            (other_key, instance, ExchangeError::Transport),
+            (other_key, instance, ExchangeError::Tls),
             (key, other_instance, ExchangeError::PeerMismatch),
         ] {
             let paired = f
@@ -805,4 +805,46 @@ async fn the_owners_reset_restores_the_daily_starts_a_spent_budget_refused() {
     f.helper.pair(f.target, code(), deadline()).await.unwrap();
     assert_eq!(counted(&f.host_root), Some(1));
     assert_eq!(f.host.invitation_limit().await, None);
+}
+
+#[tokio::test]
+async fn pairing_distinguishes_refused_tls_and_connect_timeout() {
+    let _serial = crate::lan::tests::PASSWORD_TESTS.lock().await;
+    let f = Fixture::new().await;
+
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_target = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let refused = f.helper.pair(closed_target, code(), deadline()).await;
+    assert_eq!(refused.err(), Some(ExchangeError::ConnectRefused));
+
+    let bad_tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_tls_target = bad_tls_listener.local_addr().unwrap();
+    let bad_tls_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = bad_tls_listener.accept().await {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        }
+    });
+    let tls_err = f.helper.pair(bad_tls_target, code(), deadline()).await;
+    let _ = bad_tls_task.await;
+    assert_eq!(tls_err.err(), Some(ExchangeError::Tls));
+
+    assert!(LAN_CONNECT_WITHIN < crate::lan::DEADLINE);
+    assert!(INVITED_CONNECT_WITHIN < LAN_CONNECT_WITHIN);
+    assert_eq!(
+        classify_connect_error(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+        ExchangeError::ConnectRefused
+    );
+    assert_eq!(
+        classify_connect_error(&std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        ExchangeError::ConnectTimeout
+    );
+    assert_eq!(
+        classify_connect_error(&std::io::Error::from(
+            std::io::ErrorKind::NetworkUnreachable
+        )),
+        ExchangeError::Transport
+    );
+    let expired_connect = f.helper.pair(f.target, code(), Instant::now()).await;
+    assert_eq!(expired_connect.err(), Some(ExchangeError::ConnectTimeout));
 }

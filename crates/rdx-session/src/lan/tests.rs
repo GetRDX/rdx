@@ -561,7 +561,11 @@ fn process_result(result: Result<EnrollmentEvidence, ExchangeError>) {
             let classification = match error {
                 ExchangeError::Authentication => "authentication",
                 ExchangeError::PeerMismatch => "peer_mismatch",
-                ExchangeError::Transport | ExchangeError::Declined => "transport",
+                ExchangeError::Transport
+                | ExchangeError::Declined
+                | ExchangeError::ConnectTimeout
+                | ExchangeError::ConnectRefused
+                | ExchangeError::Tls => "transport",
                 ExchangeError::Protocol => "protocol",
                 ExchangeError::Timeout => "timeout",
                 ExchangeError::Expired => "expired",

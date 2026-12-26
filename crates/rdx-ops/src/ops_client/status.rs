@@ -402,8 +402,13 @@ fn media(_running: &Running, _report: &Report) -> Option<SettingState> {
 
 #[cfg(all(target_os = "windows", feature = "windows-host-catalog"))]
 fn firewall() -> Option<FirewallState> {
-    let (in_place, lines) = crate::windows_firewall::state();
-    Some(FirewallState { in_place, lines })
+    let report = crate::windows_firewall::status();
+    Some(FirewallState {
+        in_place: report.in_place,
+        public_network: report.public_network,
+        can_allow: report.can_allow,
+        lines: report.lines,
+    })
 }
 
 #[cfg(not(all(target_os = "windows", feature = "windows-host-catalog")))]

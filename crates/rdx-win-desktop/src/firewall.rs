@@ -79,11 +79,13 @@ pub struct Facts {
     pub shielded_profiles: u32,
     /// Firewall profile of the Tailscale adapter, or 0 when none was found.
     pub tailscale_profile: u32,
+    pub lan_profiles: u32,
     pub rule_count: u32,
     pub truncated: u32,
     /// RDX's Private rule for this protocol: 0 absent, 1 on, 2 off. Kept outside `rules`, so a
     /// truncated read never hides it.
     pub rdx_private: u32,
+    pub rdx_domain: u32,
     /// RDX's Tailscale rule for this protocol: 0 absent, 1 on and bound to the Tailscale
     /// adapter this read found, 2 off, 3 on but bound elsewhere (or no adapter found). A rule
     /// in state 3 is never a fact.
@@ -97,9 +99,11 @@ impl Default for Facts {
             enabled_profiles: 0,
             shielded_profiles: 0,
             tailscale_profile: 0,
+            lan_profiles: 0,
             rule_count: 0,
             truncated: 0,
             rdx_private: RDX_ABSENT,
+            rdx_domain: RDX_ABSENT,
             rdx_tailscale: RDX_ABSENT,
             rules: [RuleFact::default(); MAX_RULES],
         }
@@ -131,7 +135,7 @@ pub struct PortFacts {
 }
 
 // Keep in step with `RdxPortFacts` in native/firewall.cpp, which asserts the same size.
-const _: () = assert!(std::mem::size_of::<PortFacts>() == 11_844);
+const _: () = assert!(std::mem::size_of::<PortFacts>() == 11_860);
 
 impl Default for PortFacts {
     fn default() -> Self {
@@ -169,6 +173,7 @@ pub enum Coverage {
 pub enum State {
     /// Admitted, not enforced, or the network is absent.
     Admitted,
+    PublicNetwork,
     /// The profile blocks all incoming connections.
     Shielded,
     /// A block rule RDX leaves in place applies.
@@ -230,6 +235,7 @@ pub type Inbound = Networks<State>;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Slot {
     Private,
+    Domain,
     Tailscale,
 }
 
@@ -254,8 +260,32 @@ impl Own {
     }
 }
 
-const NETWORKS: [Network; 2] = [Network::Lan, Network::Tailscale];
 const PROTOCOLS: [Protocol; 2] = [Protocol::Tcp, Protocol::Udp];
+const LAN_PROFILES: [u32; 3] = [PROFILE_PRIVATE, PROFILE_DOMAIN, PROFILE_PUBLIC];
+
+fn coverage_rank(coverage: Coverage) -> u8 {
+    match coverage {
+        Coverage::Shielded => 5,
+        Coverage::Blocked => 4,
+        Coverage::Missing => 3,
+        Coverage::Allowed => 2,
+        Coverage::NotEnforced => 1,
+        Coverage::Unknown => 0,
+    }
+}
+
+fn state_rank(state: State) -> u8 {
+    match state {
+        State::PublicNetwork => 7,
+        State::Shielded => 6,
+        State::Blocked => 5,
+        State::TurnedOff => 4,
+        State::PromptBlocked => 3,
+        State::Unconfirmed => 2,
+        State::NoRule => 1,
+        State::Admitted => 0,
+    }
+}
 
 impl RuleFact {
     fn on(&self, network: Network) -> bool {
@@ -281,23 +311,34 @@ impl Facts {
         &self.rules[..(self.rule_count as usize).min(MAX_RULES)]
     }
 
-    fn profile(&self, network: Network) -> u32 {
-        match network {
-            Network::Lan => PROFILE_PRIVATE,
-            Network::Tailscale => self.tailscale_profile,
+    pub fn active_lan_profiles(&self) -> u32 {
+        let known = self.lan_profiles & (PROFILE_DOMAIN | PROFILE_PRIVATE | PROFILE_PUBLIC);
+        if known == 0 {
+            PROFILE_PRIVATE
+        } else {
+            known
         }
     }
 
-    /// The facts that apply on `network`'s profile, turned-off ones included.
-    fn on_network(&self, network: Network) -> impl Iterator<Item = &RuleFact> {
-        let profile = self.profile(network);
+    pub fn is_public_network(&self) -> bool {
+        self.lan_profiles & PROFILE_PUBLIC != 0
+            && !matches!(
+                self.coverage_on(Network::Lan, PROFILE_PUBLIC),
+                Coverage::Allowed | Coverage::NotEnforced
+            )
+    }
+
+    fn on_network_profile(
+        &self,
+        network: Network,
+        profile: u32,
+    ) -> impl Iterator<Item = &RuleFact> {
         self.rules()
             .iter()
             .filter(move |rule| rule.profiles & profile != 0 && rule.on(network))
     }
 
-    fn coverage(&self, network: Network) -> Coverage {
-        let profile = self.profile(network);
+    fn coverage_on(&self, network: Network, profile: u32) -> Coverage {
         if profile == 0 {
             return Coverage::Unknown;
         }
@@ -307,23 +348,36 @@ impl Facts {
         if self.shielded_profiles & profile != 0 {
             return Coverage::Shielded;
         }
-        let enabled = || self.on_network(network).filter(|rule| rule.disabled == 0);
+        let enabled = || {
+            self.on_network_profile(network, profile)
+                .filter(|rule| rule.disabled == 0)
+        };
         let counted = || enabled().filter(|rule| rule.scope == 0);
-        // A block rule whose only unknown is an unread condition may apply to every viewer.
         let unread_block = enabled().any(|rule| rule.allow == 0 && rule.scope == scope::UNREADABLE);
         if counted().any(|rule| rule.allow == 0) {
             Coverage::Blocked
         } else if self.truncated == 0 && !unread_block && counted().any(|rule| rule.allow != 0) {
-            // A rule beyond the stored ones could block the host, so a truncated read never
-            // reports it admitted.
             Coverage::Allowed
         } else {
             Coverage::Missing
         }
     }
 
-    /// LAN hosting is offered only on Private networks; Tailscale traffic is judged by
-    /// its adapter's profile, where a rule may also name the adapter directly.
+    fn coverage(&self, network: Network) -> Coverage {
+        match network {
+            Network::Tailscale => self.coverage_on(Network::Tailscale, self.tailscale_profile),
+            Network::Lan => {
+                let active = self.active_lan_profiles();
+                LAN_PROFILES
+                    .into_iter()
+                    .filter(|profile| active & profile != 0)
+                    .map(|profile| self.coverage_on(Network::Lan, profile))
+                    .max_by_key(|coverage| coverage_rank(*coverage))
+                    .unwrap_or(Coverage::Unknown)
+            }
+        }
+    }
+
     pub fn evaluate(&self) -> Networks<Coverage> {
         Networks {
             lan: self.coverage(Network::Lan),
@@ -331,23 +385,30 @@ impl Facts {
         }
     }
 
-    fn slot(&self, network: Network) -> Slot {
-        match network {
-            Network::Tailscale if self.tailscale_profile != PROFILE_PRIVATE => Slot::Tailscale,
-            _ => Slot::Private,
+    fn tailscale_slot(&self) -> Slot {
+        if self.tailscale_profile != PROFILE_PRIVATE {
+            Slot::Tailscale
+        } else {
+            Slot::Private
         }
     }
 
     fn own(&self, slot: Slot) -> Own {
         match slot {
             Slot::Private => Own::read(self.rdx_private),
+            Slot::Domain => Own::read(self.rdx_domain),
             Slot::Tailscale => Own::read(self.rdx_tailscale),
         }
     }
 
-    /// `overflow`: Windows' prompt blocks for this program were not all listed.
-    fn state(&self, network: Network, overflow: bool) -> State {
-        let blocked = match self.coverage(network) {
+    fn state_on(&self, network: Network, profile: u32, slot: Slot, overflow: bool) -> State {
+        if network == Network::Lan && profile == PROFILE_PUBLIC {
+            return match self.coverage_on(Network::Lan, PROFILE_PUBLIC) {
+                Coverage::Allowed | Coverage::NotEnforced | Coverage::Unknown => State::Admitted,
+                Coverage::Shielded | Coverage::Blocked | Coverage::Missing => State::PublicNetwork,
+            };
+        }
+        let blocked = match self.coverage_on(network, profile) {
             Coverage::Allowed | Coverage::NotEnforced | Coverage::Unknown => {
                 return State::Admitted
             }
@@ -358,7 +419,7 @@ impl Facts {
         if blocked
             && (self.truncated != 0
                 || overflow
-                || self.on_network(network).any(|rule| {
+                || self.on_network_profile(network, profile).any(|rule| {
                     rule.disabled == 0
                         && rule.scope == 0
                         && rule.allow == 0
@@ -367,8 +428,8 @@ impl Facts {
         {
             return State::Blocked;
         }
-        let own = self.own(self.slot(network));
-        let windows_allow_off = self.on_network(network).any(|rule| {
+        let own = self.own(slot);
+        let windows_allow_off = self.on_network_profile(network, profile).any(|rule| {
             rule.disabled != 0 && rule.prompt != 0 && rule.allow != 0 && rule.scope == 0
         });
         if own == Own::Off || windows_allow_off {
@@ -379,6 +440,36 @@ impl Facts {
             State::Unconfirmed
         } else {
             State::NoRule
+        }
+    }
+
+    fn state(&self, network: Network, overflow: bool) -> State {
+        match network {
+            Network::Tailscale => self.state_on(
+                Network::Tailscale,
+                self.tailscale_profile,
+                self.tailscale_slot(),
+                overflow,
+            ),
+            Network::Lan => {
+                if self.is_public_network() {
+                    return State::PublicNetwork;
+                }
+                let active = self.active_lan_profiles();
+                let mut worst = State::Admitted;
+                for (profile, slot) in [
+                    (PROFILE_PRIVATE, Slot::Private),
+                    (PROFILE_DOMAIN, Slot::Domain),
+                ] {
+                    if active & profile != 0 {
+                        let candidate = self.state_on(Network::Lan, profile, slot, overflow);
+                        if state_rank(candidate) > state_rank(worst) {
+                            worst = candidate;
+                        }
+                    }
+                }
+                worst
+            }
         }
     }
 }
@@ -455,6 +546,14 @@ impl PortFacts {
         }
     }
 
+    pub fn is_public_network(&self) -> bool {
+        self.tcp.is_public_network() || self.udp.is_public_network()
+    }
+
+    pub fn lan_profiles(&self) -> u32 {
+        self.tcp.lan_profiles
+    }
+
     pub fn state(&self, protocol: Protocol, network: Network) -> State {
         self.facts(protocol)
             .state(network, self.prompt_block_overflow != 0)
@@ -492,53 +591,85 @@ impl PortFacts {
         }
     }
 
+    fn record_plan(
+        &self,
+        plan: &mut Plan,
+        mode: Mode,
+        protocol: Protocol,
+        network: Network,
+        slot: Slot,
+        state: State,
+    ) {
+        let facts = self.facts(protocol);
+        let shape = Shape { protocol, slot };
+        let own = facts.own(slot);
+        let (change, remove) = match state {
+            State::NoRule => (self.admit(shape, own), false),
+            State::PromptBlocked => (self.admit(shape, own), true),
+            State::TurnedOff if mode == Mode::Explicit => match own {
+                Own::Off => (Some(Change::Enable(shape)), false),
+                own => (self.admit(shape, own), false),
+            },
+            _ => (None, false),
+        };
+        if remove && plan.removals.is_empty() {
+            plan.removals = self.prompt_blocks();
+        }
+        if let Some(change) = change {
+            if !plan.changes.contains(&change) {
+                plan.changes.push(change);
+            }
+        }
+        if change.is_some() || remove {
+            match network {
+                Network::Lan => plan.lan = true,
+                Network::Tailscale => plan.tailscale = true,
+            }
+        }
+    }
+
     /// The changes `mode` makes for this read; nothing else is ever changed.
     pub fn plan(&self, mode: Mode) -> Plan {
         let mut plan = Plan {
             tailscale_alias: self.tailscale_alias(),
             ..Plan::default()
         };
+        let overflow = self.prompt_block_overflow != 0;
         for protocol in PROTOCOLS {
             let facts = self.facts(protocol);
-            for network in NETWORKS {
-                let shape = Shape {
+            let active = facts.active_lan_profiles();
+            if active & PROFILE_PRIVATE != 0 || facts.is_public_network() {
+                let state = facts.state_on(Network::Lan, PROFILE_PRIVATE, Slot::Private, overflow);
+                self.record_plan(
+                    &mut plan,
+                    mode,
                     protocol,
-                    slot: facts.slot(network),
-                };
-                let own = facts.own(shape.slot);
-                let (change, remove) = match self.state(protocol, network) {
-                    State::NoRule => (self.admit(shape, own), false),
-                    State::PromptBlocked => (self.admit(shape, own), true),
-                    State::TurnedOff if mode == Mode::Explicit => match own {
-                        Own::Off => (Some(Change::Enable(shape)), false),
-                        own => (self.admit(shape, own), false),
-                    },
-                    _ => (None, false),
-                };
-                if remove && plan.removals.is_empty() {
-                    plan.removals = self.prompt_blocks();
-                }
-                if let Some(change) = change {
-                    if !plan.changes.contains(&change) {
-                        plan.changes.push(change);
-                    }
-                }
-                if change.is_some() || remove {
-                    match network {
-                        Network::Lan => plan.lan = true,
-                        Network::Tailscale => plan.tailscale = true,
-                    }
-                }
+                    Network::Lan,
+                    Slot::Private,
+                    state,
+                );
             }
+            if active & PROFILE_DOMAIN != 0 {
+                let state = facts.state_on(Network::Lan, PROFILE_DOMAIN, Slot::Domain, overflow);
+                self.record_plan(&mut plan, mode, protocol, Network::Lan, Slot::Domain, state);
+            }
+            let tailscale_slot = facts.tailscale_slot();
+            let tailscale_state = facts.state(Network::Tailscale, overflow);
+            self.record_plan(
+                &mut plan,
+                mode,
+                protocol,
+                Network::Tailscale,
+                tailscale_slot,
+                tailscale_state,
+            );
         }
         plan
     }
 }
 
-/// Whether hosts of `channel` serve Direct media, whose UDP state is reported: development
-/// builds only (docs/direct.md §2.7). Both channels get the UDP rule, which ICE needs too.
-pub fn direct_media_channel(channel: &str) -> bool {
-    channel == "development"
+pub fn direct_media_channel(_channel: &str) -> bool {
+    true
 }
 
 /// Longest program path a rule accepts, in UTF-16 code units: `MAX_PATH` less the terminating NUL.
@@ -642,8 +773,10 @@ pub struct RuleName {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuleNames {
     pub tcp_private: RuleName,
+    pub tcp_domain: RuleName,
     pub tcp_tailscale: RuleName,
     pub udp_private: RuleName,
+    pub udp_domain: RuleName,
     pub udp_tailscale: RuleName,
 }
 
@@ -651,8 +784,10 @@ impl RuleNames {
     pub fn get(&self, shape: Shape) -> &RuleName {
         match (shape.protocol, shape.slot) {
             (Protocol::Tcp, Slot::Private) => &self.tcp_private,
+            (Protocol::Tcp, Slot::Domain) => &self.tcp_domain,
             (Protocol::Tcp, Slot::Tailscale) => &self.tcp_tailscale,
             (Protocol::Udp, Slot::Private) => &self.udp_private,
+            (Protocol::Udp, Slot::Domain) => &self.udp_domain,
             (Protocol::Udp, Slot::Tailscale) => &self.udp_tailscale,
         }
     }
@@ -713,6 +848,7 @@ fn change_lines(entry: &ProgramChanges<'_>, script: &mut String) {
             Change::Add(_) => {
                 let scope = match shape.slot {
                     Slot::Private => "-Profile Private".to_owned(),
+                    Slot::Domain => "-Profile Domain".to_owned(),
                     Slot::Tailscale => "-InterfaceAlias (Literal $alias) -Profile Any".to_owned(),
                 };
                 writeln!(
@@ -821,8 +957,10 @@ mod native {
     #[repr(C)]
     struct Names {
         tcp_private: *const u16,
+        tcp_domain: *const u16,
         tcp_tailscale: *const u16,
         udp_private: *const u16,
+        udp_domain: *const u16,
         udp_tailscale: *const u16,
     }
 
@@ -858,8 +996,10 @@ mod native {
         let names = names.map(|names| {
             [
                 &names.tcp_private,
+                &names.tcp_domain,
                 &names.tcp_tailscale,
                 &names.udp_private,
+                &names.udp_domain,
                 &names.udp_tailscale,
             ]
             .map(|rule| wide(OsStr::new(&rule.name)))
@@ -867,9 +1007,11 @@ mod native {
         std::thread::spawn(move || {
             let pointers = names.as_ref().map(|names| Names {
                 tcp_private: names[0].as_ptr(),
-                tcp_tailscale: names[1].as_ptr(),
-                udp_private: names[2].as_ptr(),
-                udp_tailscale: names[3].as_ptr(),
+                tcp_domain: names[1].as_ptr(),
+                tcp_tailscale: names[2].as_ptr(),
+                udp_private: names[3].as_ptr(),
+                udp_domain: names[4].as_ptr(),
+                udp_tailscale: names[5].as_ptr(),
             });
             let mut facts = Box::<PortFacts>::default();
             // SAFETY: all pointers are valid and NUL-terminated for the call; native code
@@ -1353,8 +1495,10 @@ foreach ($rule in Get-NetFirewallRule -Enabled True -Direction Inbound) {
         };
         RuleNames {
             tcp_private: name("TCP", "private"),
+            tcp_domain: name("TCP", "domain"),
             tcp_tailscale: name("TCP", "tailscale"),
             udp_private: name("UDP", "private"),
+            udp_domain: name("UDP", "domain"),
             udp_tailscale: name("UDP", "tailscale"),
         }
     }
@@ -1373,7 +1517,10 @@ foreach ($rule in Get-NetFirewallRule -Enabled True -Direction Inbound) {
         for facts in [&read.tcp, &read.udp] {
             assert!(facts.rules().iter().all(|rule| rule.disabled == 0));
             assert!(facts.rules().iter().all(|rule| rule.prompt == 0));
-            assert_eq!((facts.rdx_private, facts.rdx_tailscale), (0, 0));
+            assert_eq!(
+                (facts.rdx_private, facts.rdx_domain, facts.rdx_tailscale),
+                (0, 0, 0)
+            );
         }
         assert_eq!(read.prompt_block_count, 0);
     }
@@ -2214,8 +2361,10 @@ mod tests {
         };
         RuleNames {
             tcp_private: name("TCP", "private"),
+            tcp_domain: name("TCP", "domain"),
             tcp_tailscale: name("TCP", "tailscale"),
             udp_private: name("UDP", "private"),
+            udp_domain: name("UDP", "domain"),
             udp_tailscale: name("UDP", "tailscale"),
         }
     }
@@ -2371,14 +2520,200 @@ mod tests {
 
     #[test]
     fn both_channels_get_tcp_and_udp_rules() {
-        // The plan does not depend on the channel: ICE needs UDP on release hosts too. Only
-        // the guidance about Direct media depends on it.
         assert!(direct_media_channel("development"));
-        assert!(!direct_media_channel("release"));
+        assert!(direct_media_channel("release"));
         let plan = read(PROFILE_PRIVATE, &[], RDX_ABSENT, RDX_ABSENT).plan(Mode::Automatic);
         let script = script_for(&plan, r"C:\RDX\rdx-host.exe");
         assert!(script.contains("-Protocol TCP -Profile Private"));
         assert!(script.contains("-Protocol UDP -Profile Private"));
+    }
+
+    fn domain(protocol: Protocol) -> Shape {
+        Shape {
+            protocol,
+            slot: Slot::Domain,
+        }
+    }
+
+    fn with_lan_profiles(mut read: PortFacts, lan_profiles: u32) -> PortFacts {
+        read.tcp.lan_profiles = lan_profiles;
+        read.udp.lan_profiles = lan_profiles;
+        read
+    }
+
+    #[test]
+    fn public_lan_profile_fails_closed_even_when_private_rule_exists() {
+        let public = with_lan_profiles(
+            read(
+                0,
+                &[rule(true, PROFILE_PRIVATE, false, false)],
+                RDX_ON,
+                RDX_ABSENT,
+            ),
+            PROFILE_PUBLIC,
+        );
+        assert!(public.is_public_network());
+        assert_eq!(public.tcp.evaluate().lan, Coverage::Missing);
+        assert_eq!(
+            public.state(Protocol::Tcp, Network::Lan),
+            State::PublicNetwork
+        );
+        assert_eq!(
+            public.state(Protocol::Udp, Network::Lan),
+            State::PublicNetwork
+        );
+        assert!(public.plan(Mode::Automatic).is_empty());
+        assert!(public.plan(Mode::Explicit).is_empty());
+    }
+
+    #[test]
+    fn public_lan_profile_never_plans_a_public_firewall_rule() {
+        let public_without_rules =
+            with_lan_profiles(read(0, &[], RDX_ABSENT, RDX_ABSENT), PROFILE_PUBLIC);
+        assert!(public_without_rules.is_public_network());
+        assert_eq!(
+            public_without_rules.state(Protocol::Tcp, Network::Lan),
+            State::PublicNetwork
+        );
+        let plan = public_without_rules.plan(Mode::Automatic);
+        assert_eq!(
+            plan.changes,
+            adds(&[private(Protocol::Tcp), private(Protocol::Udp)])
+        );
+        let script = script_for(&plan, r"C:\RDX\rdx-host.exe");
+        assert!(!script.contains("-Profile Public"));
+        assert!(script.contains("-Profile Private"));
+    }
+
+    #[test]
+    fn public_lan_profile_admits_when_public_firewall_is_disabled_or_explicitly_allowed() {
+        let mut disabled = with_lan_profiles(read(0, &[], RDX_ABSENT, RDX_ABSENT), PROFILE_PUBLIC);
+        disabled.tcp.enabled_profiles = PROFILE_PRIVATE | PROFILE_DOMAIN;
+        disabled.udp.enabled_profiles = PROFILE_PRIVATE | PROFILE_DOMAIN;
+        assert!(!disabled.is_public_network());
+        assert_eq!(disabled.tcp.evaluate().lan, Coverage::NotEnforced);
+        assert_eq!(disabled.state(Protocol::Tcp, Network::Lan), State::Admitted);
+        assert!(disabled.plan(Mode::Automatic).is_empty());
+
+        let allowed = with_lan_profiles(
+            read(
+                0,
+                &[rule(true, PROFILE_PUBLIC, false, false)],
+                RDX_ABSENT,
+                RDX_ABSENT,
+            ),
+            PROFILE_PUBLIC,
+        );
+        assert!(!allowed.is_public_network());
+        assert_eq!(allowed.tcp.evaluate().lan, Coverage::Allowed);
+        assert_eq!(allowed.state(Protocol::Tcp, Network::Lan), State::Admitted);
+        assert!(allowed.plan(Mode::Automatic).is_empty());
+    }
+
+    #[test]
+    fn domain_lan_profile_evaluates_and_plans_domain_rules() {
+        let missing = with_lan_profiles(read(0, &[], RDX_ABSENT, RDX_ABSENT), PROFILE_DOMAIN);
+        assert!(!missing.is_public_network());
+        assert_eq!(missing.tcp.evaluate().lan, Coverage::Missing);
+        assert_eq!(missing.state(Protocol::Tcp, Network::Lan), State::NoRule);
+        let plan = missing.plan(Mode::Automatic);
+        assert_eq!(
+            plan.changes,
+            adds(&[domain(Protocol::Tcp), domain(Protocol::Udp)])
+        );
+        let script = script_for(&plan, r"C:\RDX\rdx-host.exe");
+        assert!(script.contains("-Protocol TCP -Profile Domain"));
+        assert!(script.contains("-Protocol UDP -Profile Domain"));
+        assert!(!script.contains("-Profile Private"));
+        assert!(!script.contains("-Profile Public"));
+
+        let mut off = with_lan_profiles(read(0, &[], RDX_ABSENT, RDX_ABSENT), PROFILE_DOMAIN);
+        off.tcp.rdx_domain = RDX_OFF;
+        off.udp.rdx_domain = RDX_OFF;
+        assert_eq!(off.state(Protocol::Tcp, Network::Lan), State::TurnedOff);
+        assert!(off.plan(Mode::Automatic).is_empty());
+        assert_eq!(
+            off.plan(Mode::Explicit).changes,
+            vec![
+                Change::Enable(domain(Protocol::Tcp)),
+                Change::Enable(domain(Protocol::Udp)),
+            ]
+        );
+
+        let mut admitted = with_lan_profiles(
+            read(
+                0,
+                &[rule(true, PROFILE_DOMAIN, false, false)],
+                RDX_ABSENT,
+                RDX_ABSENT,
+            ),
+            PROFILE_DOMAIN,
+        );
+        admitted.tcp.rdx_domain = RDX_ON;
+        admitted.udp.rdx_domain = RDX_ON;
+        assert_eq!(admitted.state(Protocol::Tcp, Network::Lan), State::Admitted);
+        assert!(admitted.plan(Mode::Explicit).is_empty());
+    }
+
+    #[test]
+    fn mixed_lan_profiles_combine_private_domain_and_public_safely() {
+        let private_and_public = with_lan_profiles(
+            read(
+                0,
+                &[rule(true, PROFILE_PRIVATE, false, false)],
+                RDX_ON,
+                RDX_ABSENT,
+            ),
+            PROFILE_PRIVATE | PROFILE_PUBLIC,
+        );
+        assert!(private_and_public.is_public_network());
+        assert_eq!(private_and_public.tcp.evaluate().lan, Coverage::Missing);
+        assert_eq!(
+            private_and_public.state(Protocol::Tcp, Network::Lan),
+            State::PublicNetwork
+        );
+        assert!(private_and_public.plan(Mode::Explicit).is_empty());
+
+        let private_and_domain = with_lan_profiles(
+            read(
+                0,
+                &[rule(true, PROFILE_PRIVATE, false, false)],
+                RDX_ON,
+                RDX_ABSENT,
+            ),
+            PROFILE_PRIVATE | PROFILE_DOMAIN,
+        );
+        assert!(!private_and_domain.is_public_network());
+        assert_eq!(private_and_domain.tcp.evaluate().lan, Coverage::Missing);
+        assert_eq!(
+            private_and_domain.state(Protocol::Tcp, Network::Lan),
+            State::NoRule
+        );
+        assert_eq!(
+            private_and_domain.plan(Mode::Automatic).changes,
+            adds(&[domain(Protocol::Tcp), domain(Protocol::Udp)])
+        );
+
+        let public_and_domain = with_lan_profiles(
+            read(0, &[], RDX_ABSENT, RDX_ABSENT),
+            PROFILE_PUBLIC | PROFILE_DOMAIN,
+        );
+        assert!(public_and_domain.is_public_network());
+        assert_eq!(
+            public_and_domain.state(Protocol::Tcp, Network::Lan),
+            State::PublicNetwork
+        );
+        let plan = public_and_domain.plan(Mode::Automatic);
+        assert_eq!(
+            plan.changes,
+            adds(&[
+                private(Protocol::Tcp),
+                domain(Protocol::Tcp),
+                private(Protocol::Udp),
+                domain(Protocol::Udp),
+            ])
+        );
+        assert!(!script_for(&plan, r"C:\RDX\rdx-host.exe").contains("-Profile Public"));
     }
 
     #[test]

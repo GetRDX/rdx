@@ -687,6 +687,8 @@ impl StandInHost {
     fn firewall(&self) -> Option<FirewallState> {
         (self.platform == Platform::Windows).then(|| FirewallState {
             in_place: self.is_firewall_in_place,
+            public_network: false,
+            can_allow: !self.is_firewall_in_place,
             lines: if self.is_firewall_in_place {
                 Vec::new()
             } else {

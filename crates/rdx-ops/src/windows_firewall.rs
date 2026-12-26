@@ -77,8 +77,10 @@ pub(crate) fn rule_names(program: &RuleProgram, channel: &str) -> RuleNames {
     };
     RuleNames {
         tcp_private: rule("TCP", "private", "private networks"),
+        tcp_domain: rule("TCP", "domain", "domain networks"),
         tcp_tailscale: rule("TCP", "tailscale", "Tailscale"),
         udp_private: rule("UDP", "private", "private networks"),
+        udp_domain: rule("UDP", "domain", "domain networks"),
         udp_tailscale: rule("UDP", "tailscale", "Tailscale"),
     }
 }
@@ -90,20 +92,48 @@ fn rule_program(host: &Path) -> Result<RuleProgram, RuleProgramError> {
         .and_then(RuleProgram::new)
 }
 
-/// What the firewall admits for the host: TCP (its listener) and, on a channel whose hosts serve
-/// Direct media, UDP. Release hosts get the UDP rule too (ICE uses it), but nothing is reported
-/// about it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct HostInbound {
     pub tcp: Inbound,
-    pub udp: Option<Inbound>,
+    pub udp: Inbound,
+    pub lan_profiles: u32,
+}
+
+impl HostInbound {
+    pub(crate) fn is_public_network(&self) -> bool {
+        self.tcp.lan == State::PublicNetwork || self.udp.lan == State::PublicNetwork
+    }
+
+    fn summary_state(&self) -> &'static str {
+        let all = [
+            self.tcp.lan,
+            self.tcp.tailscale,
+            self.udp.lan,
+            self.udp.tailscale,
+        ];
+        if self.is_public_network() {
+            "public network"
+        } else if all.contains(&State::Shielded) {
+            "shielded"
+        } else if all.contains(&State::Blocked) || all.contains(&State::PromptBlocked) {
+            "blocked"
+        } else if all.contains(&State::TurnedOff) {
+            "turned off"
+        } else if all.contains(&State::NoRule) {
+            "missing"
+        } else if all.contains(&State::Unconfirmed) {
+            "unconfirmed"
+        } else {
+            "admitted"
+        }
+    }
 }
 
 fn host_inbound(read: &PortFacts) -> HostInbound {
     HostInbound {
         tcp: read.states(Protocol::Tcp),
-        udp: firewall::direct_media_channel(rdx_control::CHANNEL)
-            .then(|| read.states(Protocol::Udp)),
+        udp: read.states(Protocol::Udp),
+        lan_profiles: read.lan_profiles(),
     }
 }
 
@@ -160,8 +190,8 @@ fn network_names(lan: bool, tailscale: bool) -> Option<&'static str> {
     }
 }
 
-/// The order guidance lines come in, one per state.
-const REPORTED: [State; 6] = [
+const REPORTED: [State; 7] = [
+    State::PublicNetwork,
     State::Shielded,
     State::Blocked,
     State::PromptBlocked,
@@ -172,6 +202,7 @@ const REPORTED: [State; 6] = [
 
 fn tcp_line(state: State, networks: &str, again: &str) -> Option<String> {
     Some(match state {
+        State::PublicNetwork => rdx_words::FIREWALL_PUBLIC_NETWORK.to_owned(),
         State::Shielded => format!("Windows Defender Firewall blocks all incoming connections on {networks}, so other devices there cannot connect. RDX does not change that setting."),
         State::Blocked => format!("Windows Defender Firewall has a block rule for this host on {networks}, so other devices there cannot connect. RDX leaves that rule in place."),
         State::PromptBlocked => format!("Windows Defender Firewall blocks this host on {networks} with a rule Windows added from its own prompt, so other devices there cannot connect.{again}"),
@@ -183,20 +214,18 @@ fn tcp_line(state: State, networks: &str, again: &str) -> Option<String> {
 }
 
 fn udp_line(state: State, networks: &str, again: &str) -> Option<String> {
-    const FALLBACK: &str = "development viewers there use WebRTC video instead of Direct media";
+    const EFFECT: &str = "video and desktop connections there cannot start";
     Some(match state {
-        State::PromptBlocked => format!("Windows Defender Firewall blocks this host's UDP traffic on {networks} with a rule Windows added from its own prompt, so {FALLBACK}.{again}"),
-        State::Blocked => format!("Windows Defender Firewall has a UDP block rule for this host on {networks}, so {FALLBACK}. RDX leaves that rule in place."),
-        State::TurnedOff => format!("The Windows Defender Firewall UDP rule for this host on {networks} is turned off, so {FALLBACK}. RDX leaves it off."),
-        State::NoRule => format!("Windows Defender Firewall has no inbound UDP rule for this host on {networks}, so {FALLBACK}.{again}"),
-        State::Unconfirmed => format!("Windows Defender Firewall does not show that this host's UDP traffic is admitted on {networks}, so development viewers there may use WebRTC video instead of Direct media."),
-        // Blocking all incoming connections is named once, with the listener.
+        State::PublicNetwork => rdx_words::FIREWALL_PUBLIC_NETWORK_UDP.to_owned(),
+        State::PromptBlocked => format!("Windows Defender Firewall blocks this host's UDP traffic on {networks} with a rule Windows added from its own prompt, so {EFFECT}.{again}"),
+        State::Blocked => format!("Windows Defender Firewall has a UDP block rule for this host on {networks}, so {EFFECT}. RDX leaves that rule in place."),
+        State::TurnedOff => format!("The Windows Defender Firewall UDP rule for this host on {networks} is turned off, so {EFFECT}. RDX leaves it off."),
+        State::NoRule => format!("Windows Defender Firewall has no inbound UDP rule for this host on {networks}, so {EFFECT}.{again}"),
+        State::Unconfirmed => format!("Windows Defender Firewall does not show that this host's UDP traffic is admitted on {networks}, so video and desktop connections there may not start."),
         State::Shielded | State::Admitted => return None,
     })
 }
 
-/// One line per state, networks with the same state grouped. Listener lines come first; a
-/// UDP line is only for networks whose listener is admitted, so a problem is never repeated.
 fn guidance_for(inbound: &HostInbound, again: Again) -> Option<String> {
     let again = again.text();
     let mut lines = Vec::new();
@@ -204,15 +233,14 @@ fn guidance_for(inbound: &HostInbound, again: Again) -> Option<String> {
         let networks = network_names(inbound.tcp.lan == state, inbound.tcp.tailscale == state);
         lines.extend(networks.and_then(|networks| tcp_line(state, networks, again)));
     }
-    if let Some(udp) = &inbound.udp {
-        let tcp = &inbound.tcp;
-        for state in REPORTED {
-            let networks = network_names(
-                udp.lan == state && tcp.lan == State::Admitted,
-                udp.tailscale == state && tcp.tailscale == State::Admitted,
-            );
-            lines.extend(networks.and_then(|networks| udp_line(state, networks, again)));
-        }
+    let tcp = &inbound.tcp;
+    let udp = &inbound.udp;
+    for state in REPORTED {
+        let networks = network_names(
+            udp.lan == state && tcp.lan == State::Admitted,
+            udp.tailscale == state && tcp.tailscale == State::Admitted,
+        );
+        lines.extend(networks.and_then(|networks| udp_line(state, networks, again)));
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
@@ -446,32 +474,44 @@ impl Target {
     }
 }
 
-/// The hosts `rdx host allow-firewall` admits: the one interactive hosting runs, and the
-/// registered sign-in host when there is one.
+fn push_unique_host(hosts: &mut Vec<PathBuf>, candidate: PathBuf) {
+    let same = |left: &Path, right: &Path| {
+        rule_program(left)
+            .ok()
+            .zip(rule_program(right).ok())
+            .is_some_and(|(left, right)| left.as_str().eq_ignore_ascii_case(right.as_str()))
+    };
+    if !hosts.iter().any(|host| same(host, &candidate)) {
+        hosts.push(candidate);
+    }
+}
+
 fn allowed_hosts() -> io::Result<Vec<PathBuf>> {
     let mut hosts = vec![super::windows_host_install::current_host_path()?];
     if let Ok(super::windows_startup::OwnedInstall::ExactOwned(owned)) =
         super::windows_startup::resolve()
     {
-        let registered = owned.definition().host_path().to_path_buf();
-        let same = |left: &Path, right: &Path| {
-            rule_program(left)
-                .ok()
-                .zip(rule_program(right).ok())
-                .is_some_and(|(left, right)| left.as_str().eq_ignore_ascii_case(right.as_str()))
-        };
-        if !hosts.iter().any(|host| same(host, &registered)) {
-            hosts.push(registered);
+        push_unique_host(&mut hosts, owned.definition().host_path().to_path_buf());
+    }
+    if let Ok(Some(client)) = rdx_control::WindowsHostClient::find() {
+        if let Ok(running) = client.executable_path() {
+            push_unique_host(&mut hosts, running);
         }
     }
     Ok(hosts)
 }
 
 fn remaining(targets: &[Target]) -> Option<String> {
-    let lines: Vec<String> = targets
-        .iter()
-        .filter_map(|target| guidance_for(&target.inbound, Again::Nothing))
-        .collect();
+    let mut lines = Vec::new();
+    for target in targets {
+        if let Some(text) = guidance_for(&target.inbound, Again::Nothing) {
+            for line in text.lines() {
+                if !lines.iter().any(|existing| existing == line) {
+                    lines.push(line.to_owned());
+                }
+            }
+        }
+    }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
@@ -484,9 +524,28 @@ fn explicit_failure(outcome: Elevation) -> io::Error {
     })
 }
 
-/// Whether `rdx host allow-firewall` would find nothing to change, and what it would say of
-/// that: the RDX app's firewall row (`app_bridge`). Reading asks for nothing.
-pub fn state() -> (bool, Vec<String>) {
+pub struct StatusReport {
+    pub in_place: bool,
+    pub public_network: bool,
+    pub can_allow: bool,
+    pub lan_profiles: u32,
+    pub state: &'static str,
+    pub lines: Vec<String>,
+}
+
+fn state_priority(state: &'static str) -> u8 {
+    match state {
+        "public network" => 6,
+        "shielded" => 5,
+        "blocked" => 4,
+        "turned off" => 3,
+        "missing" => 2,
+        "unconfirmed" => 1,
+        _ => 0,
+    }
+}
+
+pub fn status() -> StatusReport {
     let targets = allowed_hosts().and_then(|hosts| {
         hosts
             .into_iter()
@@ -494,22 +553,50 @@ pub fn state() -> (bool, Vec<String>) {
             .collect::<io::Result<Vec<_>>>()
     });
     match targets {
-        Err(error) => (false, vec![error.to_string()]),
-        Ok(targets) if targets.iter().all(|target| target.plan.is_empty()) => {
-            match remaining(&targets) {
-                None => (
-                    true,
-                    vec!["Windows Defender Firewall already admits this host.".to_owned()],
-                ),
-                Some(lines) => (false, lines.lines().map(str::to_owned).collect()),
+        Err(error) => StatusReport {
+            in_place: false,
+            public_network: false,
+            can_allow: false,
+            lan_profiles: 0,
+            state: "unreadable",
+            lines: vec![error.to_string()],
+        },
+        Ok(targets) => {
+            let lan_profiles = targets
+                .iter()
+                .fold(0u32, |bits, target| bits | target.inbound.lan_profiles);
+            let public_network = targets
+                .iter()
+                .any(|target| target.inbound.is_public_network());
+            let can_allow = targets.iter().any(|target| !target.plan.is_empty());
+            let lines = remaining(&targets);
+            let state = targets
+                .iter()
+                .map(|target| target.inbound.summary_state())
+                .max_by_key(|state| state_priority(state))
+                .unwrap_or("admitted");
+            if !can_allow && lines.is_none() {
+                StatusReport {
+                    in_place: true,
+                    public_network: false,
+                    can_allow: false,
+                    lan_profiles,
+                    state: "admitted",
+                    lines: vec!["Windows Defender Firewall already admits this host.".to_owned()],
+                }
+            } else {
+                StatusReport {
+                    in_place: false,
+                    public_network,
+                    can_allow,
+                    lan_profiles,
+                    state,
+                    lines: lines
+                        .map(|lines| lines.lines().map(str::to_owned).collect())
+                        .unwrap_or_default(),
+                }
             }
         }
-        Ok(targets) => (
-            false,
-            remaining(&targets)
-                .map(|lines| lines.lines().map(str::to_owned).collect())
-                .unwrap_or_default(),
-        ),
     }
 }
 
@@ -567,6 +654,15 @@ pub fn allow(output: &mut impl Write) -> io::Result<()> {
             )
         })?;
     if let Some(lines) = remaining(&after) {
+        if after.iter().all(|target| target.plan.is_empty())
+            && after
+                .iter()
+                .any(|target| target.inbound.is_public_network())
+        {
+            return Err(io::Error::other(
+                rdx_words::FIREWALL_PUBLIC_NETWORK_AFTER_ALLOW,
+            ));
+        }
         return Err(io::Error::other(format!(
             "Rules were changed, but inbound connections are still not admitted everywhere.\n{lines}"
         )));
@@ -593,12 +689,14 @@ pub(crate) mod tests {
     fn development(tcp: Inbound, udp: Inbound) -> HostInbound {
         HostInbound {
             tcp,
-            udp: Some(udp),
+            udp,
+            lan_profiles: 0,
         }
     }
 
-    const STATES: [State; 7] = [
+    const STATES: [State; 8] = [
         State::Admitted,
+        State::PublicNetwork,
         State::Shielded,
         State::Blocked,
         State::TurnedOff,
@@ -626,6 +724,20 @@ pub(crate) mod tests {
             RuleName {
                 name: format!("RDX-development-host-TCP-{tag}-private"),
                 display: format!("RDX host (development) TCP {tag} private networks"),
+            }
+        );
+        assert_eq!(
+            names.tcp_domain,
+            RuleName {
+                name: format!("RDX-development-host-TCP-{tag}-domain"),
+                display: format!("RDX host (development) TCP {tag} domain networks"),
+            }
+        );
+        assert_eq!(
+            names.udp_domain,
+            RuleName {
+                name: format!("RDX-development-host-UDP-{tag}-domain"),
+                display: format!("RDX host (development) UDP {tag} domain networks"),
             }
         );
         assert_eq!(
@@ -837,6 +949,7 @@ pub(crate) mod tests {
     #[test]
     fn each_state_says_what_other_devices_cannot_reach() {
         let expected = [
+            (State::PublicNetwork, rdx_words::FIREWALL_PUBLIC_NETWORK),
             (State::Shielded, "Windows Defender Firewall blocks all incoming connections on the private LAN and Tailscale, so other devices there cannot connect. RDX does not change that setting."),
             (State::Blocked, "Windows Defender Firewall has a block rule for this host on the private LAN and Tailscale, so other devices there cannot connect. RDX leaves that rule in place."),
             (State::PromptBlocked, "Windows Defender Firewall blocks this host on the private LAN and Tailscale with a rule Windows added from its own prompt, so other devices there cannot connect. The next start asks again."),
@@ -862,7 +975,18 @@ pub(crate) mod tests {
             ),
             Again::Tries,
         );
-        assert_eq!(udp.as_deref(), Some("Windows Defender Firewall has no inbound UDP rule for this host on the private LAN, so development viewers there use WebRTC video instead of Direct media. The next start tries again."));
+        assert_eq!(udp.as_deref(), Some("Windows Defender Firewall has no inbound UDP rule for this host on the private LAN, so video and desktop connections there cannot start. The next start tries again."));
+        let udp_public = guidance_for(
+            &development(
+                all(State::Admitted),
+                inbound(State::PublicNetwork, State::Admitted),
+            ),
+            Again::Nothing,
+        );
+        assert_eq!(
+            udp_public.as_deref(),
+            Some(rdx_words::FIREWALL_PUBLIC_NETWORK_UDP)
+        );
         // Different states on the two networks are grouped per state, listener first.
         let mixed = guidance_for(
             &development(
@@ -880,9 +1004,16 @@ pub(crate) mod tests {
 
     #[test]
     fn no_line_tells_the_user_to_run_a_command() {
-        let mut texts: Vec<String> = [NO_DESKTOP, EARLIER_AWAITS_APPROVAL, EARLIER_RUNNING]
-            .map(str::to_owned)
-            .to_vec();
+        let mut texts: Vec<String> = [
+            NO_DESKTOP,
+            EARLIER_AWAITS_APPROVAL,
+            EARLIER_RUNNING,
+            rdx_words::FIREWALL_PUBLIC_NETWORK,
+            rdx_words::FIREWALL_PUBLIC_NETWORK_UDP,
+            rdx_words::FIREWALL_PUBLIC_NETWORK_AFTER_ALLOW,
+        ]
+        .map(str::to_owned)
+        .to_vec();
         for outcome in [
             Elevation::Exited(2),
             Elevation::TimedOut,
@@ -907,7 +1038,7 @@ pub(crate) mod tests {
             }
         }
         for text in texts {
-            for forbidden in ["rdx host", "allow-firewall", "`", "Run ", "run "] {
+            for forbidden in ["rdx host", "allow-firewall", "`", "Run ", "run ", "WebRTC"] {
                 assert!(!text.contains(forbidden), "{forbidden:?} in {text}");
             }
         }
@@ -933,17 +1064,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn release_guidance_never_mentions_direct_media() {
-        for tcp in STATES {
-            let release = HostInbound {
-                tcp: all(tcp),
-                udp: None,
-            };
-            let text = guidance_for(&release, Again::Asks).unwrap_or_default();
-            assert!(
-                !text.contains("UDP") && !text.contains("Direct media"),
-                "{text}"
-            );
+    fn blocked_udp_is_reported_with_direct_connection_impact() {
+        for udp in [
+            State::Blocked,
+            State::PromptBlocked,
+            State::TurnedOff,
+            State::NoRule,
+            State::Unconfirmed,
+        ] {
+            let text = guidance_for(
+                &development(all(State::Admitted), inbound(udp, State::Admitted)),
+                Again::Nothing,
+            )
+            .expect("udp guidance");
+            assert!(text.contains("UDP"), "{text}");
+            assert!(!text.contains("WebRTC"), "{text}");
+            assert!(text.contains("video and desktop connections"), "{text}");
         }
     }
 

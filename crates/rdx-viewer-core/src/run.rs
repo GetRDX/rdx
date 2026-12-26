@@ -1734,12 +1734,14 @@ impl Running {
             // Offering would spend one of the host's offers on an attempt that sends
             // nothing. The interfaces are read again soon.
             self.next_offer_at = Some(now + NO_ADDRESS_RECHECK);
-            self.shared.log.repeating(
-                LogLevel::Notice,
-                LogCategory::Path,
-                "no offered address can be used from this network",
-                now,
-            );
+            let line = if list.entries.is_empty() {
+                "host offered empty path list"
+            } else {
+                "no offered address can be used from this network"
+            };
+            self.shared
+                .log
+                .repeating(LogLevel::Notice, LogCategory::Path, line, now);
             return;
         }
         self.attempts += 1;
@@ -2002,6 +2004,11 @@ impl Running {
             Next::Wait => format!("attempt ended {}, none follows", reason.name()),
             Next::Fail(_) => format!("attempt ended {}, final", reason.name()),
         };
+        if matches!(reason, Reason::HandshakeTimeout | Reason::NoHello) {
+            self.shared
+                .log
+                .notice(LogCategory::Path, "UDP HELLO unanswered".into());
+        }
         self.shared.log.notice(LogCategory::Attempt, line);
         #[cfg(feature = "development")]
         self.record_retry(now, reason, next);

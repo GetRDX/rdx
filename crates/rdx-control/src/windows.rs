@@ -52,8 +52,8 @@ use windows_sys::Win32::{
         Threading::{
             CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread,
             GetExitCodeProcess, GetProcessId, OpenProcess, OpenProcessToken, OpenThreadToken,
-            WaitForSingleObject, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE,
+            QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_DUP_HANDLE,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         },
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
     },
@@ -1541,6 +1541,29 @@ impl WindowsHostClient {
     /// above, where Windows lets its input reach windows that run as administrator.
     pub fn runs_elevated(&self) -> io::Result<bool> {
         process_elevated(raw(&self.process))
+    }
+
+    pub fn executable_path(&self) -> io::Result<PathBuf> {
+        let mut buffer = vec![0u16; 512];
+        loop {
+            let mut length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+            let ok = unsafe {
+                QueryFullProcessImageNameW(raw(&self.process), 0, buffer.as_mut_ptr(), &mut length)
+            };
+            if ok != 0 {
+                let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize]));
+                if path.is_absolute() {
+                    return Ok(path);
+                }
+                return Err(invalid("host executable path is not absolute"));
+            }
+            let error = unsafe { GetLastError() };
+            if error == ERROR_INSUFFICIENT_BUFFER && buffer.len() < 32_768 {
+                buffer.resize(buffer.len() * 2, 0);
+                continue;
+            }
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
     }
 
     pub fn inspect(&mut self, duration: Duration) -> io::Result<HostObservation> {

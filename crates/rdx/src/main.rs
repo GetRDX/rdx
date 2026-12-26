@@ -1578,8 +1578,17 @@ fn local_network_line(report: &DoctorReport) -> String {
 /// to read where macOS has a switch for the viewer. Rules of the firewall are a separate
 /// matter that doctor does not check.
 #[cfg(target_os = "windows")]
-fn local_network_line(_report: &DoctorReport) -> String {
-    "not applicable: Windows has no per-app local network permission like macOS's. The firewall has not been checked.".into()
+fn local_network_line(report: &DoctorReport) -> String {
+    if report
+        .host
+        .as_ref()
+        .and_then(|host| host.firewall.as_ref())
+        .is_some()
+    {
+        "not applicable: Windows has no per-app local network permission like macOS's.".into()
+    } else {
+        "not applicable: Windows has no per-app local network permission like macOS's. The firewall has not been checked.".into()
+    }
 }
 
 /// Linux discovers computers through an Avahi service that RDX neither installs nor starts,
