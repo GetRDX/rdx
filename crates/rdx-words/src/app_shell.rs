@@ -408,6 +408,10 @@ pub fn network_note(platform: Platform) -> &'static str {
     }
 }
 pub const FIREWALL_IN_PLACE: &str = "Firewall rules are in place.";
+pub const FIREWALL_PUBLIC_NETWORK_TITLE: &str = "This network is set to Public";
+pub const FIREWALL_PUBLIC_NETWORK_STATE: &str = "Public network";
+pub const FIREWALL_PAIRING_PUBLIC_NOTE: &str =
+    "Windows blocks local pairing on Public networks. Switch this network to Private in Windows Network Settings before pairing.";
 pub const ELEVATED: &str = "Host with administrator rights";
 pub const ELEVATED_NOTE: &str =
     "Lets RDX control windows that run as administrator. Applies the next time you start hosting, and hosting then also starts at sign-in. Windows asks for permission each time a new build is installed.";
@@ -1638,6 +1642,14 @@ mod tests {
             REMOTE_UPDATE_DONE,
             REMOTE_UPDATE_FAILED,
             ALLOW_FIREWALL_FAILED,
+            FIREWALL_PUBLIC_NETWORK_TITLE,
+            FIREWALL_PUBLIC_NETWORK_STATE,
+            FIREWALL_PAIRING_PUBLIC_NOTE,
+            crate::OPEN_WINDOWS_NETWORK_SETTINGS,
+            crate::FIREWALL_PUBLIC_NETWORK,
+            crate::FIREWALL_PUBLIC_NETWORK_UDP,
+            crate::FIREWALL_PUBLIC_NETWORK_AFTER_ALLOW,
+            crate::PAIRING_CONNECT_TIMED_OUT,
             ACCESS_SNIPPET_FAILED,
             LINK_REVOKE_FAILED_DETAIL,
             offer.as_str(),

@@ -126,6 +126,7 @@ pub(super) struct HostOptions {
     /// `takes_mic` and replies `Active`, replying `Ready` on `Off`; any other variant replies
     /// with that state and keeps `takes_mic` disabled).
     pub mic_auto_answer: Option<MicHostState>,
+    pub drops_udp_hello: bool,
 }
 
 /// How the host answers a still.
@@ -204,6 +205,7 @@ impl Default for HostOptions {
             thumbnail: None,
             stills: Stills::Takes,
             mic_auto_answer: None,
+            drops_udp_hello: false,
         }
     }
 }
@@ -1164,8 +1166,14 @@ async fn serve(
     let binding = session
         .direct_binding()
         .expect("a direct session's binding");
-    controller.set_binding(*binding.as_bytes()).unwrap();
-    controller.set_paths(&options.list).unwrap();
+    let mut binding_bytes = *binding.as_bytes();
+    if options.drops_udp_hello {
+        binding_bytes[31] ^= 1;
+    }
+    controller.set_binding(binding_bytes).unwrap();
+    if !options.list.is_empty() {
+        controller.set_paths(&options.list).unwrap();
+    }
     let encoder = Encoder::start(controller.frame_sink());
     // The speaker runs only where the session settled the feature, as a host's lane does.
     let speaker = session.features().contains(FEATURE_AUDIO).then(|| {

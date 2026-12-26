@@ -66,6 +66,8 @@ fn status(host: HostState, email: Option<&str>) -> Status {
         },
         firewall: Some(FirewallState {
             in_place: false,
+            public_network: false,
+            can_allow: true,
             lines: vec!["Rules are missing.".to_owned()],
         }),
     }
@@ -1201,12 +1203,114 @@ fn the_firewall_card_offers_allow_until_the_rules_are_in_place() {
     let mut in_place = status(HostState::NotRunning, None);
     in_place.firewall = Some(FirewallState {
         in_place: true,
+        public_network: false,
+        can_allow: false,
         lines: Vec::new(),
     });
     let hub = with(Page::ThisPc, in_place);
     let blocks = hub.blocks(Page::ThisPc);
     assert!(texts(&blocks).contains(&words::FIREWALL_IN_PLACE.to_owned()));
     assert!(button(&controls(&blocks), crate::words::ALLOW).is_none());
+}
+
+#[test]
+fn public_network_firewall_warns_on_this_pc_welcome_and_pairing_section() {
+    let mut public_only = status(running("vacant"), None);
+    public_only.firewall = Some(FirewallState {
+        in_place: false,
+        public_network: true,
+        can_allow: false,
+        lines: vec![rdx_words::FIREWALL_PUBLIC_NETWORK.to_owned()],
+    });
+    let mut hub = with(Page::ThisPc, public_only.clone());
+    let this_pc = hub.blocks(Page::ThisPc);
+    assert!(texts(&this_pc).contains(&words::FIREWALL_PUBLIC_NETWORK_TITLE.to_owned()));
+    assert!(texts(&this_pc).contains(&rdx_words::FIREWALL_PUBLIC_NETWORK.to_owned()));
+    assert!(texts(&this_pc).contains(&words::FIREWALL_PAIRING_PUBLIC_NOTE.to_owned()));
+    assert!(is_enabled(button(
+        &controls(&this_pc),
+        rdx_words::OPEN_WINDOWS_NETWORK_SETTINGS
+    )));
+    assert!(button(&controls(&this_pc), crate::words::ALLOW).is_none());
+
+    let pairing_blocks: Vec<Block> = this_pc
+        .iter()
+        .skip_while(|block| !matches!(block, Block::Heading(h) if h == words::SECTION_PAIRING))
+        .skip(1)
+        .take_while(|block| !matches!(block, Block::Heading(_)))
+        .cloned()
+        .collect();
+    assert!(texts(&pairing_blocks).contains(&words::FIREWALL_PUBLIC_NETWORK_TITLE.to_owned()));
+    assert!(texts(&pairing_blocks).contains(&words::FIREWALL_PAIRING_PUBLIC_NOTE.to_owned()));
+    assert!(is_enabled(button(
+        &controls(&pairing_blocks),
+        rdx_words::OPEN_WINDOWS_NETWORK_SETTINGS
+    )));
+
+    assert_eq!(
+        hub.act(Page::ThisPc, Act::OpenNetworkSettings, "", ""),
+        [Job::Open(rdx_words::WINDOWS_NETWORK_SETTINGS_URL)]
+    );
+
+    if !cfg!(target_os = "macos") {
+        let mut welcome_hub = with(Page::Welcome, public_only);
+        welcome_hub.act(Page::Welcome, Act::WelcomeNext, "", "");
+        assert_eq!(welcome_hub.step(), Step::Network);
+        let welcome = welcome_hub.blocks(Page::Welcome);
+        assert!(texts(&welcome).contains(&words::FIREWALL_PUBLIC_NETWORK_TITLE.to_owned()));
+        assert!(texts(&welcome).contains(&rdx_words::FIREWALL_PUBLIC_NETWORK.to_owned()));
+        assert!(is_enabled(button(
+            &controls(&welcome),
+            rdx_words::OPEN_WINDOWS_NETWORK_SETTINGS
+        )));
+        assert!(button(&controls(&welcome), crate::words::ALLOW).is_none());
+    }
+
+    let mut public_and_missing = status(running("vacant"), None);
+    public_and_missing.firewall = Some(FirewallState {
+        in_place: false,
+        public_network: true,
+        can_allow: true,
+        lines: vec![rdx_words::FIREWALL_PUBLIC_NETWORK.to_owned()],
+    });
+    let mut hub = with(Page::ThisPc, public_and_missing);
+    let blocks = hub.blocks(Page::ThisPc);
+    assert!(is_enabled(button(
+        &controls(&blocks),
+        rdx_words::OPEN_WINDOWS_NETWORK_SETTINGS
+    )));
+    assert!(is_enabled(button(&controls(&blocks), crate::words::ALLOW)));
+    let _ = hub.act(Page::ThisPc, Act::AllowFirewall, "", "");
+    hub.outcome(
+        Page::ThisPc,
+        Outcome::Answer(
+            Request::AllowFirewall,
+            Ok(Answer::Done(Done {
+                ok: false,
+                lines: vec![rdx_words::FIREWALL_PUBLIC_NETWORK_AFTER_ALLOW.to_owned()],
+            })),
+        ),
+    );
+    let after = hub.blocks(Page::ThisPc);
+    assert!(texts(&after).contains(&rdx_words::FIREWALL_PUBLIC_NETWORK_AFTER_ALLOW.to_owned()));
+}
+
+#[test]
+fn firewall_card_hides_allow_button_when_non_public_cannot_be_allowed() {
+    let mut shielded = status(running("vacant"), None);
+    let detail = "Windows Defender Firewall blocks all incoming connections on the private LAN, so other devices there cannot connect. RDX does not change that setting.";
+    shielded.firewall = Some(FirewallState {
+        in_place: false,
+        public_network: false,
+        can_allow: false,
+        lines: vec![detail.to_owned()],
+    });
+    let hub = with(Page::ThisPc, shielded);
+    let blocks = hub.blocks(Page::ThisPc);
+    assert!(texts(&blocks).contains(&words::FIREWALL.to_owned()));
+    assert!(texts(&blocks).contains(&detail.to_owned()));
+    assert!(button(&controls(&blocks), crate::words::ALLOW).is_none());
+    assert!(button(&controls(&blocks), rdx_words::OPEN_WINDOWS_NETWORK_SETTINGS).is_none());
 }
 
 #[test]

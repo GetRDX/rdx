@@ -35,6 +35,46 @@ pub struct MicReport {
     pub note: &'static str,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct FirewallReport {
+    pub state: &'static str,
+    pub lan_profile: &'static str,
+    pub note: String,
+}
+
+pub fn lan_profile_label(profiles: u32) -> &'static str {
+    match profiles & 7 {
+        1 => "Domain",
+        2 => "Private",
+        3 => "Domain, Private",
+        4 => "Public",
+        5 => "Domain, Public",
+        6 => "Private, Public",
+        7 => "Domain, Private, Public",
+        _ => "unknown",
+    }
+}
+
+pub fn firewall_of(state: &'static str, lan_profiles: u32, lines: &[String]) -> FirewallReport {
+    let lan_profile = lan_profile_label(lan_profiles);
+    let detail = lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let note = if detail.is_empty() {
+        format!("Windows Defender Firewall ({state}; LAN profile: {lan_profile}).")
+    } else {
+        format!("Windows Defender Firewall ({state}; LAN profile: {lan_profile}): {detail}")
+    };
+    FirewallReport {
+        state,
+        lan_profile,
+        note,
+    }
+}
+
 /// The case a host is told by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +96,8 @@ pub struct HostReport {
     /// Said only of a host that answered with a report that names it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mic: Option<MicReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firewall: Option<FirewallReport>,
     /// `not_found` or `refused`, where the report that names the host says its lookup found
     /// no Tailscale program to ask, and so that it lets nobody in over Tailscale.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,6 +152,7 @@ impl HostReport {
             notes: notes.collect(),
             media: None,
             mic: None,
+            firewall: None,
             tailscale_program: None,
         }
     }
@@ -134,11 +177,13 @@ impl HostReport {
     pub fn lines(&self) -> impl Iterator<Item = &str> {
         let media = self.media.iter().map(|media| media.note);
         let mic = self.mic.iter().map(|mic| mic.note);
+        let firewall = self.firewall.iter().map(|firewall| firewall.note.as_str());
         self.notes
             .iter()
             .map(String::as_str)
             .chain(media)
             .chain(mic)
+            .chain(firewall)
     }
 
     /// What the host on this computer says now, read as `rdx host access` reads it.
@@ -157,6 +202,15 @@ impl HostReport {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             read.mic = mic_of(MicAnswer::of(&running, &report));
+        }
+        #[cfg(all(target_os = "windows", feature = "windows-host-catalog"))]
+        {
+            let status = crate::windows_firewall::status();
+            read.firewall = Some(firewall_of(
+                status.state,
+                status.lan_profiles,
+                &status.lines,
+            ));
         }
         read
     }
@@ -207,6 +261,7 @@ mod tests {
             assert_eq!(report.access, access, "{standing:?}");
             assert_eq!(report.notes, notes, "{standing:?}");
             assert_eq!(report.media, None);
+            assert_eq!(report.firewall, None);
         }
     }
 
@@ -292,5 +347,42 @@ mod tests {
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["mic"]["policy"], "on", "{json}");
         assert_eq!(json["mic"]["note"], words::HOST_FOLLOWS_ON, "{json}");
+    }
+
+    #[test]
+    fn firewall_report_formats_lan_profile_and_serializes_cleanly() {
+        for (bits, label) in [
+            (0, "unknown"),
+            (1, "Domain"),
+            (2, "Private"),
+            (3, "Domain, Private"),
+            (4, "Public"),
+            (5, "Domain, Public"),
+            (6, "Private, Public"),
+            (7, "Domain, Private, Public"),
+        ] {
+            assert_eq!(lan_profile_label(bits), label, "bits={bits}");
+        }
+
+        let public = firewall_of(
+            "public network",
+            4,
+            &[rdx_words::FIREWALL_PUBLIC_NETWORK.to_owned()],
+        );
+        assert_eq!(public.state, "public network");
+        assert_eq!(public.lan_profile, "Public");
+        assert!(public.note.contains("LAN profile: Public"));
+        assert!(public.note.contains(rdx_words::FIREWALL_PUBLIC_NETWORK));
+
+        let mut report = HostReport::of(Standing::Confirmed);
+        let without_json = serde_json::to_value(&report).unwrap();
+        assert!(without_json.get("firewall").is_none());
+
+        report.firewall = Some(public);
+        let lines: Vec<&str> = report.lines().collect();
+        assert!(lines.last().unwrap().contains("public network"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["firewall"]["state"], "public network");
+        assert_eq!(json["firewall"]["lan_profile"], "Public");
     }
 }

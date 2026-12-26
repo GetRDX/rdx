@@ -33,7 +33,9 @@ use std::{collections::HashMap, net::IpAddr};
 pub(super) const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
 pub(super) const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 pub(super) const IF_TYPE_IEEE80211: u32 = 71;
+pub(super) const NDIS_PHYSICAL_MEDIUM_UNSPECIFIED: i32 = 0;
 pub(super) const NDIS_PHYSICAL_MEDIUM_802_3: i32 = 14;
+pub(super) const NET_IF_ACCESS_BROADCAST: i32 = 2;
 pub(super) const IF_OPER_STATUS_UP: i32 = 1;
 pub(super) const IP_DAD_STATE_PREFERRED: i32 = 4;
 /// `HardwareInterface` and `ConnectorPresent`: bits 0 and 2 of
@@ -56,6 +58,7 @@ pub(super) struct Interface {
     pub flags: u8,
     /// `PhysicalMediumType`, an `NDIS_PHYSICAL_MEDIUM`.
     pub physical_medium: i32,
+    pub access_type: i32,
     /// `OperStatus`, an `IF_OPER_STATUS`.
     pub oper_status: i32,
     /// `OperStatus` of the adapter `GetAdaptersAddresses` lists, which says it apart.
@@ -91,23 +94,22 @@ pub(super) fn assigned(interfaces: &[Interface]) -> Vec<Assigned> {
     assigned
 }
 
-/// The hardware port of an interface, or None for one whose addresses count for nothing: one
-/// that either call says is not up, and loopback. A value this rule does not know never makes a port wired or
-/// Wi-Fi.
 fn hardware_port(interface: &Interface) -> Option<u8> {
     let is_up = interface.oper_status == IF_OPER_STATUS_UP
         && interface.adapter_oper_status == IF_OPER_STATUS_UP;
     if !is_up || interface.if_type == IF_TYPE_SOFTWARE_LOOPBACK {
         return None;
     }
-    // A physical card, as the host's LAN listener and the app judge one: a virtual switch or
-    // a VPN adapter may call itself hardware, but has no connector or names a tunnel type.
     let is_hardware = interface.flags & FLAG_HARDWARE_INTERFACE != 0
         && interface.flags & FLAG_CONNECTOR_PRESENT != 0
-        && !interface.is_tunnel;
-    let is_802_3 = interface.physical_medium == NDIS_PHYSICAL_MEDIUM_802_3;
+        && !interface.is_tunnel
+        && interface.access_type == NET_IF_ACCESS_BROADCAST;
+    let is_ethernet_medium = matches!(
+        interface.physical_medium,
+        NDIS_PHYSICAL_MEDIUM_802_3 | NDIS_PHYSICAL_MEDIUM_UNSPECIFIED
+    );
     Some(match interface.if_type {
-        IF_TYPE_ETHERNET_CSMACD if is_hardware && is_802_3 => PORT_ETHERNET,
+        IF_TYPE_ETHERNET_CSMACD if is_hardware && is_ethernet_medium => PORT_ETHERNET,
         IF_TYPE_IEEE80211 if is_hardware => PORT_IEEE80211,
         _ => PORT_OTHER,
     })
@@ -124,8 +126,11 @@ mod tests {
     const IF_TYPE_PROP_VIRTUAL: u32 = 53;
     const IF_TYPE_UNKNOWN: u32 = 9999;
     const PHYSICAL: u8 = FLAG_HARDWARE_INTERFACE | FLAG_CONNECTOR_PRESENT;
-    const MEDIUM_UNSPECIFIED: i32 = 0;
+    const MEDIUM_UNSPECIFIED: i32 = NDIS_PHYSICAL_MEDIUM_UNSPECIFIED;
+    const MEDIUM_WIRELESS_WAN: i32 = 8;
     const MEDIUM_NATIVE_802_11: i32 = 9;
+    const MEDIUM_BLUETOOTH: i32 = 10;
+    const ACCESS_POINT_TO_POINT: i32 = 4;
     const OPER_DOWN: i32 = 2;
     const OPER_NOT_PRESENT: i32 = 5;
     const OPER_LOWER_LAYER_DOWN: i32 = 7;
@@ -154,6 +159,7 @@ mod tests {
             if_type,
             flags,
             physical_medium,
+            access_type: NET_IF_ACCESS_BROADCAST,
             oper_status,
             adapter_oper_status: oper_status,
             is_tunnel: false,
@@ -196,6 +202,11 @@ mod tests {
         let tailnet = IpAddr::from([100, 64, 0, 10]);
         let rows = [
             ("wired", wired(), Some(PathClass::Wired)),
+            (
+                "Ethernet dock whose medium is unspecified",
+                up(IF_TYPE_ETHERNET_CSMACD, PHYSICAL, MEDIUM_UNSPECIFIED),
+                Some(PathClass::Wired),
+            ),
             (
                 "Wi-Fi",
                 up(IF_TYPE_IEEE80211, PHYSICAL, MEDIUM_NATIVE_802_11),
@@ -254,8 +265,21 @@ mod tests {
                 None,
             ),
             (
-                "an Ethernet VPN adapter that says it is hardware",
-                up(IF_TYPE_ETHERNET_CSMACD, PHYSICAL, MEDIUM_UNSPECIFIED),
+                "an Ethernet point-to-point VPN adapter",
+                Interface {
+                    access_type: ACCESS_POINT_TO_POINT,
+                    ..up(IF_TYPE_ETHERNET_CSMACD, PHYSICAL, MEDIUM_UNSPECIFIED)
+                },
+                None,
+            ),
+            (
+                "an Ethernet Bluetooth PAN adapter",
+                up(IF_TYPE_ETHERNET_CSMACD, PHYSICAL, MEDIUM_BLUETOOTH),
+                None,
+            ),
+            (
+                "an Ethernet WWAN adapter",
+                up(IF_TYPE_ETHERNET_CSMACD, PHYSICAL, MEDIUM_WIRELESS_WAN),
                 None,
             ),
             (

@@ -80,11 +80,17 @@ pub fn local_addresses() -> Result<Vec<IpAddr>, Error> {
 }
 
 #[cfg(any(test, target_os = "windows"))]
+const NDIS_PHYSICAL_MEDIUM_UNSPECIFIED: i32 = 0;
+#[cfg(any(test, target_os = "windows"))]
+const NDIS_PHYSICAL_MEDIUM_802_3: i32 = 14;
+
+#[cfg(any(test, target_os = "windows"))]
 #[derive(Clone, Copy)]
 struct WindowsAddressObservation {
     index: u32,
     address: Ipv4Addr,
     interface_type: u32,
+    physical_medium: i32,
     up: bool,
     broadcast: bool,
     hardware: bool,
@@ -97,8 +103,16 @@ struct WindowsAddressObservation {
 #[cfg(any(test, target_os = "windows"))]
 impl WindowsAddressObservation {
     fn eligible(self) -> bool {
+        let interface_ok = match self.interface_type {
+            6 => matches!(
+                self.physical_medium,
+                NDIS_PHYSICAL_MEDIUM_802_3 | NDIS_PHYSICAL_MEDIUM_UNSPECIFIED
+            ),
+            71 => true,
+            _ => false,
+        };
         self.address.is_private()
-            && matches!(self.interface_type, 6 | 71) // Ethernet or Wi-Fi.
+            && interface_ok
             && self.up
             && self.broadcast
             && self.hardware
@@ -243,6 +257,7 @@ pub(super) mod windows_addresses {
                         index: unsafe { current.Anonymous1.Anonymous.IfIndex },
                         address: ip,
                         interface_type: row.Type,
+                        physical_medium: row.PhysicalMediumType,
                         up: current.OperStatus == IfOperStatusUp
                             && row.OperStatus == IfOperStatusUp,
                         broadcast: row.AccessType == NET_IF_ACCESS_BROADCAST,
@@ -808,6 +823,7 @@ mod windows_address_tests {
             index: 7,
             address: Ipv4Addr::from(address),
             interface_type: 6,
+            physical_medium: NDIS_PHYSICAL_MEDIUM_802_3,
             up: true,
             broadcast: true,
             hardware: true,
@@ -821,9 +837,18 @@ mod windows_address_tests {
     #[test]
     fn admits_only_physical_broadcast_private_routes() {
         let good = observation([192, 168, 50, 2]);
+        let mut dock = observation([192, 168, 50, 3]);
+        dock.physical_medium = NDIS_PHYSICAL_MEDIUM_UNSPECIFIED;
+        let mut wifi = observation([192, 168, 50, 4]);
+        wifi.interface_type = 71;
+        wifi.physical_medium = 9;
         assert_eq!(
-            select_windows_addresses([good]),
-            vec![IpAddr::V4(good.address)]
+            select_windows_addresses([good, dock, wifi]),
+            vec![
+                IpAddr::V4(good.address),
+                IpAddr::V4(dock.address),
+                IpAddr::V4(wifi.address),
+            ]
         );
 
         let mut rejected = vec![observation([10, 0, 0, 2])];
@@ -849,6 +874,12 @@ mod windows_address_tests {
         let mut unknown_type = observation([10, 0, 0, 8]);
         unknown_type.interface_type = 131;
         rejected.push(unknown_type);
+        let mut bluetooth_pan = observation([10, 0, 0, 15]);
+        bluetooth_pan.physical_medium = 10;
+        rejected.push(bluetooth_pan);
+        let mut wwan = observation([10, 0, 0, 16]);
+        wwan.physical_medium = 8;
+        rejected.push(wwan);
         rejected.push(observation([100, 64, 0, 9]));
         assert!(select_windows_addresses(rejected).is_empty());
     }

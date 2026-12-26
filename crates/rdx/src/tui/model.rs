@@ -555,6 +555,20 @@ fn host_rows(report: &crate::DoctorReport) -> Vec<DoctorRow> {
             mic.note.to_owned(),
         ));
     }
+    if let Some(firewall) = &host.firewall {
+        let tone = match firewall.state {
+            "admitted" => Tone::Good,
+            "public network" | "shielded" | "blocked" => Tone::Bad,
+            "turned off" | "missing" | "unconfirmed" => Tone::Warn,
+            _ => Tone::Muted,
+        };
+        rows.push(fact_row(
+            "host firewall",
+            firewall.state,
+            tone,
+            firewall.note.clone(),
+        ));
+    }
     rows
 }
 
@@ -1021,5 +1035,78 @@ mod tests {
         assert_eq!(row.status_label, "pending");
         assert_eq!(row.tone, Tone::Warn);
         assert_eq!(row.address.as_deref(), Some("192.0.2.4:49379"));
+    }
+
+    #[test]
+    fn the_doctor_tab_shows_host_firewall_and_lan_profile() {
+        use rdx_ops::doctor_host::{Access, FirewallReport, HostReport};
+        use Availability::Unknown;
+
+        let row = |firewall: Option<FirewallReport>| {
+            let mut read = report(Unknown, Unknown, Some(TailscaleState::Running));
+            read.host = Some(HostReport {
+                access: Access::NoHost,
+                notes: Vec::new(),
+                media: None,
+                mic: None,
+                firewall,
+                tailscale_program: None,
+            });
+            DoctorData::from_report(&read)
+                .rows
+                .into_iter()
+                .find(|row| row.name == "host firewall")
+                .map(|row| (row.state, row.tone, row.detail.unwrap()))
+        };
+
+        assert_eq!(row(None), None);
+        assert_eq!(
+            row(Some(FirewallReport {
+                state: "admitted",
+                lan_profile: "Private",
+                note: "Windows Defender Firewall admits this host (LAN profile: Private).".into(),
+            })),
+            Some((
+                "admitted",
+                Tone::Good,
+                "Windows Defender Firewall admits this host (LAN profile: Private).".into(),
+            ))
+        );
+        assert_eq!(
+            row(Some(FirewallReport {
+                state: "public network",
+                lan_profile: "Public",
+                note: "LAN profile is Public; switch it to Private.".into(),
+            })),
+            Some((
+                "public network",
+                Tone::Bad,
+                "LAN profile is Public; switch it to Private.".into(),
+            ))
+        );
+        assert_eq!(
+            row(Some(FirewallReport {
+                state: "missing",
+                lan_profile: "Private",
+                note: "Firewall rule missing.".into(),
+            })),
+            Some(("missing", Tone::Warn, "Firewall rule missing.".into()))
+        );
+        assert_eq!(
+            row(Some(FirewallReport {
+                state: "blocked",
+                lan_profile: "Private",
+                note: "Blocked by rule.".into(),
+            })),
+            Some(("blocked", Tone::Bad, "Blocked by rule.".into()))
+        );
+        assert_eq!(
+            row(Some(FirewallReport {
+                state: "unreadable",
+                lan_profile: "unknown",
+                note: "Could not read firewall.".into(),
+            })),
+            Some(("unreadable", Tone::Muted, "Could not read firewall.".into()))
+        );
     }
 }
