@@ -29,8 +29,8 @@ use rdx_session::{HostInstance, HostStatus};
 // What `rdx join` says of a code the host did not take, of a host that could not be
 // reached (the code may well have been right) and where the pairing store could not be used.
 use rdx_words::{
-    CONNECTION_FAILED, PAIRING_BUSY, PAIRING_FAILED, PAIRING_NOT_SECURE, PAIRING_TIMED_OUT,
-    PAIRING_WRONG_HOST, STORE_UNAVAILABLE,
+    CONNECTION_FAILED, PAIRING_BUSY, PAIRING_CONNECT_TIMED_OUT, PAIRING_FAILED, PAIRING_NOT_SECURE,
+    PAIRING_TIMED_OUT, PAIRING_WRONG_HOST, STORE_UNAVAILABLE,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -639,7 +639,11 @@ pub(crate) fn failed(error: ExchangeError) -> &'static str {
         | ExchangeError::Consumed
         | ExchangeError::InvalidCode => PAIRING_FAILED,
         ExchangeError::Storage(_) => STORE_UNAVAILABLE,
-        ExchangeError::Protocol | ExchangeError::Transport => CONNECTION_FAILED,
+        ExchangeError::Protocol
+        | ExchangeError::Transport
+        | ExchangeError::ConnectRefused
+        | ExchangeError::Tls => CONNECTION_FAILED,
+        ExchangeError::ConnectTimeout => PAIRING_CONNECT_TIMED_OUT,
         ExchangeError::Timeout => PAIRING_TIMED_OUT,
         ExchangeError::Busy => PAIRING_BUSY,
         ExchangeError::PeerMismatch => PAIRING_WRONG_HOST,
@@ -655,6 +659,7 @@ pub(crate) fn failed(error: ExchangeError) -> &'static str {
 pub(crate) fn is_connection_end(sentence: &str) -> bool {
     [
         CONNECTION_FAILED,
+        PAIRING_CONNECT_TIMED_OUT,
         PAIRING_TIMED_OUT,
         PAIRING_BUSY,
         PAIRING_WRONG_HOST,
@@ -672,6 +677,9 @@ pub(crate) fn kind(error: ExchangeError) -> &'static str {
         ExchangeError::Protocol => "protocol",
         ExchangeError::Transport => "transport",
         ExchangeError::Declined => "declined",
+        ExchangeError::ConnectTimeout => "connect_timeout",
+        ExchangeError::ConnectRefused => "connect_refused",
+        ExchangeError::Tls => "tls",
         ExchangeError::Timeout => "timeout",
         ExchangeError::Expired => "expired",
         ExchangeError::Exhausted => "exhausted",
@@ -864,6 +872,13 @@ mod tests {
             (ExchangeError::PeerMismatch, PAIRING_WRONG_HOST, true),
             (ExchangeError::Protocol, CONNECTION_FAILED, true),
             (ExchangeError::Transport, CONNECTION_FAILED, true),
+            (
+                ExchangeError::ConnectTimeout,
+                PAIRING_CONNECT_TIMED_OUT,
+                true,
+            ),
+            (ExchangeError::ConnectRefused, CONNECTION_FAILED, true),
+            (ExchangeError::Tls, CONNECTION_FAILED, true),
             (ExchangeError::Timeout, PAIRING_TIMED_OUT, true),
             (ExchangeError::Busy, PAIRING_BUSY, true),
             (ExchangeError::Crypto, PAIRING_NOT_SECURE, true),
@@ -886,6 +901,11 @@ mod tests {
             let found = crate::facade::is_connection_failure(&state);
             assert_eq!(found, is_connection, "{error:?}");
         }
+        assert_eq!(kind(ExchangeError::ConnectTimeout), "connect_timeout");
+        assert_eq!(kind(ExchangeError::ConnectRefused), "connect_refused");
+        assert_eq!(kind(ExchangeError::Tls), "tls");
+        assert_eq!(kind(ExchangeError::Timeout), "timeout");
+        assert_eq!(kind(ExchangeError::Transport), "transport");
         let cancelled = crate::facade::LanPairingState::Cancelled;
         assert!(!crate::facade::is_connection_failure(&cancelled));
     }

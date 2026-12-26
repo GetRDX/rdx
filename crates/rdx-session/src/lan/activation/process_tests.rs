@@ -61,7 +61,10 @@ fn exchange_error(error: ExchangeError) -> String {
         ExchangeError::Storage(e) => store_error(e).into(),
         // The driver's classes are older than `Declined`: a channel the host closed is a
         // transport failure to it.
-        ExchangeError::Declined => "transport".into(),
+        ExchangeError::Declined
+        | ExchangeError::ConnectTimeout
+        | ExchangeError::ConnectRefused
+        | ExchangeError::Tls => "transport".into(),
         e => format!("{e:?}").to_ascii_lowercase(),
     }
 }

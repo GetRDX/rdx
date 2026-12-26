@@ -68,8 +68,8 @@ fn exchange_error(error: crate::lan::ExchangeError) -> &'static str {
         Protocol => "exchange_protocol",
         // The driver's classes are older than `Declined`: a channel the host closed is a
         // transport failure to it.
-        Transport | Declined => "exchange_transport",
-        Timeout => "exchange_timeout",
+        Transport | Declined | ConnectRefused | Tls => "exchange_transport",
+        Timeout | ConnectTimeout => "exchange_timeout",
         Expired => "exchange_expired",
         Exhausted => "exchange_exhausted",
         Consumed => "exchange_consumed",

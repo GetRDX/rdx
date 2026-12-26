@@ -440,6 +440,43 @@ async fn enroll_host(
 /// How long the pairing of a scanned invitation waits for its TCP connection to the LAN
 /// address (the QR Tailscale design, §2).
 const INVITED_CONNECT_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+const LAN_CONNECT_WITHIN: std::time::Duration = std::time::Duration::from_secs(4);
+
+fn classify_connect_error(error: &std::io::Error) -> ExchangeError {
+    match error.kind() {
+        std::io::ErrorKind::ConnectionRefused => ExchangeError::ConnectRefused,
+        std::io::ErrorKind::TimedOut => ExchangeError::ConnectTimeout,
+        _ => ExchangeError::Transport,
+    }
+}
+
+fn connect_timeout_error(
+    remaining: std::time::Duration,
+    limit: std::time::Duration,
+) -> ExchangeError {
+    if remaining < limit {
+        ExchangeError::Timeout
+    } else {
+        ExchangeError::ConnectTimeout
+    }
+}
+
+async fn connect_tcp(
+    target: SocketAddr,
+    limit: std::time::Duration,
+    until: Instant,
+) -> Result<TcpStream, ExchangeError> {
+    let remaining = until.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(ExchangeError::Timeout);
+    }
+    let wait = std::cmp::min(limit, remaining);
+    match tokio::time::timeout(wait, TcpStream::connect(target)).await {
+        Ok(Ok(socket)) => Ok(socket),
+        Ok(Err(error)) => Err(classify_connect_error(&error)),
+        Err(_) => Err(connect_timeout_error(remaining, limit)),
+    }
+}
 
 /// The host a scanned invitation names: its key and the pairing window its code belongs to.
 #[derive(Clone, Copy)]
@@ -454,16 +491,11 @@ pub(super) async fn enroll(
     expected: Option<Expected>,
     until: Instant,
 ) -> Result<OutboundRecord, ExchangeError> {
-    let connecting = TcpStream::connect(target);
-    // A phone that scanned the code goes on to the code's Tailscale route when the LAN does
-    // not answer, so it is not kept waiting for the system's own connect timeout.
-    let connected = match expected {
-        Some(_) => tokio::time::timeout(INVITED_CONNECT_WITHIN, connecting)
-            .await
-            .map_err(|_| ExchangeError::Transport)?,
-        None => connecting.await,
+    let connect_within = match expected {
+        Some(_) => INVITED_CONNECT_WITHIN,
+        None => LAN_CONNECT_WITHIN,
     };
-    let socket = connected.map_err(|_| ExchangeError::Transport)?;
+    let socket = connect_tcp(target, connect_within, until).await?;
     let pin = expected.map(|expected| expected.host_key);
     let mut channel = Channel::durable_client(socket, &helper.identity, pin).await?;
     let open = open_client(&mut channel, Mode::Enroll, &helper.identity).await?;
@@ -586,9 +618,7 @@ pub(super) async fn resume(
     if activate {
         boundary("activation_dial");
     }
-    let socket = TcpStream::connect(target)
-        .await
-        .map_err(|_| ExchangeError::Transport)?;
+    let socket = connect_tcp(target, LAN_CONNECT_WITHIN, until).await?;
     let mut channel =
         Channel::durable_client(socket, &helper.identity, Some(tuple.host_key.array()?)).await?;
     let open = open_client(&mut channel, mode, &helper.identity).await?;
@@ -634,3 +664,52 @@ pub(super) async fn resume(
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "wire_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+    use std::io;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn connect_tcp_distinguishes_refused_and_timeout() {
+        let unused = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let closed = unused.local_addr().unwrap();
+        drop(unused);
+
+        let refused = connect_tcp(
+            closed,
+            LAN_CONNECT_WITHIN,
+            Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(refused.err(), Some(ExchangeError::ConnectRefused));
+
+        let expired = connect_tcp(closed, LAN_CONNECT_WITHIN, Instant::now()).await;
+        assert_eq!(expired.err(), Some(ExchangeError::Timeout));
+        assert_eq!(
+            connect_timeout_error(std::time::Duration::from_secs(1), LAN_CONNECT_WITHIN),
+            ExchangeError::Timeout
+        );
+        assert_eq!(
+            connect_timeout_error(std::time::Duration::from_secs(5), LAN_CONNECT_WITHIN),
+            ExchangeError::ConnectTimeout
+        );
+
+        assert_eq!(
+            classify_connect_error(&io::Error::from(io::ErrorKind::ConnectionRefused)),
+            ExchangeError::ConnectRefused
+        );
+        assert_eq!(
+            classify_connect_error(&io::Error::from(io::ErrorKind::TimedOut)),
+            ExchangeError::ConnectTimeout
+        );
+        assert_eq!(
+            classify_connect_error(&io::Error::from(io::ErrorKind::ConnectionReset)),
+            ExchangeError::Transport
+        );
+    }
+}

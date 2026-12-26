@@ -12,10 +12,10 @@
 use std::cell::{Cell, RefCell};
 
 use rdx_control::app_bridge::{
-    AccessGrant, AccessList, AccountDevice, AccountPlan, Answer, Fault, Grant, GuestEvent,
-    GuestLinkRow, GuestLinks, GuestUsage, HostAction, HostSetting, HostStart, HostState,
-    PairingCode, Pairings, PlanTier, PremiumFeature, QuickStatus, Request, RunningHost, Secret,
-    SignInStartup, StartFlags, Status, ViewerRoute, VirtualMicStatus, WebPasswordState,
+    AccessGrant, AccessList, AccountDevice, AccountPlan, Answer, Fault, FirewallState, Grant,
+    GuestEvent, GuestLinkRow, GuestLinks, GuestUsage, HostAction, HostSetting, HostStart,
+    HostState, PairingCode, Pairings, PlanTier, PremiumFeature, QuickStatus, Request, RunningHost,
+    Secret, SignInStartup, StartFlags, Status, ViewerRoute, VirtualMicStatus, WebPasswordState,
 };
 use rdx_viewer_core::facade::{ListRead, LocalNetworkAccess};
 use rdx_words::app_shell as words;
@@ -195,6 +195,7 @@ pub enum Act {
     /// macOS: opens System Settings at a list of Privacy & Security, which changes nothing
     /// there. Never waits for a change.
     OpenPrivacy(PrivacyPane),
+    OpenNetworkSettings,
     /// Opens the pricing page.
     SeePlans,
     /// Shows the Account page, where a person signs in.
@@ -2142,6 +2143,9 @@ impl Hub {
             }
             Act::GetTailscale => return vec![Job::Open(words::TAILSCALE_DOWNLOAD)],
             Act::OpenPrivacy(pane) => return vec![Job::Open(pane.url())],
+            Act::OpenNetworkSettings => {
+                return vec![Job::Open(rdx_words::WINDOWS_NETWORK_SETTINGS_URL)];
+            }
             Act::SeePlans => return vec![Job::Open(words::PRICING_URL)],
             Act::GoToAccount => return vec![Job::ShowPage(Page::Account)],
             Act::GoToThisPc => return vec![Job::ShowPage(Page::ThisPc)],
@@ -3161,7 +3165,10 @@ impl Hub {
                 words::REMOTE_UPDATE_FAILED,
             ),
             Request::AllowFirewall if done.ok => Vec::new(),
-            Request::AllowFirewall => vec![words::ALLOW_FIREWALL_FAILED.to_owned()],
+            Request::AllowFirewall => allow(
+                &[rdx_words::FIREWALL_PUBLIC_NETWORK_AFTER_ALLOW],
+                words::ALLOW_FIREWALL_FAILED,
+            ),
             Request::InstallVirtualMic if done.ok => {
                 if done
                     .lines
@@ -3445,7 +3452,7 @@ impl Hub {
             });
         }
         if let Some(firewall) = &status.firewall {
-            blocks.push(self.firewall_card(firewall.in_place, &firewall.lines));
+            blocks.push(self.firewall_card(firewall));
         }
         // Web Connect: its own group, with the switch that turns it off.
         if let Some(web) = &status.web {
@@ -3486,6 +3493,13 @@ impl Hub {
         }
         // Pairing a device.
         blocks.push(Block::Heading(words::SECTION_PAIRING.to_owned()));
+        if status
+            .firewall
+            .as_ref()
+            .is_some_and(|firewall| firewall.public_network)
+        {
+            blocks.push(self.public_network_pairing_card());
+        }
         if let Some(code) = &self.code {
             blocks.push(Block::Code {
                 code: code.code.clone(),
@@ -3758,28 +3772,83 @@ impl Hub {
         }
     }
 
-    fn firewall_card(&self, in_place: bool, lines: &[String]) -> Block {
+    fn firewall_card(&self, firewall: &FirewallState) -> Block {
+        if firewall.in_place {
+            return Block::Card {
+                title: words::FIREWALL.to_owned(),
+                spoken_title: None,
+                note: Some(words::FIREWALL_IN_PLACE.to_owned()),
+                state: None,
+                controls: Vec::new(),
+            };
+        }
+        if firewall.public_network {
+            let mut controls = vec![Control::accent(
+                Act::OpenNetworkSettings,
+                rdx_words::OPEN_WINDOWS_NETWORK_SETTINGS,
+                true,
+            )];
+            if firewall.can_allow {
+                controls.push(Control::button(
+                    Act::AllowFirewall,
+                    crate::words::ALLOW,
+                    self.busy.is_none(),
+                ));
+            }
+            return Block::Card {
+                title: words::FIREWALL_PUBLIC_NETWORK_TITLE.to_owned(),
+                spoken_title: None,
+                note: Some(
+                    firewall
+                        .lines
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| rdx_words::FIREWALL_PUBLIC_NETWORK.to_owned()),
+                ),
+                state: Some(CardState::marked(
+                    words::FIREWALL_PUBLIC_NETWORK_STATE,
+                    Mark::Warning,
+                )),
+                controls,
+            };
+        }
         Block::Card {
             title: words::FIREWALL.to_owned(),
             spoken_title: None,
-            note: Some(if in_place {
-                words::FIREWALL_IN_PLACE.to_owned()
-            } else {
-                lines
+            note: Some(
+                firewall
+                    .lines
                     .first()
                     .cloned()
-                    .unwrap_or_else(|| words::FIREWALL_NOTE.to_owned())
-            }),
+                    .unwrap_or_else(|| words::FIREWALL_NOTE.to_owned()),
+            ),
             state: None,
-            controls: if in_place {
-                Vec::new()
-            } else {
+            controls: if firewall.can_allow {
                 vec![Control::accent(
                     Act::AllowFirewall,
                     crate::words::ALLOW,
                     self.busy.is_none(),
                 )]
+            } else {
+                Vec::new()
             },
+        }
+    }
+
+    fn public_network_pairing_card(&self) -> Block {
+        Block::Card {
+            title: words::FIREWALL_PUBLIC_NETWORK_TITLE.to_owned(),
+            spoken_title: None,
+            note: Some(words::FIREWALL_PAIRING_PUBLIC_NOTE.to_owned()),
+            state: Some(CardState::marked(
+                words::FIREWALL_PUBLIC_NETWORK_STATE,
+                Mark::Warning,
+            )),
+            controls: vec![Control::accent(
+                Act::OpenNetworkSettings,
+                rdx_words::OPEN_WINDOWS_NETWORK_SETTINGS,
+                true,
+            )],
         }
     }
 
@@ -4240,7 +4309,7 @@ impl Hub {
                 ));
                 match self.status.shown().and_then(|s| s.firewall.as_ref()) {
                     Some(firewall) => {
-                        blocks.push(self.firewall_card(firewall.in_place, &firewall.lines));
+                        blocks.push(self.firewall_card(firewall));
                         self.note_stale_status(&mut blocks);
                     }
                     None if self.status.shown().is_some() => self.note_stale_status(&mut blocks),
@@ -4617,6 +4686,7 @@ fn changes_something(act: &Act) -> bool {
             | Act::CancelRename
             | Act::GetTailscale
             | Act::OpenPrivacy(_)
+            | Act::OpenNetworkSettings
             | Act::SeePlans
             | Act::GoToAccount
             | Act::GoToThisPc
