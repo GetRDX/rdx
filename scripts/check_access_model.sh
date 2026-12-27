@@ -7,7 +7,7 @@ cp -R formal/access-rule "$scratch/specs"
 cd "$scratch"
 curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
   https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o tla2tools.jar
-echo '9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1  tla2tools.jar' | shasum -a 256 -c -
+echo 'cb415ca1d408c5201e7c039921969700e7829451ebc53605b3e500b866e7b04d  tla2tools.jar' | shasum -a 256 -c -
 check_model() {
   java -Xmx1g -cp tla2tools.jar tlc2.TLC -workers 2 -config "specs/$1.cfg" "specs/$1.tla"
 }
