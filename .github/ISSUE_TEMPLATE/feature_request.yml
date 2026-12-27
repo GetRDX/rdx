@@ -1,0 +1,45 @@
+name: Feature request
+description: Suggest an improvement or new capability for RDX
+title: "[feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow, platform gap, or limitation are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the desired CLI, TUI, viewer, host, or protocol behavior and any platform-specific details.
+    validations:
+      required: true
+  - type: checkboxes
+    id: surfaces
+    attributes:
+      label: Affected platforms and areas
+      options:
+        - label: macOS host or viewer
+        - label: Windows host or viewer
+        - label: Linux host or viewer
+        - label: CLI / TUI / Agent MCP
+        - label: Browser guest page / splice relay / self-hosting
+        - label: Direct v2 media or audio transport
+        - label: Documentation or CI
+  - type: textarea
+    id: security
+    attributes:
+      label: Security & authorization impact
+      description: Does this affect host admission rules, OS permissions, update verification, or network boundaries? RDX keeps host admission fail-closed across the four documented paths without connect-time approval prompts.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered & additional context
+      description: Optional workarounds, trade-offs, or links to related docs or issues.
+    validations:
+      required: false
