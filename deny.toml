@@ -33,6 +33,7 @@ ignore = [
   { id = "RUSTSEC-2026-0371", reason = "zbus_names 4.3.4 unmaintained (merged into zbus 6), via rdx-session's zbus 5.19; #629 tracks the move to zbus 6" },
   { id = "RUSTSEC-2026-0370", reason = "zvariant 5.15.0 unmaintained (merged into zbus 6), via rdx-session's zbus 5.19; #629 tracks the move to zbus 6" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5.15.0 unmaintained (merged into zbus 6), via rdx-session's zbus 5.19; #629 tracks the move to zbus 6" },
+  { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.0 unknown D-Bus header DoS (fixed in zbus 6.9.0); RDX uses per-user session bus and #629 tracks the move to zbus 6 across Rust 1.89+ and vendored GPUI/AccessKit" },
   # The GPUI interface (owner's decision 2026-11-05, Q10/G-3: built on gpui-base, gpui-component not taken). The
   # interface workspace's graph (apps/interface) reaches all five, so none is reported as not detected; if a GPUI bump
   # drops one, cargo-deny warns again and its entry goes. Each is reviewed again at every GPUI bump and removed once
