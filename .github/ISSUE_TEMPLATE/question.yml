@@ -1,0 +1,31 @@
+name: Question / support
+description: Ask a usage, setup, self-hosting, or architecture question about RDX
+title: "[question]: "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before opening a question, check [SUPPORT.md](https://github.com/getrdx/rdx/blob/main/SUPPORT.md), [FEATURES.md](https://github.com/getrdx/rdx/blob/main/FEATURES.md), and [docs/cli.md](https://github.com/getrdx/rdx/blob/main/docs/cli.md). Do not post security vulnerabilities or private credentials here.
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: Describe what you are trying to accomplish and where you got stuck.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Optional OS, architecture, and RDX version (`rdx --version`).
+      placeholder: "e.g., Ubuntu 24.04 x64, RDX 0.3.0"
+    validations:
+      required: false
+  - type: textarea
+    id: tried
+    attributes:
+      label: What you have already checked
+      description: Links to docs read or sanitized `rdx doctor` findings (strip personal emails, hostnames, tailnet names, private IPs, pairing codes, and tokens).
+    validations:
+      required: false

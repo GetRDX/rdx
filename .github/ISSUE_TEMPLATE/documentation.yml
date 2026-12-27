@@ -1,0 +1,27 @@
+name: Documentation improvement
+description: Report unclear, missing, or inaccurate documentation in README, docs/, or guides
+title: "[docs]: "
+labels: ["documentation"]
+body:
+  - type: input
+    id: location
+    attributes:
+      label: Affected file or section
+      description: Path to the document and section heading (for example, `docs/cli.md` or `docs/self-hosting.md`).
+      placeholder: "docs/self-hosting.md"
+    validations:
+      required: true
+  - type: textarea
+    id: issue
+    attributes:
+      label: What is unclear, outdated, or missing?
+      description: Describe the discrepancy or gap you encountered.
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Suggested improvement
+      description: Optional wording, command correction, or example you would expect to see.
+    validations:
+      required: false
