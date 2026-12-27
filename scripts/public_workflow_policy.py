@@ -16,12 +16,18 @@ ALLOWED_HOSTED_RUNNERS = frozenset({
     "macos-15",
     "windows-latest",
 })
-FORBIDDEN_WORKFLOW_TOKENS = (
+ALLOWED_RELEASE_RUNNERS = ALLOWED_HOSTED_RUNNERS | frozenset({
+    "ubuntu-24.04-arm",
+})
+FORBIDDEN_RELEASE_TOKENS = (
     "self-hosted",
     "ios-build",
     "rdx-publish",
     "rdx-gate",
     "MERGE_QUEUE_TOKEN",
+)
+FORBIDDEN_WORKFLOW_TOKENS = (
+    *FORBIDDEN_RELEASE_TOKENS,
     "secrets.",
 )
 SHA_PINNED_USES_RE = re.compile(
@@ -31,6 +37,8 @@ GITHUB_LOGIN_RE = re.compile(r"^(?!.*--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0
 EXPECTED_PERMISSIONS_CI = {"contents": "read"}
 EXPECTED_PERMISSIONS_PR_GATE = {"contents": "read", "pull-requests": "write"}
 PR_GATE_FILENAME = "pr-contributor-gate.yml"
+RELEASE_FILENAME = "release.yml"
+RELEASE_ENVIRONMENT = "release"
 PR_GATE_UNTRUSTED_SUBSTRINGS = (
     "pull_request.head",
     "head.sha",
@@ -43,10 +51,15 @@ PR_GATE_UNTRUSTED_SUBSTRINGS = (
 )
 PR_GATE_UNTRUSTED_EXPR_WORD_RE = re.compile(r"\b(?:title|body|head|head_ref|tojson)\b", re.IGNORECASE)
 SECRETS_WORD_RE = re.compile(r"\bsecrets\b", re.IGNORECASE)
+RELEASE_SECRET_EXPR_RE = re.compile(r"^\s*secrets\.[A-Z][A-Z0-9_]*\s*\Z")
 CI_EVENTS = {"pull_request": None, "push": {"branches": ["main"]}, "workflow_dispatch": None}
+RELEASE_EVENTS = {"push": {"tags": ["v*"]}, "workflow_dispatch": None}
 CI_ACTIONS = frozenset({
     "actions/checkout", "actions/setup-node", "actions/setup-python",
     "actions/upload-artifact", "Swatinem/rust-cache",
+})
+RELEASE_ACTIONS = CI_ACTIONS | frozenset({
+    "actions/download-artifact",
 })
 PREVIEW_CONDITION = "github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected"
 PREVIEW_UPLOAD = {
@@ -57,6 +70,7 @@ PREVIEW_UPLOAD = {
     "compression-level": 0,
 }
 DISALLOWED_JOB_KEYS = ("container", "services", "environment")
+RELEASE_DISALLOWED_JOB_KEYS = ("container", "services")
 
 
 class WorkflowYamlError(ValueError):
@@ -600,17 +614,21 @@ def _audit_string(
     path: tuple[str, ...],
     *,
     is_pr_gate: bool,
+    allow_secrets: bool,
+    is_key: bool,
     forbidden_tokens: tuple[str, ...],
     errors: list[str],
 ) -> None:
     lower = value.lower()
     loc = _format_path(path)
+    is_env_value = (not is_key) and len(path) >= 2 and path[-2].lower() == "env"
     for token in forbidden_tokens:
         if token.lower() in lower:
             errors.append(f"{filename} contains forbidden token {token!r}")
     for expr in _iter_gha_expressions(value):
         if SECRETS_WORD_RE.search(expr):
-            errors.append(f"{filename} references secrets in GitHub expression at {loc}")
+            if not (allow_secrets and is_env_value and RELEASE_SECRET_EXPR_RE.fullmatch(expr)):
+                errors.append(f"{filename} references secrets in GitHub expression at {loc}")
         if is_pr_gate and PR_GATE_UNTRUSTED_EXPR_WORD_RE.search(expr):
             errors.append(f"{filename} references untrusted pull_request field in GitHub expression at {loc}")
     if is_pr_gate:
@@ -627,6 +645,7 @@ def _audit_ast_tree(
     path: tuple[str, ...],
     *,
     is_pr_gate: bool,
+    allow_secrets: bool,
     forbidden_tokens: tuple[str, ...],
     errors: list[str],
 ) -> None:
@@ -657,6 +676,8 @@ def _audit_ast_tree(
                 key,
                 child_path,
                 is_pr_gate=is_pr_gate,
+                allow_secrets=allow_secrets,
+                is_key=True,
                 forbidden_tokens=forbidden_tokens,
                 errors=errors,
             )
@@ -673,6 +694,7 @@ def _audit_ast_tree(
                 val,
                 child_path,
                 is_pr_gate=is_pr_gate,
+                allow_secrets=allow_secrets,
                 forbidden_tokens=forbidden_tokens,
                 errors=errors,
             )
@@ -684,6 +706,7 @@ def _audit_ast_tree(
                 item,
                 (*path, f"[{idx}]"),
                 is_pr_gate=is_pr_gate,
+                allow_secrets=allow_secrets,
                 forbidden_tokens=forbidden_tokens,
                 errors=errors,
             )
@@ -694,6 +717,8 @@ def _audit_ast_tree(
             node,
             path,
             is_pr_gate=is_pr_gate,
+            allow_secrets=allow_secrets,
+            is_key=False,
             forbidden_tokens=forbidden_tokens,
             errors=errors,
         )
@@ -732,26 +757,33 @@ def validate_workflow_document(
     allowed_runners: Iterable[str] = ALLOWED_HOSTED_RUNNERS,
     forbidden_tokens: Iterable[str] = FORBIDDEN_WORKFLOW_TOKENS,
 ) -> list[str]:
-    """Validate a parsed workflow YAML AST against public getrdx/rdx security invariants."""
     if not isinstance(doc, dict) or not doc:
         return [f"{filename} root YAML document must be a non-empty mapping"]
 
     errors: list[str] = []
     is_pr_gate = filename == PR_GATE_FILENAME
-    allowed_runner_set = frozenset(allowed_runners)
-    forbidden_tuple = tuple(forbidden_tokens)
+    is_release = filename == RELEASE_FILENAME
+    allowed_runner_set = (
+        ALLOWED_RELEASE_RUNNERS
+        if is_release and allowed_runners is ALLOWED_HOSTED_RUNNERS
+        else frozenset(allowed_runners)
+    )
+    forbidden_tuple = (
+        FORBIDDEN_RELEASE_TOKENS
+        if is_release and forbidden_tokens is FORBIDDEN_WORKFLOW_TOKENS
+        else tuple(forbidden_tokens)
+    )
 
-    # 1. Full recursive AST tree audit (keys, values, expressions, nested permissions, secrets).
     _audit_ast_tree(
         filename,
         doc,
         (),
         is_pr_gate=is_pr_gate,
+        allow_secrets=is_release,
         forbidden_tokens=forbidden_tuple,
         errors=errors,
     )
 
-    # 2. Top-level permissions verification (exact lowercase key & minimal scopes).
     has_perms, perms_key, perms_val = _ci_lookup(doc, "permissions")
     expected_perms = EXPECTED_PERMISSIONS_PR_GATE if is_pr_gate else EXPECTED_PERMISSIONS_CI
     if not has_perms or not isinstance(perms_val, dict) or not perms_val:
@@ -759,7 +791,6 @@ def validate_workflow_document(
     elif perms_key != "permissions" or perms_val != expected_perms:
         errors.append(f"{filename} has unexpected permissions ({perms_key!r}: {perms_val!r})")
 
-    # 3. Top-level `on` trigger verification.
     has_on, _, on_val = _ci_lookup(doc, "on")
     if not has_on or on_val is None:
         errors.append(f"{filename} missing top-level 'on' trigger configuration")
@@ -781,6 +812,12 @@ def validate_workflow_document(
                 "pr-contributor-gate.yml must trigger exclusively on pull_request_target "
                 "with types [opened, reopened, synchronize]"
             )
+    elif is_release:
+        if on_val != RELEASE_EVENTS:
+            errors.append(f"{filename} must trigger exclusively on v* tag pushes and manual dispatch")
+            if isinstance(on_val, dict):
+                for trig in on_val.keys() - RELEASE_EVENTS.keys():
+                    errors.append(f"{filename} uses disallowed release trigger {trig!r}")
     else:
         if on_val != CI_EVENTS:
             errors.append(f"{filename} must run on pull requests, main pushes and manual dispatch")
@@ -788,16 +825,17 @@ def validate_workflow_document(
                 for trig in on_val.keys() - CI_EVENTS.keys():
                     errors.append(f"{filename} uses disallowed CI trigger {trig!r}")
 
-    # 4. Top-level `defaults` verification (if present).
     has_defaults, _, defaults_val = _ci_lookup(doc, "defaults")
     if has_defaults:
         _check_defaults_run(filename, "top-level", defaults_val, errors)
 
-    # 5. Every-job and every-step validation.
     has_jobs, _, jobs_val = _ci_lookup(doc, "jobs")
     if not has_jobs or not isinstance(jobs_val, dict) or not jobs_val:
         errors.append(f"{filename} defines no jobs")
         return list(dict.fromkeys(errors))
+
+    disallowed_job_keys = RELEASE_DISALLOWED_JOB_KEYS if is_release else DISALLOWED_JOB_KEYS
+    allowed_actions = RELEASE_ACTIONS if is_release else CI_ACTIONS
 
     for job_id, job_obj in jobs_val.items():
         if not isinstance(job_obj, dict):
@@ -808,10 +846,17 @@ def validate_workflow_document(
         if has_job_uses:
             errors.append(f"{filename} job {job_id!r} uses disallowed reusable workflow ({job_uses_val!r})")
 
-        for bad_key in DISALLOWED_JOB_KEYS:
+        for bad_key in disallowed_job_keys:
             has_bad, orig_key, _ = _ci_lookup(job_obj, bad_key)
             if has_bad:
                 errors.append(f"{filename} job {job_id!r} defines disallowed key {orig_key!r}")
+
+        if is_release:
+            has_env, orig_env, env_val = _ci_lookup(job_obj, "environment")
+            if not has_env or orig_env != "environment" or env_val != RELEASE_ENVIRONMENT:
+                errors.append(
+                    f"{filename} job {job_id!r} must specify environment: {RELEASE_ENVIRONMENT!r}"
+                )
 
         has_job_defaults, _, job_defaults_val = _ci_lookup(job_obj, "defaults")
         if has_job_defaults:
@@ -857,13 +902,25 @@ def validate_workflow_document(
                     errors.append(f"{filename} job {job_id!r} step {step_idx} action not 40-hex SHA pinned: {uses_val}")
                 else:
                     action_ref = uses_val.split("@", 1)[0]
-                    if action_ref not in CI_ACTIONS:
+                    if action_ref not in allowed_actions:
                         errors.append(f"{filename} action is outside the public action list")
-                    if action_ref == "actions/upload-artifact" and (
-                        job_id != "preview" or step.get("if") != PREVIEW_CONDITION
-                        or step.get("with") != PREVIEW_UPLOAD
-                    ):
-                        errors.append(f"{filename} unexpected preview upload")
+                    if action_ref == "actions/upload-artifact":
+                        if is_release:
+                            with_val = step.get("with")
+                            retention = with_val.get("retention-days") if isinstance(with_val, dict) else None
+                            if (
+                                not isinstance(with_val, dict)
+                                or with_val.get("if-no-files-found") != "error"
+                                or not isinstance(retention, int)
+                                or isinstance(retention, bool)
+                                or not (1 <= retention <= 7)
+                            ):
+                                errors.append(f"{filename} unexpected release artifact upload")
+                        elif (
+                            job_id != "preview" or step.get("if") != PREVIEW_CONDITION
+                            or step.get("with") != PREVIEW_UPLOAD
+                        ):
+                            errors.append(f"{filename} unexpected preview upload")
                     if "/.github/workflows/" in uses_val.lower() or any(
                         seg in ("", ".", "..") for seg in action_ref.split("/")
                     ):
@@ -913,12 +970,15 @@ def validate_workflow_text(
     allowed_runners: Iterable[str] = ALLOWED_HOSTED_RUNNERS,
     forbidden_tokens: Iterable[str] = FORBIDDEN_WORKFLOW_TOKENS,
 ) -> list[str]:
-    """Run raw-text pre-checks, strict YAML 1.2 AST parse, and AST security validation."""
     errors: list[str] = []
-    forbidden_tuple = tuple(forbidden_tokens)
+    is_release = filename == RELEASE_FILENAME
+    forbidden_tuple = (
+        FORBIDDEN_RELEASE_TOKENS
+        if is_release and forbidden_tokens is FORBIDDEN_WORKFLOW_TOKENS
+        else tuple(forbidden_tokens)
+    )
     lower_text = text.lower()
 
-    # Stage A: raw-text pre-checks (catches forbidden tokens even inside YAML comments).
     for token in forbidden_tuple:
         if token.lower() in lower_text:
             errors.append(f"{filename} contains forbidden token {token!r}")
@@ -929,20 +989,18 @@ def validate_workflow_text(
             if untrusted in lower_text:
                 errors.append(f"{filename} references untrusted pull_request context {untrusted!r}")
 
-    # Stage B: strict whitelist recursive-descent YAML 1.2 AST parse (fail-closed).
     try:
         doc = parse_strict_workflow_yaml(text)
     except WorkflowYamlError as exc:
         errors.append(f"{filename}:{exc.line_no} invalid or unsupported workflow YAML: {exc.message}")
         return list(dict.fromkeys(errors))
 
-    # Stage C: single case-insensitive AST policy validation.
     errors.extend(
         validate_workflow_document(
             filename,
             doc,
             allowed_runners=allowed_runners,
-            forbidden_tokens=forbidden_tuple,
+            forbidden_tokens=forbidden_tokens,
         )
     )
     return list(dict.fromkeys(errors))

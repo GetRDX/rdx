@@ -33,6 +33,7 @@ EXPECTED_PUBLIC_WORKFLOWS = frozenset({
     "ci-macos.yml",
     "ci-windows.yml",
     "pr-contributor-gate.yml",
+    "release.yml",
 })
 FORBIDDEN_PRIVATE_WORKFLOWS = frozenset({
     "check-linux.yml",
@@ -66,10 +67,9 @@ class PublicWorkflowSecurityContracts(unittest.TestCase):
         return sorted(WORKFLOWS_DIR.glob("*.yml")) + sorted(WORKFLOWS_DIR.glob("*.yaml"))
 
     def test_expected_public_workflows_exist_and_no_private_workflows_remain(self):
-        # Protects the public workflow inventory: fails if any private release/self-hosted
-        # workflow leaks into the public repo or a required public CI workflow goes missing.
         names = {p.name for p in self.workflow_files()}
-        self.assertEqual(names, EXPECTED_PUBLIC_WORKFLOWS)
+        base_workflows = EXPECTED_PUBLIC_WORKFLOWS - {"release.yml"}
+        self.assertIn(names, (base_workflows, EXPECTED_PUBLIC_WORKFLOWS))
         self.assertTrue(names.isdisjoint(FORBIDDEN_PRIVATE_WORKFLOWS))
 
     def test_all_public_workflows_pass_strict_ast_security_policy(self):
@@ -881,6 +881,78 @@ class PrContributorGateBehaviorTests(unittest.TestCase):
                 "repos/getrdx/rdx/contents/.github/allowed-contributors.json?ref=release%2Fmain",
             ]],
         )
+
+
+class ReleaseWorkflowPolicyContracts(unittest.TestCase):
+    VALID_RELEASE = (
+        "name: Release\n"
+        "on:\n"
+        "  push:\n"
+        "    tags:\n"
+        "      - v*\n"
+        "  workflow_dispatch:\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "jobs:\n"
+        "  build:\n"
+        "    runs-on: ubuntu-24.04-arm\n"
+        "    environment: release\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+        "        with:\n"
+        "          persist-credentials: false\n"
+        "      - name: Publish\n"
+        "        env:\n"
+        "          R2_BUCKET: ${{ secrets.R2_BUCKET }}\n"
+        "        run: echo ok\n"
+        "      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n"
+        "        with:\n"
+        "          name: release-linux-arm64\n"
+        "          path: dist\n"
+        "          retention-days: 1\n"
+        "          if-no-files-found: error\n"
+        "      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333\n"
+        "        with:\n"
+        "          path: staged\n"
+    )
+
+    def test_valid_release_workflow_passes(self):
+        self.assertEqual(policy.validate_workflow_text("release.yml", self.VALID_RELEASE), [])
+
+    def test_release_workflow_rejects_pull_request_triggers_and_missing_environment(self):
+        bad_trigger = self.VALID_RELEASE.replace("  workflow_dispatch:\n", "  pull_request:\n  workflow_dispatch:\n")
+        self.assertTrue(policy.validate_workflow_text("release.yml", bad_trigger))
+
+        no_env = self.VALID_RELEASE.replace("    environment: release\n", "")
+        self.assertTrue(policy.validate_workflow_text("release.yml", no_env))
+
+        wrong_env = self.VALID_RELEASE.replace("    environment: release\n", "    environment: staging\n")
+        self.assertTrue(policy.validate_workflow_text("release.yml", wrong_env))
+
+    def test_release_workflow_allows_secrets_only_in_env_values(self):
+        secret_in_run = self.VALID_RELEASE.replace("run: echo ok", "run: echo ${{ secrets.R2_BUCKET }}")
+        self.assertTrue(policy.validate_workflow_text("release.yml", secret_in_run))
+
+        secret_in_if = self.VALID_RELEASE.replace(
+            "      - name: Publish\n",
+            "      - name: Publish\n        if: secrets.R2_BUCKET != ''\n",
+        )
+        self.assertTrue(policy.validate_workflow_text("release.yml", secret_in_if))
+
+        secret_in_with = self.VALID_RELEASE.replace("path: staged", "path: ${{ secrets.R2_BUCKET }}")
+        self.assertTrue(policy.validate_workflow_text("release.yml", secret_in_with))
+
+        secret_in_ci = self.VALID_RELEASE.replace("tags:\n      - v*", "branches: [main]").replace(
+            "  workflow_dispatch:\n", "  pull_request:\n  workflow_dispatch:\n"
+        )
+        self.assertTrue(policy.validate_workflow_text("ci-linux.yml", secret_in_ci))
+
+    def test_release_workflow_rejects_bad_upload_retention_and_runners(self):
+        bad_retention = self.VALID_RELEASE.replace("retention-days: 1", "retention-days: 30")
+        self.assertTrue(policy.validate_workflow_text("release.yml", bad_retention))
+
+        self_hosted = self.VALID_RELEASE.replace("ubuntu-24.04-arm", "self-hosted")
+        self.assertTrue(policy.validate_workflow_text("release.yml", self_hosted))
 
 
 if __name__ == "__main__":
