@@ -78,9 +78,11 @@ pub(crate) trait PeerlessHost {
     /// The wake every producer of the host's state signals from here on.
     fn attach_direct_wake(&self, wake: SenderWake);
 
-    /// The session's sound, for its Direct audio lane.
     #[cfg(feature = "direct-audio")]
     fn audio_feed(&self) -> Arc<AudioFeed>;
+
+    #[cfg(feature = "direct-audio")]
+    fn ensure_sound_capture(&self) {}
 
     /// Whether this session is being stopped.
     fn is_stopping(&self) -> bool;
@@ -454,14 +456,20 @@ pub(crate) async fn run<H: PeerlessHost>(
             }
         }
     }
-    // The sound lane starts before the policy, which then follows the session's sound.
     #[cfg(feature = "direct-audio")]
     if session.transport() == rdx_session::Transport::Direct
         && session.features().contains(rdx_session::FEATURE_AUDIO)
-        && sound.is_some()
     {
-        let feed = shared.audio_feed();
-        direct.enable_audio(|sink| crate::direct_audio::AudioLane::start(sink, feed));
+        if let Some(sound_session) = &sound {
+            let initial_sharing = sound_session.now().shares;
+            if initial_sharing {
+                shared.ensure_sound_capture();
+            }
+            let feed = shared.audio_feed();
+            direct.enable_audio(initial_sharing, |sink| {
+                crate::direct_audio::AudioLane::start(sink, feed, initial_sharing)
+            });
+        }
     }
     if session.features().contains(rdx_session::FEATURE_QUALITY) {
         direct.enable_quality();
@@ -1147,6 +1155,10 @@ impl<H: PeerlessHost> Loop<'_, H> {
             }
             if !is_said {
                 log_note("direct media: sound stopped before AUDIO_STATE could say so");
+            }
+            #[cfg(feature = "direct-audio")]
+            if now.shares {
+                self.shared.ensure_sound_capture();
             }
             self.direct.set_sharing(now.shares);
         }
@@ -3852,7 +3864,9 @@ pub(crate) mod tests {
             let shared = Arc::new(Shared::default());
             let (mut direct, _capture) = running_direct();
             let feed = shared.audio_feed();
-            direct.enable_audio(|sink| crate::direct_audio::AudioLane::start(sink, feed));
+            direct.enable_audio(true, |sink| {
+                crate::direct_audio::AudioLane::start(sink, feed, true)
+            });
             let routes = routes(false);
             let mut state = loop_of(&mut session, &shared, &routes, direct);
             let point = |state: &mut Loop<Shared>, point| {
@@ -3998,7 +4012,9 @@ pub(crate) mod tests {
             let shared = Arc::new(Shared::default());
             let (mut direct, _capture) = running_direct();
             let feed = shared.audio_feed();
-            direct.enable_audio(|sink| crate::direct_audio::AudioLane::start(sink, feed));
+            direct.enable_audio(true, |sink| {
+                crate::direct_audio::AudioLane::start(sink, feed, true)
+            });
             let routes = routes(false);
             let sharing = SoundSharing::new();
             sharing.set_shares(true);
@@ -4055,7 +4071,9 @@ pub(crate) mod tests {
             let shared = Arc::new(Shared::default());
             let (mut direct, _capture) = running_direct();
             let feed = shared.audio_feed();
-            direct.enable_audio(|sink| crate::direct_audio::AudioLane::start(sink, feed));
+            direct.enable_audio(true, |sink| {
+                crate::direct_audio::AudioLane::start(sink, feed, true)
+            });
             let routes = routes(false);
             let sharing = SoundSharing::new();
             sharing.set_shares(true);

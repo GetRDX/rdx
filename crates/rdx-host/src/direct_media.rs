@@ -964,13 +964,15 @@ impl DirectSession {
     #[cfg(feature = "direct-audio")]
     pub fn enable_audio<L: SoundLane + Send + 'static>(
         &mut self,
+        is_sharing: bool,
         start: impl FnOnce(rdx_direct_media::host::AudioSink) -> std::io::Result<L>,
     ) {
+        self.is_sharing = is_sharing;
         self.controller.enable_audio();
         match start(self.controller.audio_sink()) {
             Ok(lane) => {
                 self.audio = Some(Box::new(lane));
-                self.controller.set_audio(true);
+                self.controller.set_audio(self.has_sound());
             }
             Err(_) => log_note("direct media: the sound lane did not start; no sound is sent"),
         }
@@ -1806,7 +1808,7 @@ pub(crate) mod tests {
         assert_eq!(session.audio_state(), None);
         let lane = RecordedLane::default();
         let started = lane.clone();
-        session.enable_audio(move |_sink| Ok(started));
+        session.enable_audio(true, move |_sink| Ok(started));
         assert_eq!(session.audio_state(), Some(HostAudioState::Sending));
         let said = [
             (SoundPoint::Reduced, HostAudioState::Sending),
@@ -1825,7 +1827,9 @@ pub(crate) mod tests {
         );
 
         let (_encoder, mut silent) = fake_session();
-        silent.enable_audio(|_sink| Err::<RecordedLane, _>(std::io::Error::other("no thread")));
+        silent.enable_audio(true, |_sink| {
+            Err::<RecordedLane, _>(std::io::Error::other("no thread"))
+        });
         executed(&mut silent, vec![point(SoundPoint::Paused)]);
         assert_eq!(silent.audio_state(), None);
         assert_eq!(silent.finish(0).audio, None);
@@ -1843,7 +1847,7 @@ pub(crate) mod tests {
         let (_encoder, mut session) = fake_session();
         let lane = RecordedLane::default();
         let started = lane.clone();
-        session.enable_audio(move |_sink| Ok(started));
+        session.enable_audio(true, move |_sink| Ok(started));
         executed(
             &mut session,
             vec![HostAction::SetAudioPoint(SoundPoint::Paused)],
@@ -2408,5 +2412,73 @@ pub(crate) mod tests {
             60,
             "an unknown rate hints the standard rate"
         );
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "direct-audio",
+    any(
+        all(target_os = "macos", feature = "public-session"),
+        all(target_os = "windows", feature = "windows-owned-session"),
+        all(target_os = "linux", feature = "linux-direct-session")
+    )
+))]
+mod sound_opt_in_tests {
+    use super::*;
+
+    struct SimpleLane(Arc<Mutex<Vec<String>>>);
+
+    impl SoundLane for SimpleLane {
+        fn set_point(&self, point: SoundPoint) {
+            self.0.lock().unwrap().push(format!("point {point:?}"));
+        }
+
+        fn set_sharing(&self, is_sharing: bool) {
+            self.0.lock().unwrap().push(format!("sharing {is_sharing}"));
+        }
+
+        fn is_quiet(&self) -> bool {
+            true
+        }
+
+        fn has_ended(&self) -> bool {
+            false
+        }
+
+        fn stop(&mut self) -> AudioReport {
+            self.0.lock().unwrap().push("stop".to_owned());
+            AudioReport::default()
+        }
+    }
+
+    #[test]
+    fn a_sound_lane_started_off_reports_off_and_opts_in_mid_session() {
+        let config = HostConfig {
+            enabled: true,
+            preferred_port: 0,
+            ephemeral_fallback: true,
+            wake: Arc::new(|| {}),
+            admission: Arc::new(|| {}),
+            input: None,
+            encoders: rdx_direct_media::CodecSet::H264_ONLY,
+        };
+        let controller = HostController::new_for(DmVersion::V2, config).unwrap();
+        let capture = Arc::new(DirectCapture::default());
+        let mut session = DirectSession::new(controller, capture, None, None);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let lane_asked = Arc::clone(&asked);
+        session.enable_audio(false, move |_sink| Ok(SimpleLane(lane_asked)));
+        assert!(!session.is_sharing());
+        assert_eq!(session.audio_state(), Some(HostAudioState::Off));
+        assert!(session.is_sound_quiet());
+        session.set_sharing(true);
+        assert!(session.is_sharing());
+        assert_eq!(session.audio_state(), Some(HostAudioState::Sending));
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            ["point Full", "sharing true"]
+        );
+        let _ = session.finish(0);
     }
 }

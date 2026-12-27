@@ -237,10 +237,6 @@ async fn serve(
     let capture = Arc::new(DirectCapture::default());
     let shared = Shared::new(desktop, session.features(), &capture, mic_active);
     shared.desktop.channel_changed(true);
-    #[cfg(feature = "direct-audio")]
-    let sound_capture = sound
-        .as_ref()
-        .map(|_| crate::direct_sound::SessionSound::start(&shared.audio));
     let pump = Pump::spawn(&shared);
     let wake = SenderWake::default();
     let started = pump
@@ -249,8 +245,6 @@ async fn serve(
         .and_then(|_| start_direct(&shared, &capture, &session, wake.clone()));
     let ended = match started {
         Some(direct) => {
-            // A session let in over Tailscale is offered its tailnet entries alone while the
-            // host keeps media inside Tailscale (§23.5, `media_route`).
             let offer = routes.open(session.lan_approval().is_some());
             let watcher = tokio::spawn(stop_on(stop, Arc::clone(&shared)));
             let settings = Settings { offer, sound, mic };
@@ -275,11 +269,9 @@ async fn serve(
         Ok(pump) => join_pump(pump).await,
         Err(_) => true,
     };
-    // Input stopped with the pump; the desktop's link retires, releasing what it held.
     shared.desktop.channel_changed(false);
-    // After the loop, which stopped the session's sound lane.
     #[cfg(feature = "direct-audio")]
-    if let Some(sound_capture) = sound_capture {
+    if let Some(sound_capture) = shared.take_sound_capture() {
         sound_capture.stop().await;
     }
     let is_clipboard_clean = ended.as_ref().is_none_or(|ended| ended.cleanup_confirmed);
@@ -401,10 +393,10 @@ struct Shared {
     /// The cursor relay; the pump samples it and the loop asks it for messages, each only
     /// briefly, and the loop never waits for it.
     cursor: Mutex<HostCursor>,
-    /// The session's sound, from capture to its Direct audio lane.
     #[cfg(feature = "direct-audio")]
     audio: Arc<crate::audio_feed::AudioFeed>,
-    /// Live remote-microphone indicator shared with the host viewing notice.
+    #[cfg(feature = "direct-audio")]
+    sound_capture: Mutex<Option<crate::direct_sound::SessionSound>>,
     mic_active: Arc<AtomicBool>,
 }
 
@@ -441,8 +433,18 @@ impl Shared {
             cursor: Mutex::new(HostCursor::default()),
             #[cfg(feature = "direct-audio")]
             audio: Arc::default(),
+            #[cfg(feature = "direct-audio")]
+            sound_capture: Mutex::new(None),
             mic_active,
         })
+    }
+
+    #[cfg(feature = "direct-audio")]
+    fn take_sound_capture(&self) -> Option<crate::direct_sound::SessionSound> {
+        self.sound_capture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     fn wake_loop(&self) {
@@ -451,7 +453,6 @@ impl Shared {
         }
     }
 
-    /// Ends the session from the host's side: the loop begins its shutdown, the pump ends.
     fn stop(&self) {
         self.stopping.store(true, Ordering::Release);
         self.mic_active.store(false, Ordering::Release);
@@ -459,7 +460,6 @@ impl Shared {
         self.wake_loop();
     }
 
-    /// The desktop failed under the session, which ends with `stage`.
     fn fail(&self, stage: &'static str) {
         let _ = self.fault.set(stage);
         self.stop();
@@ -478,6 +478,20 @@ impl PeerlessHost for Shared {
     #[cfg(feature = "direct-audio")]
     fn audio_feed(&self) -> Arc<crate::audio_feed::AudioFeed> {
         Arc::clone(&self.audio)
+    }
+
+    #[cfg(feature = "direct-audio")]
+    fn ensure_sound_capture(&self) {
+        if self.is_stopping() {
+            return;
+        }
+        let mut capture = self
+            .sound_capture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if capture.is_none() {
+            *capture = Some(crate::direct_sound::SessionSound::start(&self.audio));
+        }
     }
 
     fn is_stopping(&self) -> bool {
@@ -1567,6 +1581,283 @@ mod tests {
                 answered(store, &desktop_service(false, None, false, false)).await;
             assert!(matches!(host_end, Err(SessionError::DirectUnavailable)));
             assert!(matches!(viewer_end, Err(SessionError::DirectUnavailable)));
+        });
+    }
+
+    #[cfg(feature = "direct-audio")]
+    #[test]
+    fn a_session_started_with_sound_and_mic_off_opts_in_mid_session() {
+        use crate::audio_setting::Sharing as SoundSharing;
+        use crate::direct_session::{self, Limits, PeerlessHost, Settings};
+        use crate::mic_setting::Allowing as MicAllowing;
+        use crate::virtual_mic::{
+            MicRenderSource, VirtualMicAvailability, VirtualMicBackend, VirtualMicError,
+            VirtualMicHandle, VirtualMicKind, VirtualMicProbe, VirtualMicTelemetry,
+        };
+        use rdx_direct_media::{
+            host::{HostConfig, HostController},
+            DmVersion,
+        };
+        use rdx_input::audio::{decode_state, HostAudioState};
+        use rdx_input::mic::{decode_state as decode_mic_state, MicHostState};
+        use rdx_session::{
+            access::{HostAudio, HostMic},
+            Signal, FEATURE_MICROPHONE,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        struct ReadyMicHandle;
+        impl VirtualMicHandle for ReadyMicHandle {
+            fn set_active(&self, _active: bool) -> std::result::Result<(), VirtualMicError> {
+                Ok(())
+            }
+            fn sink_telemetry(&self) -> VirtualMicTelemetry {
+                VirtualMicTelemetry::default()
+            }
+            fn close(self: Box<Self>) {}
+        }
+
+        struct ReadyMicBackend;
+        impl VirtualMicBackend for ReadyMicBackend {
+            fn probe(&self) -> VirtualMicProbe {
+                VirtualMicProbe {
+                    availability: VirtualMicAvailability::Ready,
+                    kind: VirtualMicKind::PipeWire,
+                    driver_version: Some("0.3.0".into()),
+                }
+            }
+            fn open(
+                &self,
+                _source: MicRenderSource,
+            ) -> std::result::Result<Box<dyn VirtualMicHandle>, VirtualMicError> {
+                Ok(Box::new(ReadyMicHandle))
+            }
+        }
+
+        struct MidSessionHost {
+            stopping: AtomicBool,
+            audio: Arc<crate::audio_feed::AudioFeed>,
+            sound_starts: AtomicUsize,
+            wake: OnceLock<SenderWake>,
+        }
+
+        impl MidSessionHost {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    stopping: AtomicBool::new(false),
+                    audio: Arc::default(),
+                    sound_starts: AtomicUsize::new(0),
+                    wake: OnceLock::new(),
+                })
+            }
+
+            fn stop(&self) {
+                self.stopping.store(true, Ordering::Release);
+                if let Some(wake) = self.wake.get() {
+                    wake.wake();
+                }
+            }
+        }
+
+        impl PeerlessHost for MidSessionHost {
+            fn attach_direct_wake(&self, wake: SenderWake) {
+                let _ = self.wake.set(wake);
+            }
+
+            fn audio_feed(&self) -> Arc<crate::audio_feed::AudioFeed> {
+                Arc::clone(&self.audio)
+            }
+
+            fn ensure_sound_capture(&self) {
+                self.sound_starts.fetch_add(1, Ordering::AcqRel);
+            }
+
+            fn is_stopping(&self) -> bool {
+                self.stopping.load(Ordering::Acquire)
+            }
+
+            fn is_host_stopping(&self) -> bool {
+                false
+            }
+
+            fn take_quality_capture(&self) -> Option<rdx_direct_media::host::Capture> {
+                None
+            }
+
+            fn sampling_fps(&self) -> u32 {
+                60
+            }
+
+            fn set_quality_scale(&self, _long_edge_permille: u16) {}
+            fn direct_attempt_started(&self) {}
+            fn direct_attempt_ended(&self) {}
+
+            fn take_direct_grant(&self) -> Option<[u8; 24]> {
+                None
+            }
+
+            fn direct_cursor(
+                &self,
+                _mode: Option<&[u8]>,
+            ) -> std::result::Result<Option<direct_session::CursorPoll>, &'static str> {
+                Ok(None)
+            }
+
+            fn receive_direct_control(
+                &self,
+                _message: &[u8],
+            ) -> std::result::Result<(), &'static str> {
+                Ok(())
+            }
+
+            fn virtual_mic_backend(&self) -> Arc<dyn VirtualMicBackend> {
+                Arc::new(ReadyMicBackend)
+            }
+        }
+
+        with_store(|store| async move {
+            let service = desktop_service(true, None, true, true);
+            let asked = DesktopRequest {
+                transport: Transport::Direct,
+                features: Features::new(vec![
+                    FEATURE_INPUT.to_owned(),
+                    FEATURE_AUDIO.to_owned(),
+                    FEATURE_MICROPHONE.to_owned(),
+                ])
+                .unwrap(),
+            };
+            let viewer_store = store.with_extension("viewer");
+            create_private(&viewer_store);
+            let host_lan = ExperimentalLanHost::open(store, DEVELOPMENT, soon())
+                .await
+                .unwrap();
+            let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let route = socket.local_addr().unwrap();
+            let code = PairingCode::generate().unwrap();
+            let typed = PairingCode::parse(&code.expose(|c| *c)).unwrap();
+            host_lan.open_invitation(code).await.unwrap();
+            let viewer_lan = ExperimentalLanHelper::open(viewer_store, DEVELOPMENT, soon())
+                .await
+                .unwrap();
+            let joining = async {
+                let paired = viewer_lan.pair(route, typed, soon()).await.unwrap();
+                viewer_lan
+                    .connect_desktop_with(
+                        paired.handle(),
+                        route,
+                        None,
+                        &Sharing::Unavailable,
+                        asked,
+                        soon(),
+                    )
+                    .await
+                    .unwrap()
+            };
+            let letting_in = async {
+                let instance: HostInstance = "a".repeat(64).parse().unwrap();
+                loop {
+                    let (connection, _) = socket.accept().await.unwrap();
+                    let ingress = host_lan.ingress(connection, &instance, soon()).await;
+                    if let Ok(LanIngress::AuthenticatedIntent(AuthenticatedIntent::Desktop(
+                        request,
+                    ))) = ingress
+                    {
+                        break request.desktop(&service).await.unwrap();
+                    }
+                }
+            };
+            let (mut host_end, mut viewer_end) = tokio::join!(letting_in, joining);
+            assert!(host_end.features().contains(FEATURE_AUDIO));
+            assert!(host_end.features().contains(FEATURE_MICROPHONE));
+
+            let shared = MidSessionHost::new();
+            let wake = SenderWake::default();
+            let controller_wake = wake.clone();
+            let config = HostConfig {
+                enabled: true,
+                preferred_port: 0,
+                ephemeral_fallback: true,
+                wake: Arc::new(move || controller_wake.wake()),
+                admission: Arc::new(|| {}),
+                input: None,
+                encoders: rdx_direct_media::CodecSet::H264_ONLY,
+            };
+            let mut controller = HostController::new_for(DmVersion::V2, config).unwrap();
+            controller.set_allow_loopback(true);
+            let binding = host_end.direct_binding().unwrap();
+            controller.set_binding(*binding.as_bytes()).unwrap();
+            let capture = Arc::new(DirectCapture::default());
+            let direct = DirectSession::new(controller, capture, None, None);
+
+            let sharing = SoundSharing::new();
+            let mic_allowing = MicAllowing::new();
+            let routes = Routes::new();
+            let settings = Settings {
+                offer: routes.open(true),
+                sound: Some(sharing.open()),
+                mic: Some(mic_allowing.open()),
+            };
+            let run_shared = Arc::clone(&shared);
+            let runner = tokio::task::spawn_local(async move {
+                let ended = direct_session::run(
+                    &mut host_end,
+                    &run_shared,
+                    settings,
+                    direct,
+                    HostClipboard::new(),
+                    wake,
+                    Limits::from_now(),
+                )
+                .await;
+                let _ = host_end.close().await;
+                ended
+            });
+
+            let mut audio_states = Vec::new();
+            let mut mic_states = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while audio_states.is_empty() || mic_states.is_empty() {
+                assert!(tokio::time::Instant::now() < deadline);
+                if let Some(Signal::Control { message }) =
+                    viewer_end.receive(Duration::from_millis(20)).await.unwrap()
+                {
+                    if let Ok(state) = decode_state(&message) {
+                        audio_states.push(state);
+                    } else if let Ok(state) = decode_mic_state(&message) {
+                        mic_states.push(state.state);
+                    }
+                }
+            }
+            assert_eq!(audio_states, [HostAudioState::Off]);
+            assert_eq!(mic_states, [MicHostState::HostOff]);
+            assert_eq!(shared.sound_starts.load(Ordering::Acquire), 0);
+            assert_eq!(sharing.word(), HostAudio::Off);
+            assert_eq!(mic_allowing.word(), HostMic::Off);
+
+            sharing.set_shares(true);
+            mic_allowing.set_allows(true);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while audio_states.len() < 2 || mic_states.len() < 2 {
+                assert!(tokio::time::Instant::now() < deadline);
+                if let Some(Signal::Control { message }) =
+                    viewer_end.receive(Duration::from_millis(20)).await.unwrap()
+                {
+                    if let Ok(state) = decode_state(&message) {
+                        audio_states.push(state);
+                    } else if let Ok(state) = decode_mic_state(&message) {
+                        mic_states.push(state.state);
+                    }
+                }
+            }
+            assert_eq!(audio_states, [HostAudioState::Off, HostAudioState::Sending]);
+            assert_eq!(mic_states, [MicHostState::HostOff, MicHostState::Ready]);
+            assert_eq!(shared.sound_starts.load(Ordering::Acquire), 1);
+
+            shared.stop();
+            let _ = viewer_end.close().await;
+            let _ = runner.await.unwrap();
         });
     }
 }

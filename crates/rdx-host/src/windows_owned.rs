@@ -820,11 +820,11 @@ impl HostRuntime {
         // Opened before the answer, so that the host does not say `off`
         // while a session it answered `audio` has not gone by that.
         let sound = self.direct.sound.as_ref().map(|sound| sound.sharing.open());
-        let shares = sound.as_ref().is_some_and(|sound| sound.now().shares);
+        let has_sound = sound.is_some();
         let service = windows_direct::desktop_service(
             serves_direct,
             self.direct.identity.as_ref(),
-            shares,
+            has_sound,
             false,
         );
         let session = tokio::select! {
