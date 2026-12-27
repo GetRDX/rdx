@@ -231,20 +231,21 @@ Always use isolated temporary directories (`mktemp -d`), `RDX_STATE_DIR` (`.env.
 
 ## 9. Public CI/CD Requirements
 
-Five workflows under `.github/workflows/` are enforced by `scripts/public_workflow_policy.py` and `scripts/test_public_workflows.py`:
+Six workflows under `.github/workflows/` are enforced by `scripts/public_workflow_policy.py` and `scripts/test_public_workflows.py`:
 
 1. **`pr-contributor-gate.yml`** (`pull_request_target`): Separate fail-closed allowlist check against default-branch `.github/allowed-contributors.json`.
 2. **`check.yml`** (`ubuntu-latest`): 6 required checks — `Compute base commit`, `Privacy scan`, `License and repository metadata`, `Python and Node tests`, `Release dependencies`, `Guest WebAssembly and relay`.
 3. **`ci-linux.yml`** (`ubuntu-latest`): 2 required checks — `Linux (ubuntu-latest)`, `CLI preview (ubuntu-latest)`.
 4. **`ci-macos.yml`** (`macos-15`): 4 required checks — `macOS (macos-15)`, `macOS desktop bundle`, `Development and release features`, `CLI preview (macos-15)`.
 5. **`ci-windows.yml`** (`windows-latest`): 3 required checks — `Windows (windows-latest)`, `Windows interface and package`, `CLI preview (windows-latest)`.
+6. **`release.yml`** (`push.tags: ['v*']`, `workflow_dispatch`): Protected-tag multi-platform desktop release workflow (`macos-arm64`, `windows-x64`, `linux-x64`, `linux-arm64`) gated by the `release` GitHub Environment, signing manifests with `rdx-update-sign` and uploading immutable versioned artifacts + `latest.json` to Cloudflare R2 (`scripts/release/`).
 
 ### Mandatory Invariants and Prohibitions
 
 - Preserve all **15 required checks** on protected `main`, protected release tags (`v*`), and the separate contributor gate.
-- Use only standard GitHub-hosted runners (`ubuntu-latest`, `macos-15`, `windows-latest`), least-privilege permissions (`contents: read` for CI; `contents: read` + `pull-requests: write` only for `pr-contributor-gate.yml`), full 40-char commit SHA pinning, and the approved action allowlist (`actions/checkout`, `actions/setup-node`, `actions/setup-python`, `actions/upload-artifact`, `Swatinem/rust-cache`).
-- Keep public workflows credential-free (no `secrets.*`) and restrict 1-day unsigned CLI preview uploads to pushes on protected `main`.
-- **Prohibited:** Self-hosted runners, paid/larger runners without maintainer authorization, production signing or deployment credentials, private infrastructure dependencies, executing untrusted PR code in `pull_request_target`, or bypassing required checks.
+- Use only standard GitHub-hosted runners (`ubuntu-latest`, `macos-15`, `windows-latest`, plus `ubuntu-24.04-arm` in `release.yml`), least-privilege permissions (`contents: read` for CI and `release.yml`; `contents: read` + `pull-requests: write` only for `pr-contributor-gate.yml`), full 40-char commit SHA pinning, and the approved action allowlist (`actions/checkout`, `actions/setup-node`, `actions/setup-python`, `actions/upload-artifact`, `Swatinem/rust-cache`, plus `actions/download-artifact` in `release.yml`).
+- Keep the 5 CI/PR workflows strictly credential-free (no `secrets.*`, no `environment`) and restrict 1-day unsigned CLI preview uploads to pushes on protected `main`. In `release.yml`, every job must require `environment: release`, triggers must never include `pull_request` or `pull_request_target`, and `secrets.*` may only appear inside `env:` mappings (never interpolated in `run:`, `with:`, or `if:`).
+- **Prohibited:** Self-hosted runners, paid/larger runners without maintainer authorization, secrets in CI/PR workflows, private infrastructure dependencies in source, executing untrusted PR code in `pull_request_target`, or bypassing required checks.
 - **Investigating failures:** Inspect logs for the exact PR head SHA, separate transient runner flakes from code/policy regressions, reproduce locally when possible, and confirm all 15 checks pass on the final commit SHA.
 
 ---
