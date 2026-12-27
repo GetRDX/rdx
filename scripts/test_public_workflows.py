@@ -68,8 +68,7 @@ class PublicWorkflowSecurityContracts(unittest.TestCase):
 
     def test_expected_public_workflows_exist_and_no_private_workflows_remain(self):
         names = {p.name for p in self.workflow_files()}
-        base_workflows = EXPECTED_PUBLIC_WORKFLOWS - {"release.yml"}
-        self.assertIn(names, (base_workflows, EXPECTED_PUBLIC_WORKFLOWS))
+        self.assertEqual(names, EXPECTED_PUBLIC_WORKFLOWS)
         self.assertTrue(names.isdisjoint(FORBIDDEN_PRIVATE_WORKFLOWS))
 
     def test_all_public_workflows_pass_strict_ast_security_policy(self):
