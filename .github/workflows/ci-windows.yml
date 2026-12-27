@@ -25,8 +25,40 @@ env:
 # Branch protection requires the check names `Windows (windows-latest)` and `Windows interface and package`. Each is a gate
 # over parallel parts; add a new part to its gate's `needs`, or a failure in it would not block a merge.
 jobs:
+  scope:
+    name: Compute Windows CI scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+      preview: ${{ steps.check.outputs.preview }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - id: check
+        name: Determine whether Windows CI is affected
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          scope_script="$RUNNER_TEMP/ci_scope.py"
+          if git cat-file -e origin/main:scripts/ci_scope.py 2>/dev/null; then
+            git show origin/main:scripts/ci_scope.py > "$scope_script"
+          else
+            cp scripts/ci_scope.py "$scope_script"
+          fi
+          PYTHONDONTWRITEBYTECODE=1 python3 -I "$scope_script" --platform windows --event "$EVENT_NAME"
+
   native:
     name: Windows lint and native crates
+    needs: scope
+    if: ${{ needs.scope.outputs.run == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 40
     env:
@@ -82,6 +114,8 @@ jobs:
 
   core:
     name: Windows core tests
+    needs: scope
+    if: ${{ needs.scope.outputs.run == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 40
     env:
@@ -117,6 +151,8 @@ jobs:
 
   media:
     name: Windows media and guest link tests
+    needs: scope
+    if: ${{ needs.scope.outputs.run == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 40
     env:
@@ -149,21 +185,27 @@ jobs:
 
   windows:
     name: Windows (windows-latest)
-    needs: [native, core, media]
+    needs: [scope, native, core, media]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
+      SCOPE_RESULT: ${{ needs.scope.result }}
+      RUN_NEEDED: ${{ needs.scope.outputs.run }}
       RESULTS: ${{ join(needs.*.result, ' ') }}
     steps:
       - name: Require every part to succeed
         run: |
           set -euo pipefail
-          echo "$RESULTS"
+          echo "scope=$SCOPE_RESULT run=$RUN_NEEDED results=$RESULTS"
+          [[ "$SCOPE_RESULT" == success ]]
+          if [[ "$RUN_NEEDED" == false ]]; then exit 0; fi
           for result in $RESULTS; do [[ "$result" == success ]]; done
 
   interface-lint:
     name: Windows interface lint
+    needs: scope
+    if: ${{ needs.scope.outputs.run == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 40
     env:
@@ -199,6 +241,8 @@ jobs:
 
   interface-test:
     name: Windows interface tests
+    needs: scope
+    if: ${{ needs.scope.outputs.run == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 40
     env:
@@ -236,6 +280,8 @@ jobs:
 
   interface-package:
     name: Windows interface package
+    needs: scope
+    if: ${{ needs.scope.outputs.run == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 40
     env:
@@ -278,21 +324,27 @@ jobs:
 
   interface:
     name: Windows interface and package
-    needs: [interface-lint, interface-test, interface-package]
+    needs: [scope, interface-lint, interface-test, interface-package]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
+      SCOPE_RESULT: ${{ needs.scope.result }}
+      RUN_NEEDED: ${{ needs.scope.outputs.run }}
       RESULTS: ${{ join(needs.*.result, ' ') }}
     steps:
       - name: Require every part to succeed
         run: |
           set -euo pipefail
-          echo "$RESULTS"
+          echo "scope=$SCOPE_RESULT run=$RUN_NEEDED results=$RESULTS"
+          [[ "$SCOPE_RESULT" == success ]]
+          if [[ "$RUN_NEEDED" == false ]]; then exit 0; fi
           for result in $RESULTS; do [[ "$result" == success ]]; done
 
   preview:
     name: CLI preview (windows-latest)
+    needs: scope
+    if: ${{ needs.scope.outputs.preview == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 75
     env:
@@ -306,6 +358,10 @@ jobs:
           python-version: '3.12'
       - name: Use stable Rust
         run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: ci-windows-preview
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build and smoke-test the development CLI
         shell: bash
         run: python scripts/ci_preview.py --output "$RUNNER_TEMP/rdx-ci-preview"

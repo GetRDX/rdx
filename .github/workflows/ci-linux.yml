@@ -23,8 +23,40 @@ env:
   RDX_DM_SEED: '20261102'
 
 jobs:
-  linux:
-    name: Linux (ubuntu-latest)
+  scope:
+    name: Compute Linux CI scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+      preview: ${{ steps.check.outputs.preview }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - id: check
+        name: Determine whether Linux CI is affected
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          scope_script="$RUNNER_TEMP/ci_scope.py"
+          if git cat-file -e origin/main:scripts/ci_scope.py 2>/dev/null; then
+            git show origin/main:scripts/ci_scope.py > "$scope_script"
+          else
+            cp scripts/ci_scope.py "$scope_script"
+          fi
+          PYTHONDONTWRITEBYTECODE=1 python3 -I "$scope_script" --platform linux --event "$EVENT_NAME"
+
+  linux-build:
+    name: Linux build and test
+    needs: scope
+    if: ${{ needs.scope.outputs.run == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -103,11 +135,6 @@ jobs:
             echo "::error::Unexpected openh264 offsets.c header: $header"
             exit 1
           fi
-      - name: Check workspace and Linux direct host
-        run: |
-          set -euo pipefail
-          cargo check --locked --workspace --all-targets
-          cargo check --locked -p rdx-host --features linux-direct-session,direct-audio --all-targets
       - name: Clippy workspace and Linux direct host
         run: |
           set -euo pipefail
@@ -159,8 +186,29 @@ jobs:
           scripts/check_linux_codecs.sh
           git diff --exit-code HEAD -- Cargo.lock apps/interface/Cargo.lock
 
+  linux:
+    name: Linux (ubuntu-latest)
+    needs: [scope, linux-build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SCOPE_RESULT: ${{ needs.scope.result }}
+      RUN_NEEDED: ${{ needs.scope.outputs.run }}
+      BUILD_RESULT: ${{ needs.linux-build.result }}
+    steps:
+      - name: Require Linux checks to succeed
+        run: |
+          set -euo pipefail
+          echo "scope=$SCOPE_RESULT run=$RUN_NEEDED linux_build=$BUILD_RESULT"
+          [[ "$SCOPE_RESULT" == success ]]
+          if [[ "$RUN_NEEDED" == false ]]; then exit 0; fi
+          [[ "$BUILD_RESULT" == success ]]
+
   preview:
     name: CLI preview (ubuntu-latest)
+    needs: scope
+    if: ${{ needs.scope.outputs.preview == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
@@ -179,6 +227,12 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake pkg-config libssl-dev libdbus-1-dev libx11-dev libxtst-dev libxrandr-dev libxfixes-dev libxi-dev
+      - name: Give the vendored crates a fixed file time
+        run: find vendor -exec touch -h -t 202001010000 {} +
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: ci-linux-preview-${{ hashFiles('vendor/**') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build and smoke-test the development CLI
         shell: bash
         run: python scripts/ci_preview.py --output "$RUNNER_TEMP/rdx-ci-preview"

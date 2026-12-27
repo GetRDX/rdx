@@ -115,9 +115,8 @@ jobs:
           from public_workflow_policy import validate_workflow_text
 
           paths = list(Path(".github/workflows").iterdir())
-          base_names = {"check.yml", "ci-linux.yml", "ci-macos.yml", "ci-windows.yml", "pr-contributor-gate.yml"}
-          found_names = {path.name for path in paths}
-          if found_names not in (base_names, base_names | {"release.yml"}):
+          names = {"check.yml", "ci-linux.yml", "ci-macos.yml", "ci-windows.yml", "pr-contributor-gate.yml", "release.yml"}
+          if {path.name for path in paths} != names:
               raise SystemExit("Unexpected workflow inventory.")
           for path in paths:
               if path.is_symlink() or not path.is_file() or validate_workflow_text(path.name, path.read_text()):
