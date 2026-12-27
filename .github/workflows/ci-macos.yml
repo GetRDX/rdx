@@ -104,12 +104,14 @@ jobs:
           cargo fmt --all --check
           cargo fmt --all --check --manifest-path apps/interface/Cargo.toml
           cargo clippy --locked --no-deps --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace -- --skip automatic_bandwidth_respects_caps_and_remeasures_after_they_are_lifted
-      - name: Run synthetic automatic bandwidth regression
+          cargo test --locked --workspace -- --skip automatic_bandwidth_respects_caps_and_remeasures_after_they_are_lifted --skip video_grants_and_audio_from_three_threads_never_share_a_packet_number --skip audio_beside_busy_video_is_not_refused_as_if_the_socket_were_full
+      - name: Run synthetic automatic bandwidth and audio throughput regressions
         run: |
           set -euo pipefail
-          cargo test --locked -p rdx-guest-link --test pipe -- automatic_bandwidth_respects_caps_and_remeasures_after_they_are_lifted --exact | tee "$RUNNER_TEMP/bandwidth.log"
+          cargo test --locked -p rdx-guest-link --test pipe -- automatic_bandwidth_respects_caps_and_remeasures_after_they_are_lifted --exact --test-threads=1 | tee "$RUNNER_TEMP/bandwidth.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/bandwidth.log"
+          cargo test --locked -p rdx-direct-media --test audio -- video_grants_and_audio_from_three_threads_never_share_a_packet_number audio_beside_busy_video_is_not_refused_as_if_the_socket_were_full --test-threads=1 | tee "$RUNNER_TEMP/direct-audio.log"
+          grep -F 'test result: ok. 2 passed' "$RUNNER_TEMP/direct-audio.log"
       - name: Test direct media under simulated link conditions
         run: |
           set -euo pipefail
