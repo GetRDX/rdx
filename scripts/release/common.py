@@ -106,7 +106,10 @@ def build_remap_env(root=ROOT, base_env=None, *, extra_rustflags=(), msvc_trim=F
         "RDX_RELEASE_RELAY",
         "RDX_UPDATE_BASE_URL",
     ):
-        if not env.get(key, "").strip():
+        trimmed = env.get(key, "").strip()
+        if trimmed:
+            env[key] = trimmed
+        else:
             env.pop(key, None)
     for key in list(env):
         if key.startswith("CARGO_TARGET_") and key.endswith("_RUSTFLAGS"):
