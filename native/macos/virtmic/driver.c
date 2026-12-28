@@ -22,6 +22,7 @@
 #include "rdx_virtmic_abi.h"
 #include "ringbuf.h"
 
+#include <Availability.h>
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>
@@ -1193,8 +1194,10 @@ static Boolean has_device_property(AudioObjectID dev_id, const AudioObjectProper
         case kAudioDevicePropertyZeroTimeStampPeriod:
         case kAudioDevicePropertyClockAlgorithm:
         case kAudioDevicePropertyClockIsStable:
+#if defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
         case kAudioDevicePropertyWantsControlsRestored:
         case kAudioDevicePropertyWantsStreamFormatsRestored:
+#endif
         case kAudioDevicePropertyConfigurationApplication:
             return addr->mScope == kAudioObjectPropertyScopeGlobal;
 
@@ -1623,8 +1626,10 @@ static OSStatus STDMETHODCALLTYPE rdx_get_property_data_size(AudioServerPlugInDr
                 case kAudioDevicePropertyZeroTimeStampPeriod:
                 case kAudioDevicePropertyClockAlgorithm:
                 case kAudioDevicePropertyClockIsStable:
+#if defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
                 case kAudioDevicePropertyWantsControlsRestored:
                 case kAudioDevicePropertyWantsStreamFormatsRestored:
+#endif
                 case kRDXPropBufferFrameSize:
                     *outDataSize = sizeof(UInt32);
                     break;
@@ -1968,8 +1973,10 @@ static OSStatus STDMETHODCALLTYPE rdx_get_property_data(AudioServerPlugInDriverR
                 case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
                 case kAudioDevicePropertyLatency:
                 case kAudioDevicePropertySafetyOffset:
+#if defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
                 case kAudioDevicePropertyWantsControlsRestored:
                 case kAudioDevicePropertyWantsStreamFormatsRestored:
+#endif
                     status = copy_u32_out(0u, inDataSize, outDataSize, outData);
                     break;
                 case kAudioDevicePropertyIsHidden:
