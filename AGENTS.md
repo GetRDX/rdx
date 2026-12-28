@@ -22,7 +22,7 @@ Read this file alongside [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.
 - **Patched dependencies (`vendor/`):** Referenced via `[patch.crates-io]` (`opaque-ke`, `voprf`, `sctp-proto`, `vendor/gpui/`, `vendor/accesskit/`), never workspace members (`vendor/README.md`, `vendor/PATCHES.md`).
 - **CLI package launcher (`npm/rdx`):** `@getrdx/rdx` Node.js (`>= 22.12`) preview wrapper.
 - **Formal access-rule model (`formal/access-rule/`):** TLA+ specification (`AccessRule.tla`) and negative control (`AccessRuleBroken.tla`).
-- **Self-hosting, docs, CI, and unsigned previews:** `.env.example`, `docs/`, `scripts/`, `.github/workflows/`, and 1-day unsigned CLI previews built from protected `main`.
+- **Self-hosting, docs, CI, unsigned previews, and desktop release automation:** `.env.example`, `docs/`, `scripts/` (including `scripts/release/`), `.github/workflows/`, 1-day unsigned CLI previews built from protected `main`, and protected-tag (`v*`) desktop releases gated by the `release` GitHub Environment.
 
 ### Out of Scope (External Responsibilities)
 
@@ -30,7 +30,7 @@ Read this file alongside [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.
 - Production billing and entitlement enforcement.
 - Website administration and deployment.
 - Private mobile application development.
-- Production code signing, notarization, and release distribution.
+- Signing certificates, notarization keys, R2 bucket credentials, and other release secrets (stored strictly in the protected `release` GitHub Environment, never in repository source).
 - Production deployment infrastructure.
 - Confidential operational tooling, keys, and credentials.
 
@@ -247,6 +247,24 @@ Six workflows under `.github/workflows/` are enforced by `scripts/public_workflo
 - Keep the 5 CI/PR workflows strictly credential-free (no `secrets.*`, no `environment`) and restrict 1-day unsigned CLI preview uploads to pushes on protected `main`. In `release.yml`, every job must require `environment: release`, triggers must never include `pull_request` or `pull_request_target`, and `secrets.*` may only appear inside `env:` mappings (never interpolated in `run:`, `with:`, or `if:`).
 - **Prohibited:** Self-hosted runners, paid/larger runners without maintainer authorization, secrets in CI/PR workflows, private infrastructure dependencies in source, executing untrusted PR code in `pull_request_target`, or bypassing required checks.
 - **Investigating failures:** Inspect logs for the exact PR head SHA, separate transient runner flakes from code/policy regressions, reproduce locally when possible, and confirm all 15 checks pass on the final commit SHA.
+
+### CI Path Scoping and Runner Architecture
+
+- **Trusted fail-closed path and preview scoping (`scripts/ci_scope.py`, `scripts/test_ci_scope.py`):** Each OS CI workflow (`ci-macos.yml`, `ci-linux.yml`, `ci-windows.yml`) runs a fast `ubuntu-latest` `scope` job that executes `origin/main:scripts/ci_scope.py` (so a PR cannot tamper with its own filter).
+  - Non-PR events (`push`, `workflow_dispatch`), empty diffs, shared crates, `native/presenter/`, `crates/rdx-openh264/`, `crates/rdx-guest-page/`, `THIRD-PARTY-NOTICES.md`, `scripts/ci_scope.py`, and unknown paths always fail closed (`run=true`).
+  - Docs-only, release-only (`release.yml`, `scripts/release/*`), policy/privacy-script, `formal/`, `npm/`, and single-OS PRs skip unaffected native runners; `CLI preview (*)` skips regular PRs unless preview/workflow files change (still running and uploading on protected `main` pushes and `workflow_dispatch`).
+  - Every native workflow uses lightweight `ubuntu-latest` `if: always()` gate jobs (e.g., `macOS (macos-15)`, `macOS desktop bundle`, `Development and release features`, `Linux (ubuntu-latest)`, `Windows (windows-latest)`, `Windows interface and package`) that assert `needs.scope.result == 'success'` so a `scope` failure always fails closed.
+- **Single-VM macOS CI (`ci-macos.yml`):** Consolidates workspace tests, GPUI interface checks, SwiftPM/bundle verification, and `scripts/check_macos_features.sh` onto one `macos-15` job (`macos-ci`) with one shared `Swatinem/rust-cache` (keeping `vendor/` timestamps normalized), reducing PR `macos-15` runner acquisitions from 4 to 1. Runs workspace tests with `RUST_TEST_THREADS=3` while isolating the synthetic bandwidth regression and busy-loopback `crates/rdx-direct-media/tests/audio.rs` tests under `--test-threads=1`.
+
+### Cutting a Desktop Release (`v*`)
+
+1. Bump `[workspace.package].version` in both `Cargo.toml` and `apps/interface/Cargo.toml` (verified by `scripts/check_interface_version.py`) and merge to `main`.
+2. Create and push an annotated tag matching the workspace version (`git tag -a vX.Y.Z -m "Release vX.Y.Z" && git push origin vX.Y.Z`), which triggers `.github/workflows/release.yml` (protected by the `v*` tag ruleset and the `release` GitHub Environment).
+3. Approve the `release` environment deployment in GitHub Actions:
+   - **Build stage (4 parallel jobs):** Builds and stages `macos-arm64` (Developer ID-signed, Apple notarized, and stapled via `scripts/release/build_macos.py`), `windows-x64` (unsigned via `scripts/release/build_windows.py`), `linux-x64`, and `linux-arm64` (`ubuntu-24.04-arm`, via `scripts/release/build_linux.py`), uploading 1-day `release-*` artifacts.
+   - **Publish stage (`Sign manifest and publish to Cloudflare R2`, also gated by `release` environment approval):** Runs `scripts/release/publish_r2.py` to verify every staged archive SHA-256 and size, verify `RDX_UPDATE_SIGNING_KEY` (single-line base64 of the raw 85-byte PKCS#8 key file) against `crates/rdx-ops/update-keys/release.pub`, sign and verify `manifest.json` + `manifest.json.sig` with `rdx-update-sign`, and upload to Cloudflare R2 in strict order: `components/*` (immutable) → `vX.Y.Z/*` (immutable) → `vX.Y.Z/manifest.json` and `.sig` (immutable) → `latest.json` (`no-cache`, last).
+4. **Required `release` environment secrets** (stored strictly in GitHub Environment settings, never in repo source): `APPLE_API_ISSUER_ID`, `APPLE_API_KEY_ID`, `APPLE_API_KEY_P8_BASE64`, `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD`, `MACOS_SIGNING_IDENTITY`, `R2_ACCESS_KEY_ID`, `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_SECRET_ACCESS_KEY`, `RDX_ACCOUNT_ANON_KEY`, `RDX_ACCOUNT_URL`, `RDX_GUEST_PLAN_KEY`, `RDX_RELEASE_RELAY`, `RDX_RELEASE_TEAM_ID`, `RDX_UPDATE_BASE_URL`, `RDX_UPDATE_SIGNING_KEY`, `RDX_WEB_GRANT_KEY`.
+5. **Retry without rebuilding:** If the publish job fails after all 4 target builds succeed (for example after updating an environment secret), `gh run rerun <run-id> --failed` reuses the already-uploaded 1-day `release-*` artifacts and re-runs only the publish job.
 
 ---
 
