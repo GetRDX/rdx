@@ -88,8 +88,14 @@ def compile_stub_media_dll(scratch, env):
     vcvars = Path(install_dir) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
     if not vcvars.is_file():
         raise ReleaseError("vcvars64.bat not found")
-    cmd_line = f'call "{vcvars}" >nul && cl.exe /nologo /LD /O2 /MT "{src}" "/Fe:{dll}"'
-    run_checked(["cmd.exe", "/c", cmd_line], cwd=scratch, env=env)
+    bat_path = scratch / "build_stub.bat"
+    bat_path.write_text(
+        "@echo off\r\n"
+        f'call "{vcvars}" >nul || exit /b %errorlevel%\r\n'
+        f'cl.exe /nologo /LD /O2 /MT "{src}" "/Fe:{dll}"\r\n',
+        encoding="utf-8",
+    )
+    run_checked(["cmd.exe", "/c", str(bat_path)], cwd=scratch, env=env)
     return dll
 
 

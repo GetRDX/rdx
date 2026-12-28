@@ -144,6 +144,7 @@ jobs:
             cmake \
             libadwaita-1-dev \
             libdbus-1-dev \
+            libfreetype-dev \
             libgtk-4-dev \
             libopenh264-dev \
             libpipewire-0.3-dev \
@@ -152,10 +153,13 @@ jobs:
             libva-dev \
             libwayland-dev \
             libx11-dev \
+            libxcb1-dev \
             libxdamage-dev \
             libxext-dev \
             libxfixes-dev \
             libxi-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
             libxrandr-dev \
             libxtst-dev \
             pkg-config
@@ -204,6 +208,7 @@ jobs:
             cmake \
             libadwaita-1-dev \
             libdbus-1-dev \
+            libfreetype-dev \
             libgtk-4-dev \
             libopenh264-dev \
             libpipewire-0.3-dev \
@@ -212,10 +217,13 @@ jobs:
             libva-dev \
             libwayland-dev \
             libx11-dev \
+            libxcb1-dev \
             libxdamage-dev \
             libxext-dev \
             libxfixes-dev \
             libxi-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
             libxrandr-dev \
             libxtst-dev \
             pkg-config

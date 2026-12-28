@@ -108,17 +108,26 @@ def ephemeral_signing_session(scratch, env):
     if not SHA1_RE.fullmatch(identity):
         raise ReleaseError("MACOS_SIGNING_IDENTITY must be a 40-character SHA-1 fingerprint")
 
-    keychain = scratch / "rdx-release.keychain-db"
+    keychain = Path(scratch).resolve() / "rdx-release.keychain-db"
     keychain_pw = secrets.token_hex(24)
-    p12_path = scratch / "cert.p12"
-    p8_path = scratch / "AuthKey.p8"
+    p12_path = Path(scratch).resolve() / "cert.p12"
+    p8_path = Path(scratch).resolve() / "AuthKey.p8"
     original_keychains = []
+    original_default_keychain = ""
     try:
         listed = run_checked(["security", "list-keychains", "-d", "user"], capture=True)
         for line in listed.splitlines():
             cleaned = line.strip().strip('"')
             if cleaned:
                 original_keychains.append(cleaned)
+        default_proc = subprocess.run(
+            ["security", "default-keychain", "-d", "user"],
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+        if default_proc.returncode == 0:
+            original_default_keychain = default_proc.stdout.strip().strip('"')
 
         p12_path.write_bytes(base64.b64decode(p12_b64))
         os.chmod(p12_path, 0o600)
@@ -159,6 +168,7 @@ def ephemeral_signing_session(scratch, env):
             ]
         )
         run_checked(["security", "list-keychains", "-d", "user", "-s", keychain, *original_keychains])
+        run_checked(["security", "default-keychain", "-d", "user", "-s", keychain])
 
         found = run_checked(["security", "find-identity", "-v", "-p", "codesigning", keychain], capture=True)
         matches = re.findall(r'\b([A-Fa-f0-9]{40})\s+"([^"\n]+)"', found)
@@ -178,6 +188,12 @@ def ephemeral_signing_session(scratch, env):
     finally:
         p12_path.unlink(missing_ok=True)
         p8_path.unlink(missing_ok=True)
+        if original_default_keychain:
+            subprocess.run(
+                ["security", "default-keychain", "-d", "user", "-s", original_default_keychain],
+                check=False,
+                capture_output=True,
+            )
         if original_keychains:
             subprocess.run(
                 ["security", "list-keychains", "-d", "user", "-s", *original_keychains],
@@ -238,7 +254,7 @@ def build_macos(*, out_dir, base_url):
     team_id = require_team_id()
     base = normalize_base_url(base_url)
 
-    from package_macos_host import stage_host_bundle
+    from package_macos_host import VIRTMIC_HAL_DIR, bundle_versions, host_architecture, stage_host_bundle
     from stage_component_fixture import archive_bundle
 
     env = build_remap_env(ROOT)
@@ -253,7 +269,7 @@ def build_macos(*, out_dir, base_url):
     env["CARGO_TARGET_DIR"] = str(target_dir)
 
     with tempfile.TemporaryDirectory(prefix="rdx-release-macos-") as scratch_name:
-        scratch = Path(scratch_name)
+        scratch = Path(scratch_name).resolve()
         with ephemeral_signing_session(scratch, env) as session:
             run_checked(
                 [
@@ -269,17 +285,43 @@ def build_macos(*, out_dir, base_url):
                 cwd=ROOT,
                 env=env,
             )
+            host_bin = target_dir / "release" / "rdx-host"
             host_stage = scratch / "host-stage"
             host_stage.mkdir()
             host_bundle = stage_host_bundle(
                 host_stage,
                 "release",
                 version,
-                target_dir / "release" / "rdx-host",
+                host_bin,
                 public_session=True,
-                virtmic=True,
+                virtmic=False,
                 team_id=team_id,
                 sign_identity=session["identity"],
+            )
+            arch_name = {"aarch64": "arm64", "x86_64": "x86_64"}[host_architecture(host_bin.read_bytes())]
+            short_version, bundle_version = bundle_versions(version)
+            virtmic_env = dict(env)
+            virtmic_env.pop("MACOSX_DEPLOYMENT_TARGET", None)
+            run_checked(
+                [
+                    ROOT / "native" / "macos" / "virtmic" / "build.sh",
+                    "--channel",
+                    "release",
+                    "--out",
+                    host_bundle / VIRTMIC_HAL_DIR,
+                    "--arch",
+                    arch_name,
+                    "--short-version",
+                    short_version,
+                    "--bundle-version",
+                    bundle_version,
+                    "--team-id",
+                    team_id,
+                    "--sign",
+                    session["identity"],
+                ],
+                cwd=ROOT,
+                env=virtmic_env,
             )
             sign_path(host_bundle, session)
             host_submit_zip = scratch / "host-notary.zip"
