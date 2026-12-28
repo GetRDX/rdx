@@ -17,7 +17,7 @@ const SYSTEM_DLLS = new Set([
   "msdmo.dll", "msvcp140.dll", "msvcrt.dll", "ncrypt.dll", "netapi32.dll", "ntdll.dll", "ole32.dll",
   "oleaut32.dll", "opengl32.dll", "psapi.dll", "rpcrt4.dll", "secur32.dll", "setupapi.dll",
   "shcore.dll", "shell32.dll", "shlwapi.dll", "ucrtbase.dll", "user32.dll", "userenv.dll", "version.dll",
-  "vcruntime140.dll", "vcruntime140_1.dll", "winhttp.dll", "winmm.dll", "ws2_32.dll", "wtsapi32.dll",
+  "vcruntime140.dll", "vcruntime140_1.dll", "winhttp.dll", "winmm.dll", "wintrust.dll", "ws2_32.dll", "wtsapi32.dll",
 ]);
 
 /** A bounded PE32+ x86_64 executable with an entry in executable code, an import table and no delay imports. */
