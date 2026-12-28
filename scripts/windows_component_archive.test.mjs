@@ -42,9 +42,9 @@ test("PE boundary accepts x64 executable with bounded entry and import table", (
     ["api-ms-win-core-file-l1-2-0.dll"]);
   assert.deepEqual(executableArchitecture(pe({ importName: "chrome_elf.dll" })).imports, ["chrome_elf.dll"]);
   assert.deepEqual(executableArchitecture(pe({ directoryCount: 14 })).imports, ["KERNEL32.dll"]);
-  assert.throws(() => systemDependencies(["chrome_elf.dll"]));
+  assert.throws(() => systemDependencies(["chrome_elf.dll"]), /chrome_elf\.dll/);
   // LAN discovery links the DNS-SD service API in the host.
-  assert.deepEqual(systemDependencies(["DNSAPI.dll", "kernel32.dll"]), ["DNSAPI.dll", "kernel32.dll"]);
+  assert.deepEqual(systemDependencies(["DNSAPI.dll", "SHCORE.dll", "kernel32.dll"]), ["DNSAPI.dll", "SHCORE.dll", "kernel32.dll"]);
   // Windows N editions lack Media Foundation, so the host resolves it at run time instead (docs/direct.md section 8.6).
   assert.throws(() => systemDependencies(["MFPlat.DLL", "kernel32.dll"]));
   // Direct audio resolves its multimedia scheduler and audio activation libraries the same way (audio_loopback.cpp).

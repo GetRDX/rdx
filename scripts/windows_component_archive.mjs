@@ -16,7 +16,7 @@ const SYSTEM_DLLS = new Set([
   "d3d11.dll", "dbghelp.dll", "dnsapi.dll", "dwmapi.dll", "dxgi.dll", "gdi32.dll", "imm32.dll", "iphlpapi.dll", "kernel32.dll",
   "msdmo.dll", "msvcp140.dll", "msvcrt.dll", "ncrypt.dll", "netapi32.dll", "ntdll.dll", "ole32.dll",
   "oleaut32.dll", "opengl32.dll", "psapi.dll", "rpcrt4.dll", "secur32.dll", "setupapi.dll",
-  "shell32.dll", "shlwapi.dll", "ucrtbase.dll", "user32.dll", "userenv.dll", "version.dll",
+  "shcore.dll", "shell32.dll", "shlwapi.dll", "ucrtbase.dll", "user32.dll", "userenv.dll", "version.dll",
   "vcruntime140.dll", "vcruntime140_1.dll", "winhttp.dll", "winmm.dll", "ws2_32.dll", "wtsapi32.dll",
 ]);
 
@@ -83,9 +83,12 @@ export function executableArchitecture(bytes) {
 }
 
 export function systemDependencies(imports) {
-  if (!imports.length || imports.some(name => !SYSTEM_DLLS.has(name.toLowerCase()) &&
-      !/^(api-ms-win|ext-ms-win)-[a-z0-9-]+\.dll$/i.test(name)))
-    throw new Error("A component imports a non-system or unsupported library");
+  const disallowed = imports.filter(name => !SYSTEM_DLLS.has(name.toLowerCase()) &&
+      !/^(api-ms-win|ext-ms-win)-[a-z0-9-]+\.dll$/i.test(name));
+  if (!imports.length || disallowed.length) {
+    const suffix = disallowed.length ? `: ${disallowed.join(", ")}` : "";
+    throw new Error(`A component imports a non-system or unsupported library${suffix}`);
+  }
   return imports;
 }
 
