@@ -11,10 +11,13 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from common import (
+    DEFAULT_RELEASE_BASE_URL,
     ROOT,
     ReleaseError,
     assert_no_test_marker,
     build_remap_env,
+    component_archive_url,
+    default_release_base_url,
     normalize_base_url,
     require_team_id,
     run_checked,
@@ -48,7 +51,7 @@ def build_windows_host_catalog(report, base_url):
         "control_protocol": comp["control_protocol"],
         "session_protocol": comp["session_protocol"],
         "media_abi": comp["media_abi"],
-        "url": f"{base_url}/components/archive-{archive_sha}.tar.gz",
+        "url": component_archive_url(base_url, report["version"], archive_sha),
         "compressed_bytes": pkg["compressed_bytes"],
         "archive_sha256": archive_sha,
         "tree_sha256": pkg["tree_sha256"],
@@ -108,12 +111,12 @@ def build_windows(*, out_dir, base_url):
     version = workspace_version(ROOT)
     verify_tag_matches_version(version)
     require_team_id()
-    base = normalize_base_url(base_url)
+    base = normalize_base_url(base_url or default_release_base_url())
 
     env = build_remap_env(ROOT, msvc_trim=True)
     env["RDX_BUILD_CHANNEL"] = "release"
     env["RDX_AUTO_UPDATE"] = "1"
-    if base_url:
+    if base_url or base != DEFAULT_RELEASE_BASE_URL:
         env["RDX_UPDATE_BASE_URL"] = base
 
     target_dir = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()

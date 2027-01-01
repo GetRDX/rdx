@@ -20,10 +20,13 @@ for extra in (SCRIPT_DIR, SCRIPTS_DIR):
         sys.path.insert(0, str(extra))
 
 from common import (
+    DEFAULT_RELEASE_BASE_URL,
     ROOT,
     ReleaseError,
     assert_no_test_marker,
     build_remap_env,
+    component_archive_url,
+    default_release_base_url,
     normalize_base_url,
     require_team_id,
     run_checked,
@@ -73,7 +76,7 @@ def build_macos_pin(bundle, archive, *, component, bundle_id, team_id, base_url)
         "session_protocol": comp_manifest["session_protocol"],
         "team_identifier": team_id,
         "tree_sha256": tree_hash(bundle, bundle.name),
-        "url": f"{base_url}/components/archive-{archive_sha}.tar.gz",
+        "url": component_archive_url(base_url, comp_manifest["version"], archive_sha),
         "version": comp_manifest["version"],
     }
     if component == "host":
@@ -252,7 +255,7 @@ def build_macos(*, out_dir, base_url):
     version = workspace_version(ROOT)
     verify_tag_matches_version(version)
     team_id = require_team_id()
-    base = normalize_base_url(base_url)
+    base = normalize_base_url(base_url or default_release_base_url())
 
     from package_macos_host import VIRTMIC_HAL_DIR, bundle_versions, host_architecture, stage_host_bundle
     from stage_component_fixture import archive_bundle
@@ -262,7 +265,7 @@ def build_macos(*, out_dir, base_url):
     env["RDX_RELEASE_TEAM_ID"] = team_id
     env["RDX_AUTO_UPDATE"] = "1"
     env["MACOSX_DEPLOYMENT_TARGET"] = "14.0"
-    if base_url:
+    if base_url or base != DEFAULT_RELEASE_BASE_URL:
         env["RDX_UPDATE_BASE_URL"] = base
 
     target_dir = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()

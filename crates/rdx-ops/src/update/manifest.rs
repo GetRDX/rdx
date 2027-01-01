@@ -64,7 +64,11 @@ impl Source {
                 "https://dl-dev.getrdx.io",
                 "development/latest.json",
             ),
-            "release" => (Channel::Release, "https://dl.getrdx.io", "latest.json"),
+            "release" => (
+                Channel::Release,
+                "https://github.com/GetRDX/rdx/releases",
+                "latest.json",
+            ),
             other => {
                 return Err(format!(
                     "rdx update is not available for this build's {other} channel. Nothing was changed."
@@ -72,6 +76,11 @@ impl Source {
             }
         };
         let base = parse_base(base.unwrap_or(default))?;
+        let key = if crate::http::is_github_releases_base(&base) {
+            "latest/download/latest.json"
+        } else {
+            key
+        };
         let manifest = base
             .join(key)
             .map_err(|_| format!("The update address {base} cannot hold {key}."))?;
@@ -82,8 +91,6 @@ impl Source {
         })
     }
 
-    /// The address of an artifact: `url` relative to the base, or absolute on the base's own
-    /// https origin. Anything else is refused.
     pub fn artifact_url(&self, url: &str) -> Result<Url, String> {
         let refused = || {
             format!(
@@ -92,10 +99,15 @@ impl Source {
             )
         };
         let resolved = self.base.join(url).map_err(|_| refused())?;
+        let within_scope = !crate::http::is_github_releases_base(&self.base)
+            || (resolved.path().len() >= self.base.path().len()
+                && resolved.path()[..self.base.path().len()]
+                    .eq_ignore_ascii_case(self.base.path()));
         let is_same_origin = resolved.scheme() == "https"
             && resolved.host_str() == self.base.host_str()
             && resolved.port_or_known_default() == self.base.port_or_known_default()
-            && !has_credentials(&resolved);
+            && !has_credentials(&resolved)
+            && within_scope;
         is_same_origin.then_some(resolved).ok_or_else(refused)
     }
 }
@@ -256,7 +268,11 @@ impl Pointer {
     }
 
     fn under(&self, source: &Source, name: &str) -> Result<Url, String> {
-        let key = format!("{}/{name}", self.folder());
+        let key = if crate::http::is_github_releases_base(&source.base) {
+            format!("download/{}/{name}", self.folder())
+        } else {
+            format!("{}/{name}", self.folder())
+        };
         source
             .base
             .join(&key)
@@ -804,7 +820,20 @@ mod tests {
                 .manifest_url(&self::source("release"))
                 .unwrap()
                 .as_str(),
-            "https://dl.getrdx.io/v1.0.0/manifest.json"
+            "https://github.com/GetRDX/rdx/releases/download/v1.0.0/manifest.json"
+        );
+        assert_eq!(
+            pointer
+                .signature_url(&self::source("release"))
+                .unwrap()
+                .as_str(),
+            "https://github.com/GetRDX/rdx/releases/download/v1.0.0/manifest.json.sig"
+        );
+        let custom_release =
+            Source::for_channel("release", Some("https://downloads.example/rdx")).unwrap();
+        assert_eq!(
+            pointer.manifest_url(&custom_release).unwrap().as_str(),
+            "https://downloads.example/rdx/v1.0.0/manifest.json"
         );
     }
 
@@ -816,7 +845,7 @@ mod tests {
         );
         assert_eq!(
             source("release").manifest.as_str(),
-            "https://dl.getrdx.io/latest.json"
+            "https://github.com/GetRDX/rdx/releases/latest/download/latest.json"
         );
         assert!(Source::for_channel("beta", None)
             .unwrap_err()
@@ -825,6 +854,15 @@ mod tests {
         assert_eq!(
             under.manifest.as_str(),
             "https://downloads.example/rdx/latest.json"
+        );
+        let fork = Source::for_channel(
+            "release",
+            Some("https://github.com/example-org/rdx/releases"),
+        )
+        .unwrap();
+        assert_eq!(
+            fork.manifest.as_str(),
+            "https://github.com/example-org/rdx/releases/latest/download/latest.json"
         );
     }
 
@@ -871,6 +909,22 @@ mod tests {
         assert!(on_example
             .artifact_url("https://user@example.com/v1/rdx.zip")
             .is_err());
+
+        let github = self::source("release");
+        assert_eq!(
+            github
+                .artifact_url("download/v1.0.0/rdx-macos-arm64.tar.gz")
+                .map(|url| url.to_string())
+                .as_deref(),
+            Ok("https://github.com/GetRDX/rdx/releases/download/v1.0.0/rdx-macos-arm64.tar.gz")
+        );
+        for escaped in [
+            "https://github.com/other/rdx/releases/download/v1.0.0/rdx-macos-arm64.tar.gz",
+            "/other/rdx/releases/download/v1.0.0/rdx-macos-arm64.tar.gz",
+            "../archive/refs/tags/v1.0.0.tar.gz",
+        ] {
+            assert!(github.artifact_url(escaped).is_err(), "{escaped}");
+        }
     }
 
     #[test]
@@ -878,7 +932,7 @@ mod tests {
         let source = source("release");
         let entry = |sha: &str, size: u64| {
             let json = format!(
-                r#"{{"schema":1,"version":"1.0.0","channel":"release","artifacts":{{"macos-arm64":{{"url":"v1.0.0/rdx-macos-arm64.tar.gz","sha256":"{sha}","size":{size}}}}}}}"#
+                r#"{{"schema":1,"version":"1.0.0","channel":"release","artifacts":{{"macos-arm64":{{"url":"download/v1.0.0/rdx-macos-arm64.tar.gz","sha256":"{sha}","size":{size}}}}}}}"#
             );
             manifest(&json, Channel::Release)
                 .unwrap()
@@ -911,17 +965,17 @@ mod tests {
         let digest = "cd".repeat(32);
         let with_apps = |apps: &str| {
             let json = format!(
-                r#"{{"schema":1,"version":"1.0.0","channel":"release","artifacts":{{"macos-arm64":{{"url":"v1.0.0/rdx-macos-arm64.tar.gz","sha256":"{digest}","size":5}}}}{apps}}}"#
+                r#"{{"schema":1,"version":"1.0.0","channel":"release","artifacts":{{"macos-arm64":{{"url":"download/v1.0.0/rdx-macos-arm64.tar.gz","sha256":"{digest}","size":5}}}}{apps}}}"#
             );
             manifest(&json, Channel::Release).unwrap()
         };
         let published = with_apps(&format!(
-            r#","apps":{{"macos-arm64":{{"url":"v1.0.0/RDX-macos-arm64.zip","sha256":"{digest}","size":7}},"windows-x64":{{"url":"https://elsewhere.example/RDX.zip","sha256":"{digest}","size":7}},"bad":{{"url":"v1/x.zip","sha256":"abc","size":7}}}}"#
+            r#","apps":{{"macos-arm64":{{"url":"download/v1.0.0/RDX-macos-arm64.zip","sha256":"{digest}","size":7}},"windows-x64":{{"url":"https://elsewhere.example/RDX.zip","sha256":"{digest}","size":7}},"bad":{{"url":"download/v1/x.zip","sha256":"abc","size":7}}}}"#
         ));
         let app = published.app("macos-arm64", &source).unwrap();
         assert_eq!(
             app.url.as_str(),
-            "https://dl.getrdx.io/v1.0.0/RDX-macos-arm64.zip"
+            "https://github.com/GetRDX/rdx/releases/download/v1.0.0/RDX-macos-arm64.zip"
         );
         assert_eq!(app.size, 7);
         assert_ne!(published.artifact("macos-arm64", &source).unwrap(), app);

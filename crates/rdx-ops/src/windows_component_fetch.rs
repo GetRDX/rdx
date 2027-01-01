@@ -98,7 +98,7 @@ pub(crate) fn download(
             .https_only(true)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(seconds))
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(crate::http::download_redirect_policy(url))
             .build()
             .map_err(|_| invalid("Windows component HTTPS client unavailable"))?;
         let request = client.get(url.clone()).send();
