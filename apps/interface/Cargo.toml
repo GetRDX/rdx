@@ -8,7 +8,7 @@ resolver = "2"
 # Must equal the root workspace's version (Cargo.toml): the components are versioned as a set, and the interface ships
 # inside the RDX app's tree, which the app's pin hashes. The release gate's `interface-version` step fails when they
 # differ, so a version bump changes this line and this workspace's Cargo.lock with the root's.
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/getrdx/rdx"
