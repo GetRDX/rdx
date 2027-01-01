@@ -52,7 +52,8 @@ use crate::pill_rules::{
     level_to_percent, LinuxMicChordAction, LinuxMicChordController, LinuxMicMode,
 };
 use crate::pointer::{
-    cursor_shown, fit, wheel_pixels, wire_point, Buttons, CursorShown, MouseButton, Rect,
+    cursor_shown, fit, scale_cursor_rgba, wheel_pixels, wire_point, Buttons, CursorShown,
+    MouseButton, Rect,
 };
 use crate::present_log::{Drawn, PresentLog, Timings};
 
@@ -261,6 +262,7 @@ pub struct SessionWindow {
     is_pointer_near_pill: Cell<bool>,
     /// Pinned open by `ShortcutKeys + T`.
     is_pill_pinned: Cell<bool>,
+    pill_released_input: Cell<bool>,
     pill_hide: Cell<u64>,
     /// A hide is on its way: a refresh leaves its deadline where it is.
     is_pill_hide_pending: Cell<bool>,
@@ -309,24 +311,28 @@ fn core_button(button: MouseButton) -> Button {
 
 /// A host's cursor shape as GDK's cursor. None for a shape whose pixels do not fill it.
 fn cursor_of(shape: &CursorShape) -> Option<gdk::Cursor> {
-    let (width, height) = (usize::from(shape.width), usize::from(shape.height));
-    let length = width.checked_mul(height)?.checked_mul(4)?;
-    if length == 0 || shape.rgba.len() < length {
-        return None;
-    }
-    let bytes = glib::Bytes::from_owned(shape.rgba[..length].to_vec());
+    let scaled = scale_cursor_rgba(
+        shape.width,
+        shape.height,
+        shape.hotspot_x,
+        shape.hotspot_y,
+        shape.scale,
+        &shape.rgba,
+    )?;
+    let stride = scaled.width as usize * 4;
+    let bytes = glib::Bytes::from_owned(scaled.rgba);
     // RGBA with the alpha not multiplied in, as the core gives it.
     let texture = gdk::MemoryTexture::new(
-        i32::from(shape.width),
-        i32::from(shape.height),
+        scaled.width as i32,
+        scaled.height as i32,
         gdk::MemoryFormat::R8g8b8a8,
         &bytes,
-        width * 4,
+        stride,
     );
     Some(gdk::Cursor::from_texture(
         &texture,
-        i32::from(shape.hotspot_x),
-        i32::from(shape.hotspot_y),
+        scaled.hotspot_x as i32,
+        scaled.hotspot_y as i32,
         None,
     ))
 }
@@ -446,6 +452,7 @@ impl SessionWindow {
             is_quality_panel_told: Cell::new(false),
             is_pointer_near_pill: Cell::new(false),
             is_pill_pinned: Cell::new(false),
+            pill_released_input: Cell::new(false),
             pill_hide: Cell::new(0),
             is_pill_hide_pending: Cell::new(false),
             retry: RefCell::new(None),
@@ -475,6 +482,7 @@ impl SessionWindow {
         area.set_hexpand(true);
         area.set_vexpand(true);
         area.set_focusable(true);
+        area.set_auto_render(false);
 
         let title = gtk::Label::new(None);
         title.add_css_class("title");
@@ -605,6 +613,8 @@ impl SessionWindow {
         });
         let resized = self.handler(|me, size| me.resized(size));
         area.connect_resize(move |_, width, height| resized((width, height)));
+        let rescaled = self.handler(|me, ()| me.area.queue_render());
+        area.connect_scale_factor_notify(move |_| rescaled(()));
         let mapped = self.handler(|me, is_mapped| me.mapped(is_mapped));
         let unmapped = self.handler(|me, is_mapped| me.mapped(is_mapped));
         area.connect_map(move |_| mapped(true));
@@ -1263,10 +1273,10 @@ impl SessionWindow {
             }
             if let Some(session) = me.session() {
                 let level = session.mic_level();
+                let next = level_to_percent(level);
                 let changed = {
                     let mut model = me.model.borrow_mut();
                     let prev = level_to_percent(model.mic_level);
-                    let next = level_to_percent(level);
                     model.mic_level = if level.is_finite() {
                         level.clamp(0.0, 1.0)
                     } else {
@@ -1275,8 +1285,7 @@ impl SessionWindow {
                     prev != next
                 };
                 if changed {
-                    let model = me.model.borrow();
-                    me.pill.refresh(&model, false);
+                    me.pill.update_mic_meter(next);
                 }
             }
             glib::ControlFlow::Continue
@@ -1592,8 +1601,9 @@ impl SessionWindow {
     }
 
     fn overlay_pointer(&self, at: Option<(f64, f64)>) {
-        let is_near =
-            at.is_some_and(|(x, y)| y <= PILL_EDGE || self.pill.contains(&self.overlay, x, y));
+        let is_dragging = self.view.borrow().buttons.is_any_down();
+        let is_near = !is_dragging
+            && at.is_some_and(|(x, y)| y <= PILL_EDGE || self.pill.contains(&self.overlay, x, y));
         if self.is_pointer_near_pill.replace(is_near) != is_near {
             self.settle_pill();
             self.report_chrome_to_session();
@@ -2131,6 +2141,7 @@ impl SessionWindow {
                     sink.set_dmabuf_supported(renderer.supports_dmabuf());
                 }
                 self.view.borrow_mut().renderer = Some(renderer);
+                self.area.queue_render();
             }
             Err(reason) => {
                 super::log_error(&format!("the picture cannot be drawn: {reason}"));
@@ -2231,6 +2242,7 @@ impl SessionWindow {
         if let Some(session) = self.session() {
             session.viewport(viewport_edge(width), viewport_edge(height));
         }
+        self.area.queue_render();
         self.apply_cursor();
     }
 
@@ -2247,6 +2259,7 @@ impl SessionWindow {
         if let Some(monitor) = monitor {
             self.monitor(&monitor);
         }
+        self.area.queue_render();
     }
 
     fn monitor(&self, monitor: &gdk::Monitor) {
@@ -2280,22 +2293,36 @@ impl SessionWindow {
         if !is_down && code == KEY_M {
             self.mic_chord_up();
         }
-        let area_takes_keys = {
+        let (area_takes_keys, live_without_card) = {
             let view = self.view.borrow();
-            self.area_has_keyboard(&view)
+            (
+                self.area_has_keyboard(&view),
+                view.refusal.is_none()
+                    && !view.is_finished
+                    && !is_over(view.state)
+                    && !self.card_view.root.is_visible(),
+            )
         };
+        let mut swallowed_repeat = false;
         if is_down && !area_takes_keys {
-            self.view.borrow_mut().keys.track_modifier(code, true);
-            return glib::Propagation::Proceed;
+            let mut view = self.view.borrow_mut();
+            let handles_locally = live_without_card
+                && (view.keys.would_trigger_local_chord(code) || view.keys.is_consumed(code));
+            if !handles_locally {
+                view.keys.track_modifier(code, true);
+                return glib::Propagation::Proceed;
+            }
+            swallowed_repeat = view.keys.is_consumed(code);
         }
         let has_focus = self.has_view_focus.get();
         let action = {
             let mut view = self.view.borrow_mut();
-            if is_down && !has_focus {
-                if view.keys.would_take_input(code)
+            if is_down && (!has_focus || !area_takes_keys) {
+                if (area_takes_keys && view.keys.would_take_input(code))
                     || view.keys.would_trigger_local_chord(code)
                     || view.keys.is_consumed(code)
                 {
+                    swallowed_repeat = view.keys.is_consumed(code);
                     view.keys.key(code, true, true)
                 } else {
                     // While input is released, leave non-Tab keys to GTK without consuming
@@ -2368,9 +2395,41 @@ impl SessionWindow {
                 glib::Propagation::Stop
             }
             KeyAction::PillChord => {
-                self.is_pill_pinned.set(!self.is_pill_pinned.get());
-                self.settle_pill();
-                self.report_chrome_to_session();
+                let pinned = !self.is_pill_pinned.get();
+                self.is_pill_pinned.set(pinned);
+                if pinned {
+                    if self.has_view_focus.replace(false) {
+                        self.pill_released_input.set(true);
+                        {
+                            let mut view = self.view.borrow_mut();
+                            view.focus.release_chord_typed();
+                            view.keys.release_all();
+                            view.buttons.take_all();
+                        }
+                        self.latch.borrow_mut().cancel_serving();
+                        session.focus(false);
+                    }
+                    self.settle_pill();
+                    self.settle_shortcuts();
+                    self.report_chrome_to_session();
+                    if !self.pill.focus_first() {
+                        let focus_pill = self.handler(|me, ()| {
+                            if me.is_pill_pinned.get() {
+                                let _ = me.pill.focus_first();
+                            }
+                        });
+                        glib::idle_add_local_once(move || focus_pill(()));
+                    }
+                } else {
+                    self.pill.close();
+                    self.settle_pill();
+                    self.area.grab_focus();
+                    if self.pill_released_input.replace(false) {
+                        self.take_input(&session);
+                    }
+                    self.settle_shortcuts();
+                    self.report_chrome_to_session();
+                }
                 glib::Propagation::Stop
             }
             KeyAction::FullscreenChord => {
@@ -2398,7 +2457,7 @@ impl SessionWindow {
                 glib::Propagation::Stop
             }
             KeyAction::Swallow => {
-                if area_takes_keys {
+                if area_takes_keys || swallowed_repeat {
                     glib::Propagation::Stop
                 } else {
                     glib::Propagation::Proceed
@@ -2408,6 +2467,7 @@ impl SessionWindow {
     }
 
     fn take_input(&self, session: &ViewerSession) {
+        self.pill_released_input.set(false);
         self.view.borrow_mut().focus.input_taken();
         self.has_view_focus.set(true);
         session.focus(true);

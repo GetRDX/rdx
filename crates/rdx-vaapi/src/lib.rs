@@ -41,7 +41,9 @@ mod va;
 
 pub use error::{Error, StreamError, Unavailable};
 pub use h264::Profile;
-pub use nv12::{bgra_to_i420, BgraFrame, Colour, I420Picture, Matrix, Nv12Picture};
+pub use nv12::{
+    bgra_to_i420, bgra_to_i420_into, BgraFrame, Colour, I420Picture, Matrix, Nv12Picture,
+};
 pub use plan::{EncodedFrame, EncoderSettings};
 pub use probe::{
     Av1Capability, Av1DecodeChoice, Av1EncodeChoice, Av1Probe, Av1Profile, Codec, DecodeChoice,

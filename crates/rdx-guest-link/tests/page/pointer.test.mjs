@@ -1244,3 +1244,77 @@ test("datagram reliable Motion/Wheel stays at 8 ms on clean links, widens adapti
   assert.deepEqual(dgEvents.at(-1), ["motion", -4, 0, SECONDARY]);
   page.up(2, 0);
 });
+
+test("reliableCadenceMs prefers direct numeric datagramInputCadenceMs without calling datagramInputPressure", () => {
+  const page = rig({ relativeMode: true, localCursor: true });
+  let cadenceMs = 24;
+  let cadenceCalls = 0;
+  let pressureCalls = 0;
+  const dgEvents = [];
+  page.session.tab.datagramInputCadenceMs = () => {
+    cadenceCalls += 1;
+    return cadenceMs;
+  };
+  page.session.tab.datagramInputPressure = () => {
+    pressureCalls += 1;
+    throw new Error("should not call datagramInputPressure when datagramInputCadenceMs exists");
+  };
+  page.session.tab.datagramWheel = () => {};
+  page.session.lane = {
+    canSendInput: () => true,
+    sendWheel: (dx, dy) => { dgEvents.push(["wheel", dx, dy]); return true; },
+  };
+
+  page.wheel(10);
+  assert.deepEqual(dgEvents, [["wheel", 0, 10]]);
+  page.advance(4);
+  page.wheel(15);
+  page.advance(19);
+  assert.equal(dgEvents.length, 1);
+  page.advance(1);
+  assert.deepEqual(dgEvents.at(-1), ["wheel", 0, 15]);
+  assert.ok(cadenceCalls > 0);
+  assert.equal(pressureCalls, 0);
+
+  cadenceMs = 8;
+  page.advance(2);
+  page.wheel(12);
+  page.advance(6);
+  assert.deepEqual(dgEvents.at(-1), ["wheel", 0, 12]);
+  assert.equal(pressureCalls, 0);
+});
+
+test("createPointer observes canvas with ResizeObserver to invalidate cachedRect", () => {
+  const prevResizeObserver = globalThis.ResizeObserver;
+  const observed = [];
+  let triggerResize = null;
+  globalThis.ResizeObserver = class {
+    constructor(cb) {
+      triggerResize = cb;
+    }
+    observe(target) {
+      observed.push(target);
+    }
+  };
+  try {
+    const page = rig();
+    assert.deepEqual(observed, [page.canvas]);
+    let rectCalls = 0;
+    let rectWidth = 400;
+    page.canvas.getBoundingClientRect = () => {
+      rectCalls += 1;
+      return { left: 0, top: 0, width: rectWidth, height: 300 };
+    };
+    page.move(0, 0, { clientX: 200, clientY: 150, buttons: 0 });
+    assert.equal(rectCalls, 1);
+    assert.deepEqual(page.told().at(-1), ["buttons", 500, 250, 0]);
+    rectWidth = 200;
+    triggerResize();
+    page.advance(20);
+    page.move(0, 0, { clientX: 100, clientY: 150, buttons: 0 });
+    assert.equal(rectCalls, 2);
+    assert.deepEqual(page.told().at(-1), ["buttons", 500, 250, 0]);
+  } finally {
+    globalThis.ResizeObserver = prevResizeObserver;
+  }
+});

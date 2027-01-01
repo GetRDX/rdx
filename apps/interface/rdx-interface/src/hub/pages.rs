@@ -398,8 +398,11 @@ impl<B: Bridge> Pages<B> {
         }
         let page = self.page_now();
         self.hub.set_clock(now);
-        let jobs = self.hub.outcome(page, outcome);
-        let mut effects = Effects::changed();
+        let (jobs, changed) = self.hub.outcome_changed(page, outcome);
+        let mut effects = Effects {
+            changed,
+            ..Effects::default()
+        };
         self.absorb(page, jobs, &mut effects);
         self.let_go(&mut effects);
         effects
@@ -524,7 +527,8 @@ impl<B: Bridge> Pages<B> {
 
     /// Tells the hub `outcome` at once, and starts what follows.
     fn apply(&mut self, page: Page, outcome: Outcome, effects: &mut Effects) {
-        let jobs = self.hub.outcome(page, outcome);
+        let (jobs, changed) = self.hub.outcome_changed(page, outcome);
+        effects.changed |= changed;
         self.absorb(page, jobs, effects);
     }
 

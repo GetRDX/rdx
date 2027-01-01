@@ -171,7 +171,6 @@ pub(crate) struct Capture {
     damaged: bool,
     damage_rect: Option<DamageRect>,
     has_captured: bool,
-    last_pixels: Vec<u8>,
     last_cursor_sig: Option<(u32, i16, i16)>,
 }
 
@@ -271,7 +270,6 @@ impl Capture {
             damaged: true,
             damage_rect: None,
             has_captured: false,
-            last_pixels: Vec::new(),
             last_cursor_sig: None,
         };
         capture.check_events()?;
@@ -439,31 +437,28 @@ impl Capture {
         self.check_events()?;
         let geometry = self.baseline.geometry;
         let damage_tracked = self.damage.is_some();
-        let mut prefetched_cursor = None;
         if !force && self.has_captured && damage_tracked && !self.damaged {
             let cursor = self.cursor(geometry);
             let sig = cursor.as_ref().map(|c| (c.serial, c.x, c.y));
             if sig == self.last_cursor_sig {
                 return Ok(None);
             }
-            if self.last_pixels.len() == geometry.byte_len()? {
-                let timestamp_us = monotonic_ns()? / 1000;
-                if timestamp_us == 0 || timestamp_us > crate::MAX_TIMESTAMP_US {
-                    return Err(CaptureError::Io);
-                }
-                self.last_cursor_sig = sig;
-                return Ok(Some(BgraFrame {
-                    observation: self.baseline,
-                    generation: 0,
-                    timestamp_us,
-                    pixels: self.last_pixels.clone(),
-                    cursor,
-                    damage_tracked: true,
-                    pixels_damaged: false,
-                    damage_rect: None,
-                }));
+            let timestamp_us = monotonic_ns()? / 1000;
+            if timestamp_us == 0 || timestamp_us > crate::MAX_TIMESTAMP_US {
+                return Err(CaptureError::Io);
             }
-            prefetched_cursor = Some(cursor);
+            self.last_cursor_sig = sig;
+            return Ok(Some(BgraFrame {
+                observation: self.baseline,
+                generation: 0,
+                timestamp_us,
+                pixels: Vec::new(),
+                cursor,
+                damage_tracked: true,
+                pixels_damaged: false,
+                damage_rect: None,
+                pixels_omitted: true,
+            }));
         }
 
         // Clear accumulated damage immediately before reading pixels so any draw that occurs
@@ -499,12 +494,9 @@ impl Capture {
         } else {
             self.capture_get_image(root_window, geometry)?
         };
-        if damage_tracked {
-            self.last_pixels.clone_from(&pixels);
-        }
 
         self.check_events()?;
-        let cursor = prefetched_cursor.unwrap_or_else(|| self.cursor(geometry));
+        let cursor = self.cursor(geometry);
         self.last_cursor_sig = cursor.as_ref().map(|c| (c.serial, c.x, c.y));
         self.has_captured = true;
         Ok(Some(BgraFrame {
@@ -516,6 +508,7 @@ impl Capture {
             damage_tracked,
             pixels_damaged: true,
             damage_rect,
+            pixels_omitted: false,
         }))
     }
 

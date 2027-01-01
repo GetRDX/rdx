@@ -1212,3 +1212,53 @@ fn closing_the_code_sheet_on_this_pc_withdraws_an_in_flight_offer() {
     let seen = run.end();
     assert_eq!(seen.offer("ZZZZ-1111").shown.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn identical_follow_polls_do_not_mark_pages_changed() {
+    let mut run = Run::new();
+    let initial = status();
+    let plan = AccountPlan {
+        tier: PlanTier::Free,
+        lines: Vec::new(),
+        usage: None,
+        features: Vec::new(),
+    };
+    let _ = run.pages.show(0, Some(Page::Account));
+    run.answer(&Request::Status, Ok(initial.clone()));
+    run.answer(&Request::AccountPlan, Ok(Answer::AccountPlan(plan)));
+    let first_a = run.hear(10);
+    let first_b = run.hear(11);
+    assert!(first_a.changed);
+    assert!(first_b.changed);
+    let ticks = u64::from(rdx_app_chrome::hub::QUICK_READS_PER_FULL) + 1;
+    for step in 1..=ticks {
+        let woke = run.pages.woke(step * FOLLOW);
+        assert!(!woke.changed);
+    }
+    run.answer(&Request::Status, Ok(initial));
+    let mut identical_changed = true;
+    let mut saw_status = false;
+    while !saw_status {
+        run.wait_told();
+        let told = run.heard.try_recv().expect("told");
+        let is_watch = matches!(told, Heard::WatchStop(_));
+        let effects = run.pages.heard(ticks * FOLLOW + 1, told);
+        if !is_watch {
+            identical_changed = effects.changed;
+            saw_status = true;
+        }
+    }
+    assert!(!identical_changed);
+    for step in (ticks + 1)..=(2 * ticks) {
+        let woke = run.pages.woke(step * FOLLOW);
+        assert!(!woke.changed);
+    }
+    let Answer::Status(mut updated) = status() else {
+        panic!("status");
+    };
+    updated.lan = setting(Some(true));
+    run.answer(&Request::Status, Ok(Answer::Status(updated)));
+    let changed = run.hear(2 * ticks * FOLLOW + 1);
+    assert!(changed.changed);
+    let _ = run.end();
+}

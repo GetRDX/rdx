@@ -79,6 +79,21 @@ test('native bytes, metadata, execute permission and fixed paths are checked bef
   assert.throws(() => verifiedExecutable(value.wrapper, 'darwin', 'arm64'), /metadata|optional/);
 });
 
+test('multi-chunk native executables pass streaming sha256 verification and reject tail corruption', t => {
+  const value = fixture(t), binary = join(value.native, 'bin/rdx');
+  const payload = Buffer.alloc(200 * 1024, 0x42);
+  for (let i = 0; i < payload.length; i += 4099) payload[i] = i & 0xff;
+  const multiManifest = manifest();
+  multiManifest.targets['darwin-arm64'].size = payload.length;
+  multiManifest.targets['darwin-arm64'].sha256 = createHash('sha256').update(payload).digest('hex');
+  writeFileSync(join(value.wrapper, 'native-manifest.json'), JSON.stringify(multiManifest));
+  writeFileSync(binary, payload, { mode: 0o755 });
+  assert.equal(verifiedExecutable(value.wrapper, 'darwin', 'arm64'), realpathSync(binary));
+  payload[150 * 1024] ^= 0x01;
+  writeFileSync(binary, payload, { mode: 0o755 });
+  assert.throws(() => verifiedExecutable(value.wrapper, 'darwin', 'arm64'), /integrity check/);
+});
+
 test('npm bin symlinks execute the entrypoint even when Node preserves the main symlink', t => {
   const value = fixture(t);
   writeFileSync(join(value.wrapper, 'native-manifest.json'), '{}');

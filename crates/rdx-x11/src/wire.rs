@@ -6,6 +6,7 @@ const MAGIC: &[u8; 8] = b"RDXCAP03";
 const DAMAGE_FLAG_TRACKED: u8 = 0x01;
 const DAMAGE_FLAG_PIXELS: u8 = 0x02;
 const DAMAGE_FLAG_RECT: u8 = 0x04;
+const DAMAGE_FLAG_PIXELS_OMITTED: u8 = 0x08;
 
 #[derive(Debug)]
 pub(crate) enum Packet {
@@ -53,7 +54,12 @@ fn header(packet: &Packet) -> [u8; HEADER_SIZE] {
                 bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
             }
             bytes[40..48].copy_from_slice(&frame.timestamp_us.to_le_bytes());
-            bytes[48..52].copy_from_slice(&(frame.pixels.len() as u32).to_le_bytes());
+            let pixel_len = if frame.pixels_omitted {
+                0_u32
+            } else {
+                frame.pixels.len() as u32
+            };
+            bytes[48..52].copy_from_slice(&pixel_len.to_le_bytes());
             let observed = frame.observation;
             for (offset, value) in [
                 (64, observed.root),
@@ -77,6 +83,9 @@ fn header(packet: &Packet) -> [u8; HEADER_SIZE] {
             }
             if frame.pixels_damaged {
                 damage_flags |= DAMAGE_FLAG_PIXELS;
+            }
+            if frame.pixels_omitted {
+                damage_flags |= DAMAGE_FLAG_PIXELS_OMITTED;
             }
             if let Some(rect) = frame.damage_rect {
                 damage_flags |= DAMAGE_FLAG_RECT;
@@ -149,7 +158,24 @@ fn parse(bytes: &[u8; HEADER_SIZE]) -> Result<Packet, CaptureError> {
             };
             let length = geometry.byte_len()?;
             let timestamp_us = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
-            if integer(bytes, 48) as usize != length
+            let damage_flags = bytes[114];
+            if damage_flags
+                & !(DAMAGE_FLAG_TRACKED
+                    | DAMAGE_FLAG_PIXELS
+                    | DAMAGE_FLAG_RECT
+                    | DAMAGE_FLAG_PIXELS_OMITTED)
+                != 0
+            {
+                return Err(CaptureError::Protocol);
+            }
+            let damage_tracked = damage_flags & DAMAGE_FLAG_TRACKED != 0;
+            let pixels_damaged = damage_flags & DAMAGE_FLAG_PIXELS != 0;
+            let pixels_omitted = damage_flags & DAMAGE_FLAG_PIXELS_OMITTED != 0;
+            if pixels_omitted && (!damage_tracked || pixels_damaged) {
+                return Err(CaptureError::Protocol);
+            }
+            let expected_pixel_len = if pixels_omitted { 0 } else { length };
+            if integer(bytes, 48) as usize != expected_pixel_len
                 || timestamp_us == 0
                 || timestamp_us > crate::MAX_TIMESTAMP_US
             {
@@ -204,12 +230,6 @@ fn parse(bytes: &[u8; HEADER_SIZE]) -> Result<Packet, CaptureError> {
                 }
                 _ => return Err(CaptureError::Protocol),
             };
-            let damage_flags = bytes[114];
-            if damage_flags & !(DAMAGE_FLAG_TRACKED | DAMAGE_FLAG_PIXELS | DAMAGE_FLAG_RECT) != 0 {
-                return Err(CaptureError::Protocol);
-            }
-            let damage_tracked = damage_flags & DAMAGE_FLAG_TRACKED != 0;
-            let pixels_damaged = damage_flags & DAMAGE_FLAG_PIXELS != 0;
             let damage_rect = if damage_flags & DAMAGE_FLAG_RECT != 0 {
                 if !damage_tracked || !pixels_damaged {
                     return Err(CaptureError::Protocol);
@@ -237,23 +257,27 @@ fn parse(bytes: &[u8; HEADER_SIZE]) -> Result<Packet, CaptureError> {
                 damage_tracked,
                 pixels_damaged,
                 damage_rect,
+                pixels_omitted,
             })
         }
         _ => return Err(CaptureError::Protocol),
     };
     let mut canonical = header(&packet);
     if let Packet::Frame(frame) = &packet {
-        canonical[48..52]
-            .copy_from_slice(&(frame.observation.geometry.byte_len()? as u32).to_le_bytes());
+        let expected_pixel_len = frame_pixel_len(frame)?;
+        canonical[48..52].copy_from_slice(&(expected_pixel_len as u32).to_le_bytes());
     }
     if &canonical != bytes {
         return Err(CaptureError::Protocol);
     }
     if let Packet::Frame(frame) = &mut packet {
-        frame
-            .pixels
-            .try_reserve_exact(frame.observation.geometry.byte_len()?)
-            .map_err(|_| CaptureError::Allocation)?;
+        let expected_pixel_len = frame_pixel_len(frame)?;
+        if expected_pixel_len > 0 {
+            frame
+                .pixels
+                .try_reserve_exact(expected_pixel_len)
+                .map_err(|_| CaptureError::Allocation)?;
+        }
         if let Some(cursor) = &mut frame.cursor {
             let length = cursor_len(cursor)?;
             cursor
@@ -263,6 +287,14 @@ fn parse(bytes: &[u8; HEADER_SIZE]) -> Result<Packet, CaptureError> {
         }
     }
     Ok(packet)
+}
+
+fn frame_pixel_len(frame: &BgraFrame) -> Result<usize, CaptureError> {
+    if frame.pixels_omitted {
+        Ok(0)
+    } else {
+        frame.observation.geometry.byte_len()
+    }
 }
 
 /// The bytes of a pointer image of the sample's size, validated and bounded by `MAX_CURSOR_SIDE`.
@@ -281,9 +313,11 @@ pub(crate) fn send(writer: &mut impl Write, packet: &Packet) -> Result<(), Captu
         .write_all(&header(packet))
         .map_err(|_| CaptureError::Io)?;
     if let Packet::Frame(frame) = packet {
-        writer
-            .write_all(&frame.pixels)
-            .map_err(|_| CaptureError::Io)?;
+        if !frame.pixels_omitted {
+            writer
+                .write_all(&frame.pixels)
+                .map_err(|_| CaptureError::Io)?;
+        }
         if let Some(cursor) = &frame.cursor {
             writer
                 .write_all(&cursor.bgra)
@@ -318,8 +352,7 @@ impl Receiver {
                     Some(cursor) => cursor_len(cursor)?.saturating_sub(cursor.bgra.len()),
                     None => 0,
                 };
-                let remaining =
-                    frame.observation.geometry.byte_len()? - frame.pixels.len() + cursor_remaining;
+                let remaining = frame_pixel_len(frame)? - frame.pixels.len() + cursor_remaining;
                 let limit = remaining.min(chunk.len());
                 &mut chunk[..limit]
             } else {
@@ -344,9 +377,10 @@ impl Receiver {
                 }
             } else if let Some(Packet::Frame(frame)) = self.packet.as_mut() {
                 // The frame's pixels first, then the pointer's image.
-                let into_pixels =
-                    (frame.observation.geometry.byte_len()? - frame.pixels.len()).min(read);
-                frame.pixels.extend_from_slice(&chunk[..into_pixels]);
+                let into_pixels = (frame_pixel_len(frame)? - frame.pixels.len()).min(read);
+                if into_pixels > 0 {
+                    frame.pixels.extend_from_slice(&chunk[..into_pixels]);
+                }
                 if let Some(cursor) = &mut frame.cursor {
                     cursor.bgra.extend_from_slice(&chunk[into_pixels..read]);
                 }
@@ -396,6 +430,7 @@ mod tests {
             damage_tracked: false,
             pixels_damaged: true,
             damage_rect: None,
+            pixels_omitted: false,
         })
     }
 
@@ -724,5 +759,86 @@ mod tests {
                 height: 50,
             }
         );
+    }
+
+    #[test]
+    fn cursor_only_pixels_omitted_round_trips_without_frame_bytes_and_rejects_bad_headers() {
+        let Packet::Frame(mut omitted) = with_cursor() else {
+            unreachable!()
+        };
+        omitted.pixels.clear();
+        omitted.damage_tracked = true;
+        omitted.pixels_damaged = false;
+        omitted.pixels_omitted = true;
+        let expected_cursor = omitted.cursor.clone();
+        let mut bytes = Vec::new();
+        send(&mut bytes, &Packet::Frame(omitted)).unwrap();
+        assert_eq!(bytes.len(), HEADER_SIZE + 8);
+        for step in [1, 7, 64 * 1024] {
+            struct Steps(Cursor<Vec<u8>>, usize);
+            impl Read for Steps {
+                fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                    let count = dst.len().min(self.1);
+                    self.0.read(&mut dst[..count])
+                }
+            }
+            let mut reader = Steps(Cursor::new(bytes.clone()), step);
+            let mut receiver = Receiver::new();
+            let packet = loop {
+                if let Some(packet) = receiver.poll(&mut reader).unwrap() {
+                    break packet;
+                }
+            };
+            let Packet::Frame(received) = packet else {
+                panic!("expected frame");
+            };
+            assert!(received.pixels_omitted());
+            assert!(received.is_damage_tracked());
+            assert!(!received.pixels_damaged());
+            assert!(received.pixels.is_empty());
+            assert_eq!(received.pixels.capacity(), 0);
+            assert_eq!(received.cursor, expected_cursor);
+        }
+
+        let Packet::Frame(mut omitted_no_cursor) = frame() else {
+            unreachable!()
+        };
+        omitted_no_cursor.pixels.clear();
+        omitted_no_cursor.damage_tracked = true;
+        omitted_no_cursor.pixels_damaged = false;
+        omitted_no_cursor.pixels_omitted = true;
+        let mut bytes = Vec::new();
+        send(&mut bytes, &Packet::Frame(omitted_no_cursor)).unwrap();
+        assert_eq!(bytes.len(), HEADER_SIZE);
+        let Packet::Frame(received) = Receiver::new()
+            .poll(&mut Cursor::new(bytes))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected frame");
+        };
+        assert!(received.pixels_omitted());
+        assert!(received.pixels.is_empty());
+        assert_eq!(received.cursor, None);
+
+        let valid = header(&frame());
+        let mut bad_unknown = valid;
+        bad_unknown[114] = 0x10;
+        assert!(parse(&bad_unknown).is_err());
+
+        let mut omitted_with_damaged = valid;
+        omitted_with_damaged[48..52].copy_from_slice(&0u32.to_le_bytes());
+        omitted_with_damaged[114] =
+            DAMAGE_FLAG_TRACKED | DAMAGE_FLAG_PIXELS | DAMAGE_FLAG_PIXELS_OMITTED;
+        assert!(parse(&omitted_with_damaged).is_err());
+
+        let mut omitted_untracked = valid;
+        omitted_untracked[48..52].copy_from_slice(&0u32.to_le_bytes());
+        omitted_untracked[114] = DAMAGE_FLAG_PIXELS_OMITTED;
+        assert!(parse(&omitted_untracked).is_err());
+
+        let mut omitted_nonzero_len = valid;
+        omitted_nonzero_len[114] = DAMAGE_FLAG_TRACKED | DAMAGE_FLAG_PIXELS_OMITTED;
+        assert!(parse(&omitted_nonzero_len).is_err());
     }
 }

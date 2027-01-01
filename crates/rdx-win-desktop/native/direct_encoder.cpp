@@ -442,7 +442,7 @@ struct Encoder {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> device_context;
     ComPtr<ID3D11Texture2D> staging;
-    bool is_decoupled = false;
+    std::atomic<bool> is_decoupled{false};
     uint64_t newest_generation = 0;
     uint32_t newest_width = 0;
     uint32_t newest_height = 0;
@@ -1146,7 +1146,7 @@ void fail(Encoder& encoder, int32_t status) {
             encoder.source_device.Reset();
             encoder.device_context.Reset();
             encoder.device.Reset();
-            encoder.is_decoupled = false;
+            encoder.is_decoupled.store(false, std::memory_order_release);
             encoder.newest_width = 0;
             encoder.newest_height = 0;
         }
@@ -1382,16 +1382,30 @@ void copy_scaled_dirty_rects(const std::vector<RECT>& src, uint32_t src_w, uint3
 // Under `lock`, with the newest texture the size the session was opened for. Queues the newest
 // ring slot's picture for the encode about to start, converting to NV12 (or BGRA for HEVC 4:4:4)
 // surface `index`. A rate change is applied first.
-HRESULT queue_picture(Encoder& encoder, uint32_t index, std::vector<RECT>& dirty_out) {
+HRESULT queue_picture(Encoder& encoder, std::unique_lock<std::mutex>& guard, uint32_t index,
+                      std::vector<RECT>& dirty_out) {
     Session& session = encoder.session;
-    // Measured on the PC: the software transform accepts a new mean bit rate mid-stream and
-    // keeps its frames the size they were (20 Mbps to 300 kbps, CBR, 1280x720 page flips at
-    // 30 fps: 6740 B, then 6762 B), so it is not asked.
-    const uint32_t mean_bitrate = transform_bitrate(encoder.config.bitrate_bps);
+    const uint32_t read_slot = encoder.newest_slot % kSharedRingSlots;
+    ComPtr<ID3D11Texture2D> source = encoder.ring[read_slot].enc_texture;
+    if (!encoder.has_newest_frame || !source) return E_UNEXPECTED;
+    const bool rate_dirty = encoder.rate_dirty;
+    const Config rate_config = encoder.config;
+    encoder.rate_dirty = false;
+    ComPtr<IDXGIKeyedMutex> enc_mutex = encoder.ring[read_slot].enc_mutex;
+    const bool keyed = encoder.is_decoupled.load(std::memory_order_acquire) && enc_mutex != nullptr;
+    const uint64_t read_generation = encoder.newest_generation;
+    copy_scaled_dirty_rects(encoder.newest_dirty_rects, encoder.newest_width, encoder.newest_height,
+                            session.width, session.height, dirty_out);
+    encoder.encode_in_use_slot = static_cast<int32_t>(read_slot);
+    guard.unlock();
+
+    bool has_new_caps = false;
+    uint32_t new_caps = 0;
+    const uint32_t mean_bitrate = transform_bitrate(rate_config.bitrate_bps);
     if (session.is_nvenc) {
-        if (encoder.rate_dirty) {
-            const uint32_t frame_rate = rdx_capture_level_fps(session.width, session.height, encoder.config.expected_fps);
-            const uint32_t max_qp = encoder.config.max_qp;
+        if (rate_dirty) {
+            const uint32_t frame_rate = rdx_capture_level_fps(session.width, session.height, rate_config.expected_fps);
+            const uint32_t max_qp = rate_config.max_qp;
             if (mean_bitrate != session.bitrate || frame_rate != session.expected_fps || max_qp != session.max_qp) {
                 if (session.nvenc->reconfigure(mean_bitrate, frame_rate, max_qp)) {
                     session.bitrate = mean_bitrate;
@@ -1401,15 +1415,14 @@ HRESULT queue_picture(Encoder& encoder, uint32_t index, std::vector<RECT>& dirty
                     uint32_t caps = rdx_win_enc::kCapNvenc;
                     if (session.nvenc->gdr_enabled()) caps |= rdx_win_enc::kCapGdr;
                     if (session.nvenc->rpi_enabled()) caps |= rdx_win_enc::kCapRpi;
-                    encoder.session_caps = caps;
+                    new_caps = caps;
+                    has_new_caps = true;
                 } else {
                     session.is_rate_waiting = true;
                 }
             }
         }
-    } else if (encoder.rate_dirty && mean_bitrate != session.bitrate) {
-        // Attempt dynamic bitrate update on hardware MFT (H.264/HEVC/AV1); if the MFT refuses
-        // it, fall back safely to session reopen + IDR via `is_rate_waiting`.
+    } else if (rate_dirty && mean_bitrate != session.bitrate) {
         session.is_rate_waiting =
             session.is_software ||
             FAILED(set_codec(session.codec.Get(), CODECAPI_AVEncCommonMeanBitRate, mean_bitrate));
@@ -1418,55 +1431,57 @@ HRESULT queue_picture(Encoder& encoder, uint32_t index, std::vector<RECT>& dirty
             apply_vbv_limits(session.codec.Get(), mean_bitrate);
         }
     }
-    encoder.rate_dirty = false;
-    mirror_rate(encoder);
 
-    const uint32_t read_slot = encoder.newest_slot % kSharedRingSlots;
-    ID3D11Texture2D* source = encoder.ring[read_slot].enc_texture.Get();
-    if (!encoder.has_newest_frame || !source) return E_UNEXPECTED;
-    copy_scaled_dirty_rects(encoder.newest_dirty_rects, encoder.newest_width, encoder.newest_height,
-                            session.width, session.height, dirty_out);
-    encoder.encode_in_use_slot = static_cast<int32_t>(read_slot);
-    IDXGIKeyedMutex* enc_mutex = encoder.ring[read_slot].enc_mutex.Get();
-    const bool keyed = encoder.is_decoupled && enc_mutex != nullptr;
+    HRESULT converted = S_OK;
+    bool acquired = false;
     if (keyed) {
         if (enc_mutex->AcquireSync(0, 100) != S_OK) {
-            encoder.encode_in_use_slot = -1;
-            return E_FAIL;
+            converted = E_FAIL;
+        } else {
+            acquired = true;
         }
     }
-    HRESULT converted = S_OK;
-    if (session.is_bgra_444() && !session.processor) {
-        // 1:1 BGRA for HEVC 4:4:4: direct GPU CopyResource with zero colour-space conversion.
-        session.context->CopyResource(session.surfaces[index].Get(), source);
-    } else {
-        if (session.input_generation != encoder.newest_generation) {
-            for (auto& view : session.ring_inputs) view.Reset();
-            session.input_generation = encoder.newest_generation;
+    if (SUCCEEDED(converted)) {
+        if (session.is_bgra_444() && !session.processor) {
+            session.context->CopyResource(session.surfaces[index].Get(), source.Get());
+        } else {
+            if (session.input_generation != read_generation) {
+                for (auto& view : session.ring_inputs) view.Reset();
+                session.input_generation = read_generation;
+            }
+            if (!session.ring_inputs[read_slot]) {
+                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC view{};
+                view.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                converted = session.video_device->CreateVideoProcessorInputView(
+                    source.Get(), session.enumerator.Get(), &view, &session.ring_inputs[read_slot]);
+            }
+            if (SUCCEEDED(converted)) {
+                D3D11_VIDEO_PROCESSOR_STREAM stream{};
+                stream.Enable = TRUE;
+                stream.pInputSurface = session.ring_inputs[read_slot].Get();
+                converted = session.video_context->VideoProcessorBlt(
+                    session.processor.Get(), session.outputs[index].Get(), 0, 1, &stream);
+            }
         }
-        if (!session.ring_inputs[read_slot]) {
-            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC view{};
-            view.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-            converted = session.video_device->CreateVideoProcessorInputView(
-                source, session.enumerator.Get(), &view, &session.ring_inputs[read_slot]);
+        if (acquired) {
+            enc_mutex->ReleaseSync(0);
         }
         if (SUCCEEDED(converted)) {
-            D3D11_VIDEO_PROCESSOR_STREAM stream{};
-            stream.Enable = TRUE;
-            stream.pInputSurface = session.ring_inputs[read_slot].Get();
-            converted = session.video_context->VideoProcessorBlt(
-                session.processor.Get(), session.outputs[index].Get(), 0, 1, &stream);
+            session.context->Flush();
         }
     }
-    if (keyed) {
-        enc_mutex->ReleaseSync(0);
+    enc_mutex.Reset();
+    source.Reset();
+
+    guard.lock();
+    if (encoder.encode_in_use_slot == static_cast<int32_t>(read_slot)) {
+        encoder.encode_in_use_slot = -1;
     }
-    encoder.encode_in_use_slot = -1;
-    if (FAILED(converted)) return converted;
-    // The encoder waits on this conversion from its own queue; without a flush the
-    // driver batches it for several milliseconds (measured 2-20 ms at 1280x720).
-    session.context->Flush();
-    return S_OK;
+    if (has_new_caps) {
+        encoder.session_caps = new_caps;
+    }
+    mirror_rate(encoder);
+    return converted;
 }
 
 // Starts an encode of the pending buffer when running, nothing is in flight, the transform
@@ -1609,12 +1624,28 @@ HRESULT try_encode(Encoder& encoder, bool may_drain = true) {
     uint64_t submitted_before = 0, epoch_before = 0;
     std::vector<RECT> dirty_rects;
     {
-        std::lock_guard<std::mutex> guard(encoder.lock);
+        std::unique_lock<std::mutex> guard(encoder.lock);
         if (!encoder.running || !encoder.pending || encoder.newest_width != width ||
             encoder.newest_height != height || encoder.device != device) return S_OK;
-        const HRESULT queued = queue_picture(encoder, index, dirty_rects);
+        capture_us = encoder.newest_capture_us;
+        refresh = encoder.pending_refresh;
+        submitted_before = encoder.stats.submitted;
+        epoch_before = encoder.epoch;
+        const uint64_t read_generation = encoder.newest_generation;
+        const HRESULT queued = queue_picture(encoder, guard, index, dirty_rects);
         if (FAILED(queued)) return queued;
-        encoder.pending = false;
+        if (!encoder.running || encoder.epoch != epoch_before) {
+            const bool need_wake = encoder.running && encoder.pending;
+            guard.unlock();
+            if (need_wake) SetEvent(encoder.box->wake);
+            return S_OK;
+        }
+        const bool newer_arrived =
+            encoder.stats.submitted != submitted_before || encoder.newest_generation != read_generation;
+        if (!newer_arrived) {
+            encoder.pending = false;
+            encoder.pending_refresh = false;
+        }
         encoder.cap_holding = false;
         encoder.gate_holding = false;
         key = encoder.force_key;
@@ -1622,7 +1653,6 @@ HRESULT try_encode(Encoder& encoder, bool may_drain = true) {
         rpi_recovery = !key && session.rpi_recovery_pending;
         session.rpi_recovery_pending = false;
         encoder.rpi_recovery_due = false;
-        capture_us = encoder.newest_capture_us;
         encoder.in_flight = true;
         encoder.in_flight_recovery = rpi_recovery;
         encoder.in_flight_epoch = encoder.epoch;
@@ -1630,10 +1660,6 @@ HRESULT try_encode(Encoder& encoder, bool may_drain = true) {
         started_us = encoder.in_flight_since;
         cap_next_before = encoder.cap_next_us;
         last_start_before = encoder.last_start_us;
-        refresh = encoder.pending_refresh;
-        encoder.pending_refresh = false;
-        submitted_before = encoder.stats.submitted;
-        epoch_before = encoder.epoch;
         // A forced key frame is never held but spends the interval like a capture (docs/direct.md §8.3).
         if (!refresh || key) cap_started(encoder, encoder.in_flight_since);
         encoder.in_flight_capture_us = capture_us;
@@ -2159,7 +2185,7 @@ bool create_encode_device_for(ID3D11Device* source_device, ComPtr<ID3D11Device>&
 bool create_newest_surfaces(Encoder& encoder, uint32_t width, uint32_t height) {
     reset_ring(encoder);
 
-    if (encoder.is_decoupled && encoder.device && encoder.device != encoder.source_device) {
+    if (encoder.is_decoupled.load(std::memory_order_relaxed) && encoder.device && encoder.device != encoder.source_device) {
         D3D11_TEXTURE2D_DESC shared_desc{};
         shared_desc.Width = width;
         shared_desc.Height = height;
@@ -2209,7 +2235,7 @@ bool create_newest_surfaces(Encoder& encoder, uint32_t width, uint32_t height) {
             return true;
         }
         // OpenSharedResource1 / keyed-mutex unavailable: fall back cleanly to same-device path.
-        encoder.is_decoupled = false;
+        encoder.is_decoupled.store(false, std::memory_order_release);
         encoder.device = encoder.source_device;
         encoder.device_context = encoder.source_context;
         ensure_multithread(encoder.source_device.Get());
@@ -2247,9 +2273,9 @@ bool ensure_ring_for(Encoder& encoder, ID3D11Device* source_device, uint32_t wid
         encoder.device.Reset();
         encoder.device_context.Reset();
         if (create_encode_device_for(source_device, encoder.device, encoder.device_context)) {
-            encoder.is_decoupled = true;
+            encoder.is_decoupled.store(true, std::memory_order_release);
         } else {
-            encoder.is_decoupled = false;
+            encoder.is_decoupled.store(false, std::memory_order_release);
             ensure_multithread(source_device);
             encoder.device = source_device;
             encoder.device_context = encoder.source_context;
@@ -2308,8 +2334,7 @@ extern "C" int32_t rdx_win_encoder_is_nvenc(const RdxWinEncoder* raw) {
 extern "C" int32_t rdx_win_encoder_is_decoupled(const RdxWinEncoder* raw) {
     if (!raw) return 0;
     const auto* encoder = reinterpret_cast<const Encoder*>(raw);
-    std::lock_guard<std::mutex> guard(encoder->lock);
-    return encoder->is_decoupled ? 1 : 0;
+    return encoder->is_decoupled.load(std::memory_order_acquire) ? 1 : 0;
 }
 
 // Development override (RDX_DIRECT_MEDIA_ENCODER=mft): force Media Foundation transforms instead of NVENC.
@@ -2464,7 +2489,7 @@ extern "C" ID3D11Texture2D* rdx_win_encoder_acquire_write_slot(void* raw_encoder
             slot = 0;
         }
         tex = encoder->ring[slot].src_texture;
-        if (encoder->is_decoupled) mtx = encoder->ring[slot].src_mutex;
+        if (encoder->is_decoupled.load(std::memory_order_relaxed)) mtx = encoder->ring[slot].src_mutex;
         if (!tex) return nullptr;
         encoder->write_in_use_slot = static_cast<int32_t>(slot);
         encoder->active_write_texture = tex;
@@ -2766,7 +2791,7 @@ extern "C" uint32_t rdx_win_encoder_copy_newest(Encoder* encoder, uint8_t* out, 
         if (FAILED(encoder->device->CreateTexture2D(&desc, nullptr, &encoder->staging))) return kFailed;
     }
     IDXGIKeyedMutex* enc_mtx = encoder->ring[read_slot].enc_mutex.Get();
-    const bool keyed = encoder->is_decoupled && enc_mtx != nullptr;
+    const bool keyed = encoder->is_decoupled.load(std::memory_order_relaxed) && enc_mtx != nullptr;
     if (keyed && enc_mtx->AcquireSync(0, 100) != S_OK) return kFailed;
     encoder->device_context->CopyResource(encoder->staging.Get(), enc_tex);
     if (keyed) enc_mtx->ReleaseSync(0);

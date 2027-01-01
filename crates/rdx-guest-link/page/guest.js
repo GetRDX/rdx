@@ -454,20 +454,79 @@ function buildPopoverStats(session, now) {
   };
 }
 
+let isStatsPopoverOpen = false;
+
+function requestWorkerStats(session) {
+  if (videoWorker && session.workerSessionId != null) {
+    videoWorker.postMessage({ type: "stats", sessionId: session.workerSessionId });
+  }
+}
+
+function syncDiagnosticsMode(session) {
+  if (!session || isOver(session) || !session.tab || session.socket?.readyState !== WebSocket.OPEN) return;
+  if (typeof session.tab.sendDiagnosticsMode !== "function") return;
+  if (isStatsPopoverOpen) {
+    if (!session.offersDiagnostics || session.diagnosticsModeSent) return;
+    try {
+      const msg = session.tab.sendDiagnosticsMode(true);
+      if (msg && msg.length > 0) {
+        session.socket.send(msg);
+        session.diagnosticsModeSent = true;
+        diagnostics.recordEvent("diagnostics_enabled");
+      }
+    } catch (_error) {
+    }
+  } else if (session.diagnosticsModeSent) {
+    session.diagnosticsModeSent = false;
+    try {
+      const msg = session.tab.sendDiagnosticsMode(false);
+      if (msg && msg.length > 0) {
+        session.socket.send(msg);
+      }
+    } catch (_error) {
+    }
+  }
+}
+
+function stopDiagnosticsPolling(session) {
+  if (!session) return;
+  clearTimeout(session.diagnosticsTimer);
+  session.diagnosticsTimer = null;
+}
+
 function exportDiagnostics() {
-  const live = current && !isOver(current) ? collectTelemetry(current, performance.now()) : null;
-  return diagnostics.formatExport(live);
+  if (current && !isOver(current)) {
+    pollP2pStats(current);
+    requestWorkerStats(current);
+    if (
+      current.offersDiagnostics
+      && !current.diagnosticsModeSent
+      && current.socket?.readyState === WebSocket.OPEN
+      && typeof current.tab?.sendDiagnosticsMode === "function"
+    ) {
+      try {
+        const msg = current.tab.sendDiagnosticsMode(true);
+        if (msg && msg.length > 0) {
+          current.socket.send(msg);
+          current.diagnosticsModeSent = true;
+          diagnostics.recordEvent("diagnostics_enabled");
+        }
+      } catch (_error) {
+      }
+    }
+    const live = collectTelemetry(current, performance.now());
+    return diagnostics.formatExport(live);
+  }
+  return diagnostics.formatExport(null);
 }
 
 function scheduleDiagnosticsSample(session) {
-  if (isOver(session) || !session.admitted || session.diagnosticsTimer !== null) return;
+  if (!isStatsPopoverOpen || isOver(session) || !session.admitted || session.diagnosticsTimer !== null) return;
   session.diagnosticsTimer = setTimeout(() => {
     session.diagnosticsTimer = null;
-    if (isOver(session) || !session.admitted) return;
+    if (!isStatsPopoverOpen || isOver(session) || !session.admitted) return;
     pollP2pStats(session);
-    if (videoWorker && session.workerSessionId != null) {
-      videoWorker.postMessage({ type: "stats", sessionId: session.workerSessionId });
-    }
+    requestWorkerStats(session);
     diagnostics.sample(collectTelemetry(session, performance.now()));
     scheduleDiagnosticsSample(session);
   }, DIAGNOSTICS_SAMPLE_MS);
@@ -477,6 +536,21 @@ const chrome = createChrome({
   onDisconnect: disconnect,
   getStats: (now) => (current ? buildPopoverStats(current, now) : null),
   onCopyDiagnostics: exportDiagnostics,
+  onStatsOpenChange: (isOpen) => {
+    isStatsPopoverOpen = Boolean(isOpen);
+    const session = current;
+    if (!session || isOver(session)) return;
+    syncDiagnosticsMode(session);
+    if (isStatsPopoverOpen) {
+      if (session.admitted) {
+        pollP2pStats(session);
+        requestWorkerStats(session);
+        scheduleDiagnosticsSample(session);
+      }
+    } else {
+      stopDiagnosticsPolling(session);
+    }
+  },
   onPointerLock: (enabled) => pointer.setRelativeMode(enabled),
   onSoundToggle: (muted) => {
     isSoundMuted = muted;
@@ -1266,20 +1340,26 @@ function resumeRecovery(prompt = false) {
 
 // The page package can still be loading when a first connection starts or drops, and its words
 // throw until it has loaded: the sentence waits for it, and connecting/recovery do not.
-function showStatusWhenReady(expectedState, readSentence) {
+function showStatusWhenReady(expectedState, readSentence, fallback = null) {
   const put = () => {
     if (state === expectedState) document.getElementById("m").textContent = readSentence();
   };
-  if (isPackageReady) put();
-  else packageLoaded.then((isLoaded) => isLoaded && put());
+  if (isPackageReady) {
+    put();
+  } else {
+    if (fallback !== null && state === expectedState) {
+      document.getElementById("m").textContent = fallback;
+    }
+    packageLoaded.then((isLoaded) => isLoaded && put());
+  }
 }
 
 function showConnecting() {
-  showStatusWhenReady("opening", connectingSentence);
+  showStatusWhenReady("opening", connectingSentence, "Connecting…");
 }
 
 function showReconnecting() {
-  showStatusWhenReady("reconnecting", reconnectingSentence);
+  showStatusWhenReady("reconnecting", reconnectingSentence, "Reconnecting…");
 }
 
 function transportClosed(session, event) {
@@ -1954,7 +2034,10 @@ function handle(session, step) {
       session.admitted = true;
       hasBeenAdmitted = true;
       diagnostics.recordEvent("admitted", { input: Boolean(step.input) });
-      scheduleDiagnosticsSample(session);
+      if (isStatsPopoverOpen) {
+        syncDiagnosticsMode(session);
+        scheduleDiagnosticsSample(session);
+      }
       waitForMedia(session);
       session.isGranted = step.input;
       chrome.setInput(step.input);
@@ -1995,16 +2078,9 @@ function handle(session, step) {
           return;
         }
       }
-      if (step.offersDiagnostics && session.socket.readyState === WebSocket.OPEN) {
-        try {
-          const msg = session.tab.sendDiagnosticsMode(true);
-          if (msg && msg.length > 0) {
-            session.socket.send(msg);
-            diagnostics.recordEvent("diagnostics_enabled");
-          }
-        } catch (_error) {
-          // Diagnostics telemetry is optional; never end a session if opt-in fails.
-        }
+      if (step.offersDiagnostics) {
+        session.offersDiagnostics = true;
+        syncDiagnosticsMode(session);
       }
       if (step.offersMicrophone) {
         const mic = ensureMic(session);
@@ -2138,6 +2214,8 @@ function startSession(replacement = false, handout = null) {
     isGranted: false,
     // Whether the host's offer carried keys: until it did, no key is sent.
     offersKeys: false,
+    offersDiagnostics: false,
+    diagnosticsModeSent: false,
     admitted: false,
     replacement,
     retired: false,
@@ -2679,14 +2757,14 @@ window.addEventListener("touchstart", (event) => {
     clearTimeout(pinchTimer);
     pinchTimer = null;
   }
-});
+}, { passive: true });
 const onTouchEnd = (event) => {
   const wasPinching = activePinchTouches >= 2;
   activePinchTouches = event.touches?.length ?? 0;
   if (wasPinching && activePinchTouches < 2) schedulePinchFit();
 };
-window.addEventListener("touchend", onTouchEnd);
-window.addEventListener("touchcancel", onTouchEnd);
+window.addEventListener("touchend", onTouchEnd, { passive: true });
+window.addEventListener("touchcancel", onTouchEnd, { passive: true });
 
 async function begin() {
   if (web?.broken) {

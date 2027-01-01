@@ -44,6 +44,11 @@ opt-level = 3
 [profile.dev.package.argon2]
 opt-level = 3
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 # LAN pairing's OPAQUE crates without elliptic-curve, so no crypto-bigint 0.5 (RUSTSEC-2026-0387) is in the graph,
 # and `sctp-proto` tuned for WAN WebRTC DataChannel video streaming (vendor/README.md).
 [patch.crates-io]

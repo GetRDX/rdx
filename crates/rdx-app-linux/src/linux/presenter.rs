@@ -402,8 +402,6 @@ impl Renderer {
             if check_gl_error && (self.gl.get_error())() != gl::NO_ERROR {
                 self.drain_gl_errors();
                 self.destroy_egl_images();
-                self.dmabuf_leases[1] = self.dmabuf_leases[0].take();
-                self.picture = None;
                 self.was_dmabuf = true;
                 self.dmabuf_caps = None;
                 return false;

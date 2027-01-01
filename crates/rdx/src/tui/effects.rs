@@ -793,8 +793,14 @@ type LanRead = (Option<bool>, crate::host_lan::Answer);
 /// choice to share this computer's sound, and the saved choice to allow direct peer-to-peer
 /// upgrades, each with what the host that `status` found does about it, by one read of that
 /// host's own report. Reading them opens no pairing storage.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+type MicCache = rdx_ops::doctor_components::VirtualMicCache;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+type MicCache = ();
+
 fn read_settings(
     status: &host_status::HostStatus,
+    mic_cache: &mut MicCache,
 ) -> (
     LanRead,
     media_route::Read,
@@ -814,7 +820,7 @@ fn read_settings(
         lan,
         media,
         audio_read(&running, &report),
-        mic_read(&running, &report),
+        mic_read(&running, &report, mic_cache),
         p2p_read(&running, &report),
     )
 }
@@ -851,12 +857,17 @@ fn audio_read(
 fn mic_read(
     running: &crate::host_access::rule::Running,
     report: &rdx_session::access::Report,
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        allow(unused_variables)
+    )]
+    mic_cache: &mut MicCache,
 ) -> host_mic::Read {
     if !host_mic::IS_SUPPORTED {
         return host_mic::Read::off_without_host();
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let driver = rdx::doctor_components::inspect_virtual_mic().doctor_state();
+    let driver = mic_cache.inspect().doctor_state();
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let driver = rdx_words::mic::doctor::DoctorState::Unsupported;
     host_mic::Read {
@@ -1007,6 +1018,7 @@ fn spawn_host_loader(
     poll: impl Fn() -> (host_status::HostStatus, Option<SignIn>) + Send + 'static,
 ) -> Sender<u64> {
     let own_node = host_access::OwnNode::default();
+    let mut mic_cache = MicCache::default();
     let sign_in_to = messages.clone();
     let read = move || {
         let (status, sign_in) = poll();
@@ -1014,7 +1026,7 @@ fn spawn_host_loader(
             // Ahead of the read it belongs to. A closed channel means the interface left.
             let _ = sign_in_to.send(Msg::HostSignIn(sign_in));
         }
-        let (lan, media, audio, mic, p2p) = read_settings(&status);
+        let (lan, media, audio, mic, p2p) = read_settings(&status, &mut mic_cache);
         let access = host_access::read(&status, &own_node);
         (status, lan, media, audio, mic, p2p, access)
     };
@@ -1037,10 +1049,10 @@ fn spawn_host_loader(
 
 /// Runs `job` for the newest queued request and posts one message. Requests that arrive while a
 /// job runs collapse into a single follow-up, so presses of `r` never pile up probes.
-fn spawn_loader<T, J, W>(messages: &Sender<Msg>, job: J, wrap: W) -> Sender<u64>
+fn spawn_loader<T, J, W>(messages: &Sender<Msg>, mut job: J, wrap: W) -> Sender<u64>
 where
     T: Send + 'static,
-    J: Fn() -> T + Send + 'static,
+    J: FnMut() -> T + Send + 'static,
     W: Fn(u64, T) -> Msg + Send + 'static,
 {
     spawn_request_loader(messages, move |_: &u64| job(), wrap)
@@ -1048,11 +1060,11 @@ where
 
 /// The same for a load whose request says what to load: `job` is given the newest queued
 /// request, and the ones it replaced are never run.
-fn spawn_request_loader<R, T, J, W>(messages: &Sender<Msg>, job: J, wrap: W) -> Sender<R>
+fn spawn_request_loader<R, T, J, W>(messages: &Sender<Msg>, mut job: J, wrap: W) -> Sender<R>
 where
     R: Send + 'static,
     T: Send + 'static,
-    J: Fn(&R) -> T + Send + 'static,
+    J: FnMut(&R) -> T + Send + 'static,
     W: Fn(R, T) -> Msg + Send + 'static,
 {
     let (requests, queue) = mpsc::channel::<R>();

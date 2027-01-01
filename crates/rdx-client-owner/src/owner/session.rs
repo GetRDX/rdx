@@ -406,8 +406,23 @@ impl Job {
                 self.permit(SessionEvent::Connecting).await?;
                 let target = public_target(target)?;
                 self.step(AttemptStep::CheckingStatus);
+                let tailscale = match self
+                    .until_stopped(tokio::task::spawn_blocking(
+                        rdx_session::find_local_tailscale,
+                    ))
+                    .await?
+                {
+                    Ok(Ok(found)) => found.into_local(),
+                    Ok(Err(_)) | Err(_) => {
+                        return Err(tailscale_failure(rdx_session::Error::DaemonUnavailable));
+                    }
+                };
                 let observed = self
-                    .until_stopped(Session::query_status(&target))
+                    .until_stopped(Session::query_status_asking(
+                        &target,
+                        Arc::clone(&tailscale),
+                        rdx_session::StatusCheck::BeforeJoin,
+                    ))
                     .await?
                     .map_err(tailscale_failure)?;
                 check_instance(expected_instance.as_ref(), &observed.host.instance)?;
@@ -423,12 +438,13 @@ impl Job {
                 .await?;
                 self.step(AttemptStep::RequestingDesktop);
                 let request = self.request.clone();
-                self.until_stopped(Session::connect_desktop_with(
+                self.until_stopped(Session::connect_desktop_asking(
                     DesktopTarget::Observed {
                         address: observed.address,
                         host: observed.host,
                     },
                     request,
+                    tailscale,
                 ))
                 .await?
                 .map(|session| (session, None))

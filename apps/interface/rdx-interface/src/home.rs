@@ -204,6 +204,7 @@ pub struct Home {
     /// a row shows its given name as its title. Read once off the main thread as the window
     /// starts, and None until then.
     given_names: Option<Arc<GivenNames>>,
+    given_name_cache: HashMap<String, String>,
     /// What the latest snapshot says of macOS's Local Network answer, where there is something
     /// to do about it: the Computers page's banner.
     local_network: Option<LocalNetworkAlert>,
@@ -293,6 +294,7 @@ impl Home {
             }),
             cx.on_focus_lost(window, |home, window, cx| home.recover_focus(window, cx)),
             cx.subscribe_in(&parts.hub, window, Self::on_hub_event),
+            cx.observe(&parts.hub, |_, _, cx| cx.notify()),
         ];
         // The timed checks count from the home window's opening.
         let update_runner = cx.new(|cx| UpdateRunner::new(parts.faults, cx));
@@ -341,11 +343,16 @@ impl Home {
         // Nothing holds focus at launch, so Tab would do nothing until a click: the search
         // field takes it, and the window's content is reachable at once (G-1 item 8).
         window.focus(&search.focus_handle(cx), cx);
+        let settings_root = parts
+            .platform
+            .as_ref()
+            .and_then(|platform| platform.settings_root());
         let settings = cx.new(|cx| {
             SettingsPage::new(
                 parts.hub.clone(),
                 update_runner.clone(),
                 parts.faults,
+                settings_root,
                 window,
                 cx,
             )
@@ -389,6 +396,7 @@ impl Home {
             list_controls: list_controls::ListControls::new(cx),
             device_sheet: device_sheet::DeviceSheetUi::new(window, cx),
             given_names: None,
+            given_name_cache: HashMap::new(),
             local_network: None,
             search,
             search_text: String::new(),
@@ -491,11 +499,59 @@ impl Home {
             let _ = home.update(cx, |home, cx| {
                 if home.given_names.is_none() {
                     home.given_names = Some(names);
-                    cx.notify();
+                    home.sync_given_names_from_list();
+                    if !home.search_text.is_empty() {
+                        home.narrow(cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
             });
         })
         .detach();
+    }
+
+    fn sync_given_names(&mut self, rows: &[rdx_viewer_core::facade::DeviceRow]) {
+        self.given_name_cache.clear();
+        let Some(names) = &self.given_names else {
+            return;
+        };
+        for row in rows {
+            if let Some(given) = names.name_for(row.id.clone()) {
+                self.given_name_cache.insert(row.id.clone(), given);
+            }
+        }
+    }
+
+    fn sync_given_names_from_list(&mut self) {
+        self.given_name_cache.clear();
+        let Some(names) = &self.given_names else {
+            return;
+        };
+        for row in self.list.rows() {
+            if let Some(given) = names.name_for(row.id.clone()) {
+                self.given_name_cache.insert(row.id.clone(), given);
+            }
+        }
+    }
+
+    pub(super) fn update_given_name_cache(
+        &mut self,
+        row_id: &str,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        match name {
+            Some(name) => {
+                self.given_name_cache.insert(row_id.to_owned(), name);
+            }
+            None => {
+                self.given_name_cache.remove(row_id);
+            }
+        }
+        if !self.search_text.is_empty() {
+            self.narrow(cx);
+        }
     }
 
     /// Reads the directory on the main thread, as its wake asks.
@@ -508,9 +564,11 @@ impl Home {
             self.read_later(slow - now, cx);
             return;
         }
-        let snapshot = Snapshot::of(&directory, &self.search_text).with_faults(&self.faults);
+        let snapshot = Snapshot::of(&directory).with_faults(&self.faults);
+        self.sync_given_names(&snapshot.rows);
         self.note_local_network(snapshot.read, snapshot.alert.clone(), cx);
-        self.list.read(snapshot, now);
+        self.list
+            .read(snapshot, &self.search_text, &self.given_name_cache, now);
         self.keep_row_focus(cx);
         self.paired_pass();
         self.should_reveal_focus = true;
@@ -614,8 +672,8 @@ impl Home {
     /// Shows every currently hidden device group.
     fn show_all_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(directory) = &self.directory {
-            for group in rdx_viewer_core::facade::DeviceGroup::ALL {
-                directory.set_group_hidden(group, false);
+            for hidden in directory.hidden_groups() {
+                directory.set_group_hidden(hidden.group, false);
             }
         }
         window.focus(&self.search.focus_handle(cx), cx);
@@ -664,12 +722,7 @@ impl Home {
     /// The search changed: the directory's rows are narrowed again by it. No pass answered, so
     /// the list's wait goes on as it was.
     fn narrow(&mut self, cx: &mut Context<Self>) {
-        let Some(directory) = self.directory.clone() else {
-            return;
-        };
-        let snapshot = Snapshot::of(&directory, &self.search_text).with_faults(&self.faults);
-        self.note_local_network(snapshot.read, snapshot.alert.clone(), cx);
-        self.list.search(snapshot);
+        self.list.narrow(&self.search_text, &self.given_name_cache);
         self.keep_row_focus(cx);
         cx.notify();
     }

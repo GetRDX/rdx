@@ -1195,6 +1195,9 @@ impl Shell {
         if !mouse.has_motion() || !self.has_focus.get() || self.chrome.is_capturing() {
             return;
         }
+        if self.title_press_moved() {
+            return;
+        }
         let is_captured = self.buttons.borrow().is_any_down();
         let mut point = POINT::default();
         // SAFETY: plain queries with a point that lives for the calls, for this thread's window.
@@ -1213,10 +1216,18 @@ impl Shell {
             return;
         }
         let at = (point.x, point.y);
-        if self.chrome.hit(at) || self.wire(at).is_none() {
+        if self.chrome.hit(at) {
             return;
         }
-        self.pointer_moved(at, WPARAM(0), LPARAM(0));
+        let Some((x, y)) = self.wire(at) else {
+            return;
+        };
+        if let Some(session) = self.session() {
+            self.last_point.set((x, y));
+            if self.pointer_dedupe.accept((x, y)) {
+                session.pointer(x, y);
+            }
+        }
     }
 
     /// Every key goes to the core while the window has the keyboard, whether or not input

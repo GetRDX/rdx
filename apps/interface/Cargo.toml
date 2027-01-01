@@ -10,6 +10,7 @@ resolver = "2"
 # differ, so a version bump changes this line and this workspace's Cargo.lock with the root's.
 version = "0.3.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/getrdx/rdx"
 publish = false
@@ -25,6 +26,7 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = "symbols"
 
 [workspace.dependencies]
 # Zed f816e1f, the gpui-pre snapshot.

@@ -269,6 +269,16 @@ impl GuestTab {
         let json = self.datagram_input_pressure_json();
         json_parse(&json)
     }
+
+    #[wasm_bindgen(js_name = datagramInputCadenceMs)]
+    pub fn datagram_input_cadence_ms(&self) -> f64 {
+        let pressure = if self.refused {
+            InputPressure::default()
+        } else {
+            self.session.datagram_input_pressure()
+        };
+        input_cadence_ms(pressure)
+    }
 }
 
 impl GuestTab {
@@ -533,6 +543,31 @@ fn refusal_code(refusal: Refusal) -> u8 {
 
 fn fallback_code(fallback: Fallback) -> u8 {
     fallback as u8
+}
+
+pub(crate) fn input_cadence_ms(pressure: InputPressure) -> f64 {
+    const MOTION_EVERY_MS: f64 = 8.0;
+    const MOTION_PRESSURE_MAX_MS: f64 = 50.0;
+    if pressure.outstanding_cap == 0 {
+        return MOTION_EVERY_MS;
+    }
+    let cap = pressure.outstanding_cap as f64;
+    let in_flight = pressure.reliable_in_flight as f64;
+    let waiting = pressure.reliable_waiting as f64;
+    let srtt_ms = (pressure.srtt_us as f64) / 1000.0;
+    let srtt_paced = if srtt_ms > 0.0 {
+        srtt_ms / (cap * 0.75)
+    } else {
+        0.0
+    };
+    if waiting > 0.0 {
+        let waiting_paced = MOTION_EVERY_MS * 2.0 + waiting * 2.0;
+        return MOTION_PRESSURE_MAX_MS.min(srtt_paced.max(waiting_paced));
+    }
+    if in_flight >= cap * 0.5 && srtt_paced > MOTION_EVERY_MS {
+        return MOTION_PRESSURE_MAX_MS.min(srtt_paced);
+    }
+    MOTION_EVERY_MS
 }
 
 /// A sound packet by either path, as a stream sound's step.

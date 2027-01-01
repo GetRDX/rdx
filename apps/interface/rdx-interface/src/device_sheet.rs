@@ -106,6 +106,10 @@ pub fn actions(row: &DeviceRow, offers: Offers) -> Vec<Action> {
     actions
 }
 
+pub fn has_actions(row: &DeviceRow, offers: Offers) -> bool {
+    can_list_apps(row) || (offers.has_names && can_rename(row)) || !row.addresses.is_empty()
+}
+
 /// Whether the plan locks streaming one app, by the hub's `unlocks`: only a plan that says so
 /// does. One not read yet counts as unlocked, as on Windows, and the bridge's join refuses a
 /// locked one anyway.
@@ -437,7 +441,26 @@ mod tests {
         ];
         for (index, (row, offers, expected)) in cases.into_iter().enumerate() {
             assert_eq!(actions(row, offers), expected, "case {index}");
+            assert_eq!(
+                has_actions(row, offers),
+                !expected.is_empty(),
+                "has_actions case {index}"
+            );
         }
+        let offline_tailscale = DeviceRow {
+            target: None,
+            ..tailscale(&[])
+        };
+        assert!(has_actions(&offline_tailscale, ALL));
+        assert_eq!(
+            has_actions(&offline_tailscale, ALL),
+            !actions(&offline_tailscale, ALL).is_empty()
+        );
+        assert!(!has_actions(&offline_tailscale, no_names));
+        assert_eq!(
+            has_actions(&offline_tailscale, no_names),
+            !actions(&offline_tailscale, no_names).is_empty()
+        );
     }
 
     /// Only the second press of an asked-twice act closes the sheet: its first press and its

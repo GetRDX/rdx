@@ -157,6 +157,87 @@ pub fn cursor_shown(
     current.map_or(CursorShown::Arrow, CursorShown::Shape)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ScaledCursor {
+    pub width: u32,
+    pub height: u32,
+    pub hotspot_x: u32,
+    pub hotspot_y: u32,
+    pub rgba: Vec<u8>,
+}
+
+pub fn scale_cursor_rgba(
+    width: u16,
+    height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+    scale: u8,
+    rgba: &[u8],
+) -> Option<ScaledCursor> {
+    if width == 0 || height == 0 || scale == 0 {
+        return None;
+    }
+    let src_w = usize::from(width);
+    let src_h = usize::from(height);
+    let length = src_w.checked_mul(src_h)?.checked_mul(4)?;
+    if rgba.len() < length {
+        return None;
+    }
+    if scale == 1 {
+        return Some(ScaledCursor {
+            width: u32::from(width),
+            height: u32::from(height),
+            hotspot_x: u32::from(hotspot_x).min(u32::from(width) - 1),
+            hotspot_y: u32::from(hotspot_y).min(u32::from(height) - 1),
+            rgba: rgba[..length].to_vec(),
+        });
+    }
+    let scale_u32 = u32::from(scale);
+    let out_w = ((u32::from(width) + scale_u32 / 2) / scale_u32).max(1);
+    let out_h = ((u32::from(height) + scale_u32 / 2) / scale_u32).max(1);
+    let hot_x = ((u32::from(hotspot_x) + scale_u32 / 2) / scale_u32).min(out_w - 1);
+    let hot_y = ((u32::from(hotspot_y) + scale_u32 / 2) / scale_u32).min(out_h - 1);
+    let mut out = vec![0u8; out_w as usize * out_h as usize * 4];
+    for oy in 0..out_h as usize {
+        let sy0 = oy * src_h / out_h as usize;
+        let sy1 = ((oy + 1) * src_h / out_h as usize).max(sy0 + 1).min(src_h);
+        for ox in 0..out_w as usize {
+            let sx0 = ox * src_w / out_w as usize;
+            let sx1 = ((ox + 1) * src_w / out_w as usize).max(sx0 + 1).min(src_w);
+            let mut sum_r = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_b = 0u64;
+            let mut sum_a = 0u64;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let at = (sy * src_w + sx) * 4;
+                    let a = u64::from(rgba[at + 3]);
+                    sum_r += u64::from(rgba[at]) * a;
+                    sum_g += u64::from(rgba[at + 1]) * a;
+                    sum_b += u64::from(rgba[at + 2]) * a;
+                    sum_a += a;
+                }
+            }
+            let dst = (oy * out_w as usize + ox) * 4;
+            if let Some(denom) = std::num::NonZeroU64::new(sum_a) {
+                let half = denom.get() / 2;
+                let count = ((sx1 - sx0) * (sy1 - sy0)) as u64;
+                out[dst] = ((sum_r + half) / denom).min(255) as u8;
+                out[dst + 1] = ((sum_g + half) / denom).min(255) as u8;
+                out[dst + 2] = ((sum_b + half) / denom).min(255) as u8;
+                out[dst + 3] = ((denom.get() + count / 2) / count).min(255) as u8;
+            }
+        }
+    }
+    Some(ScaledCursor {
+        width: out_w,
+        height: out_h,
+        hotspot_x: hot_x,
+        hotspot_y: hot_y,
+        rgba: out,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +329,36 @@ mod tests {
         assert_eq!(wheel_pixels(0.0, 1.0, true), (0.0, 100.0));
         assert_eq!(wheel_pixels(-0.5, -2.0, true), (-50.0, -200.0));
         assert_eq!(wheel_pixels(3.25, -7.5, false), (3.25, -7.5));
+    }
+
+    #[test]
+    fn scale_cursor_rgba_downscales_hidpi_cursors_and_hotspots() {
+        let solid_red = [255u8, 0, 0, 255];
+        let clear = [0u8, 255, 0, 0];
+        let mut rgba = Vec::new();
+        for y in 0..4 {
+            for x in 0..4 {
+                if x < 2 && y < 2 {
+                    rgba.extend_from_slice(&solid_red);
+                } else {
+                    rgba.extend_from_slice(&clear);
+                }
+            }
+        }
+        let scaled = scale_cursor_rgba(4, 4, 2, 2, 2, &rgba).unwrap();
+        assert_eq!((scaled.width, scaled.height), (2, 2));
+        assert_eq!((scaled.hotspot_x, scaled.hotspot_y), (1, 1));
+        assert_eq!(&scaled.rgba[0..4], &solid_red);
+        assert_eq!(&scaled.rgba[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&scaled.rgba[8..12], &[0, 0, 0, 0]);
+        assert_eq!(&scaled.rgba[12..16], &[0, 0, 0, 0]);
+
+        let unscaled = scale_cursor_rgba(2, 2, 1, 0, 1, &rgba[..16]).unwrap();
+        assert_eq!((unscaled.width, unscaled.height), (2, 2));
+        assert_eq!((unscaled.hotspot_x, unscaled.hotspot_y), (1, 0));
+        assert_eq!(unscaled.rgba, rgba[..16]);
+
+        assert_eq!(scale_cursor_rgba(4, 4, 0, 0, 0, &rgba), None);
+        assert_eq!(scale_cursor_rgba(4, 4, 0, 0, 2, &rgba[..8]), None);
     }
 }

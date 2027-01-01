@@ -476,33 +476,41 @@ impl AecProcessor {
             tables.transform(&mut s.fft_buf, false);
             s.e_spec.copy_from_slice(&s.fft_buf[..BINS]);
 
-            let mut weights_ok = true;
-            for b in 0..BINS {
-                let mut inst_power = 0.0f32;
-                for p in 0..PARTITIONS {
-                    let x_idx = (s.hist_head + p) % PARTITIONS;
-                    inst_power += s.x_hist[x_idx][b].norm_sq();
+            let mut inst_power = [0.0f32; BINS];
+            for p in 0..PARTITIONS {
+                let x_idx = (s.hist_head + p) % PARTITIONS;
+                let x_row = &s.x_hist[x_idx];
+                for b in 0..BINS {
+                    inst_power[b] += x_row[b].norm_sq();
                 }
-                let next_power = POWER_ALPHA * s.bin_power[b] + (1.0 - POWER_ALPHA) * inst_power;
+            }
+            for b in 0..BINS {
+                let ip = inst_power[b];
+                let next_power = POWER_ALPHA * s.bin_power[b] + (1.0 - POWER_ALPHA) * ip;
                 s.bin_power[b] = if next_power.is_finite() {
                     next_power.max(POWER_EPS)
                 } else {
                     POWER_EPS
                 };
-                let denom = s.bin_power[b].max(inst_power).max(POWER_EPS);
+                let denom = s.bin_power[b].max(ip).max(POWER_EPS);
                 let step = STEP_SIZE / denom;
-                let e_scaled = Complex {
+                s.e_spec[b] = Complex {
                     re: s.e_spec[b].re * step,
                     im: s.e_spec[b].im * step,
                 };
-                for p in 0..PARTITIONS {
-                    let x_idx = (s.hist_head + p) % PARTITIONS;
-                    let delta = s.x_hist[x_idx][b].conj().mul(e_scaled);
-                    let next = s.weights[p][b].add(delta);
+            }
+            let mut weights_ok = true;
+            for p in 0..PARTITIONS {
+                let x_idx = (s.hist_head + p) % PARTITIONS;
+                let x_row = &s.x_hist[x_idx];
+                let w_row = &mut s.weights[p];
+                for b in 0..BINS {
+                    let delta = x_row[b].conj().mul(s.e_spec[b]);
+                    let next = w_row[b].add(delta);
                     if !next.is_finite() {
                         weights_ok = false;
                     }
-                    s.weights[p][b] = next.flush_subnormal();
+                    w_row[b] = next.flush_subnormal();
                 }
             }
 

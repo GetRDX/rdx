@@ -125,10 +125,12 @@ impl Paint {
 
     /// Compact card to join someone else's guest link directly from the clipboard.
     fn join_card(&self, page: &GuestLinksPage, cx: &mut Context<GuestLinksPage>) -> AnyElement {
-        let on_paste = press(cx, |page: &mut GuestLinksPage, _, cx| {
-            page.request_paste_link(cx)
+        let on_paste = (!page.is_pasting).then(|| {
+            press(cx, |page: &mut GuestLinksPage, _, cx| {
+                page.request_paste_link(cx)
+            })
         });
-        div()
+        let card = div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -166,9 +168,10 @@ impl Paint {
                 interface::GUEST_LINK_PASTE_BUTTON.into(),
                 self.sheet_button_look(),
                 &page.paste_focus,
-                Some(on_paste),
+                on_paste,
             ))
-            .into_any_element()
+            .into_any_element();
+        self.placed(page, Target::Paste, card)
     }
 
     /// `element`, whose place is kept as `target`'s when it is prepainted.

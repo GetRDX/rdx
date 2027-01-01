@@ -632,7 +632,7 @@ pub enum Progress {
 }
 
 /// A hosting change and what came of it, shown on This PC and the Welcome's steps.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Change {
     change: words::Change,
     state: Progress,
@@ -766,13 +766,13 @@ pub struct HostLine {
 
 /// A restart that Restart Now started, and the start it chose, which Start Hosting Again
 /// runs after a start that failed.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RestartRun {
     stage: RunStage,
     start: Act,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum RunStage {
     Stopping,
     /// The start was sent as `action`: only the answer to that ends this stage.
@@ -1041,7 +1041,7 @@ enum Watch {
 }
 
 /// What a read gave, or that it is under way.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Read<T> {
     #[default]
     Unasked,
@@ -1096,7 +1096,7 @@ pub enum Reading<T> {
 }
 
 /// Where the guest link stands.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 enum LinkState {
     #[default]
     None,
@@ -1273,6 +1273,36 @@ pub struct Hub {
     /// links and the plan, so a failure can say when the value it still shows was read.
     read_at: [Option<u64>; 4],
     holds: RefCell<Holds>,
+}
+
+#[derive(PartialEq, Eq)]
+struct VisibleState {
+    status: Read<Status>,
+    pairings: Read<Pairings>,
+    links: Read<GuestLinks>,
+    plan: Read<AccountPlan>,
+    access: Read<AccessList>,
+    busy: Option<Act>,
+    said: Option<(Page, Vec<String>, bool)>,
+    told_len: usize,
+    change: Option<Change>,
+    restart: Option<Act>,
+    armed_at: Option<u64>,
+    run: Option<RestartRun>,
+    offer: Option<permissions::PermissionOffer>,
+    guest_arm: Option<guest::GuestArm>,
+    host_arm: Option<host_arm::HostArmAt>,
+    reset_all_arm: Option<u64>,
+    reset_all: reset_all::ResetAllRun,
+    code: Option<PairingCode>,
+    link: LinkState,
+    sign_in: SignIn,
+    editing_password: bool,
+    renaming: Option<String>,
+    step: Option<Step>,
+    account_devices: Option<Vec<AccountDevice>>,
+    account_devices_asking: bool,
+    account_gen: u64,
 }
 
 /// One wait for each read the pages draw, so a slow one does not hold the others.
@@ -2564,6 +2594,48 @@ impl Hub {
         self.guest_arm_follows();
         self.host_arm_follows();
         jobs
+    }
+
+    pub fn outcome_changed(&mut self, page: Page, outcome: Outcome) -> (Vec<Job>, bool) {
+        let before = self.visible_state();
+        let jobs = self.outcome(page, outcome);
+        let changed = self.visible_state() != before;
+        (jobs, changed)
+    }
+
+    fn visible_state(&self) -> VisibleState {
+        let guest_arm = self.guest_arm.take();
+        self.guest_arm.set(guest_arm.clone());
+        let host_arm = self.host_arm.take();
+        self.host_arm.set(host_arm.clone());
+        VisibleState {
+            status: self.status.clone(),
+            pairings: self.pairings.clone(),
+            links: self.links.clone(),
+            plan: self.plan.clone(),
+            access: self.access.clone(),
+            busy: self.busy.clone(),
+            said: self.said.clone(),
+            told_len: self.told.borrow().len(),
+            change: self.change.clone(),
+            restart: self.restart.clone(),
+            armed_at: self.armed_at.get(),
+            run: self.run.clone(),
+            offer: self.offer.clone(),
+            guest_arm,
+            host_arm,
+            reset_all_arm: self.reset_all_arm.get(),
+            reset_all: self.reset_all.clone(),
+            code: self.code.clone(),
+            link: self.link.clone(),
+            sign_in: self.sign_in.clone(),
+            editing_password: self.editing_password,
+            renaming: self.renaming.clone(),
+            step: self.step,
+            account_devices: self.account_devices.clone(),
+            account_devices_asking: self.account_devices_asking,
+            account_gen: self.account_gen,
+        }
     }
 
     fn outcome_one(&mut self, page: Page, outcome: Outcome) -> Vec<Job> {

@@ -62,7 +62,6 @@ function startVideo(sessionId, codecs, h264Hardware = true) {
         height: picture.height,
         codec: picture.codec,
         decodeMs,
-        videoStats: video?.stats?.() ?? null,
       });
     },
     choose(codec) {

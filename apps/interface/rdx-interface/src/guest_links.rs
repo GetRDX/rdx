@@ -45,7 +45,7 @@ use gpui::{
 use model::{Cause, Control, Heading, Shown, Target, ToldLine, focus_after};
 use rdx_app_chrome::hub::{Act, GuestView, LinkView, Mark, Page, Toast};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use zeroize::Zeroizing;
 
@@ -78,6 +78,7 @@ pub struct GuestLinksPage {
     hub: Entity<HubRunner>,
     /// Paste Link button inside the Join a Guest Link card.
     paste_focus: FocusHandle,
+    is_pasting: bool,
     /// Each control's focus handle (a tab stop), made as it is first drawn and kept for the
     /// page's life so a state change never takes the keyboard's place away.
     focus: HashMap<Control, FocusHandle>,
@@ -139,6 +140,7 @@ impl GuestLinksPage {
         Self {
             hub,
             paste_focus: cx.focus_handle().tab_stop(true),
+            is_pasting: false,
             focus: HashMap::new(),
             headings,
             rows: HashMap::new(),
@@ -164,8 +166,17 @@ impl GuestLinksPage {
         }
     }
 
+    pub fn set_pasting(&mut self, is_pasting: bool, cx: &mut Context<Self>) {
+        if self.is_pasting != is_pasting {
+            self.is_pasting = is_pasting;
+            cx.notify();
+        }
+    }
+
     pub(super) fn request_paste_link(&mut self, cx: &mut Context<Self>) {
-        cx.emit(GuestLinksEvent::PasteLink);
+        if !self.is_pasting {
+            cx.emit(GuestLinksEvent::PasteLink);
+        }
     }
 
     /// The hub told `toast` while the page is on screen: what a press on it did, or that an arm
@@ -252,6 +263,9 @@ impl GuestLinksPage {
 
     /// What of the page holds the keyboard, if anything does.
     fn focused(&self, window: &Window) -> Option<Target> {
+        if self.paste_focus.is_focused(window) {
+            return Some(Target::Paste);
+        }
         let control = self
             .focus
             .iter()
@@ -295,11 +309,25 @@ impl GuestLinksPage {
         }
     }
 
+    fn prune_handles(&mut self, shown: &Shown) {
+        let live: HashSet<&str> = shown.links.rows.iter().map(|row| row.id.as_str()).collect();
+        self.rows.retain(|id, _| live.contains(id.as_str()));
+        self.focus.retain(|control, _| match control {
+            Control::Revoke(id) => live.contains(id.as_str()),
+            _ => true,
+        });
+        self.bounds.borrow_mut().retain(|target, _| match target {
+            Target::Row(id) | Target::Control(Control::Revoke(id)) => live.contains(id.as_str()),
+            _ => true,
+        });
+    }
+
     fn handle(&self, target: &Target) -> Option<&FocusHandle> {
         match target {
             Target::Control(control) => self.focus.get(control),
             Target::Heading(heading) => self.headings.get(heading),
             Target::Row(id) => self.rows.get(id),
+            Target::Paste => Some(&self.paste_focus),
         }
     }
 
@@ -326,6 +354,7 @@ impl GuestLinksPage {
         if let Some(target) = focus_after(&cause, at.as_ref(), &self.shown, &now) {
             self.focus_target(&target, window, cx);
         }
+        self.prune_handles(&now);
         self.shown = now;
         cx.notify();
     }
@@ -364,6 +393,7 @@ impl GuestLinksPage {
         if let Some(target) = focus_after(&Cause::Redrawn, at.as_ref(), &self.shown, &shown) {
             self.focus_target(&target, window, cx);
         }
+        self.prune_handles(&shown);
         let ended_words = |shown: &Shown| {
             shown
                 .create

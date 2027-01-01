@@ -213,6 +213,20 @@ pub struct I420Picture {
 /// a Linux host's software H.264 encoder (docs/direct.md §23.3). A picture under 2 x 2 pixels
 /// has no even part and is refused.
 pub fn bgra_to_i420(source: &BgraFrame<'_>, matrix: Matrix) -> Result<I420Picture, Error> {
+    let mut data = Vec::new();
+    let (width, height) = bgra_to_i420_into(source, matrix, &mut data)?;
+    Ok(I420Picture {
+        width,
+        height,
+        data,
+    })
+}
+
+pub fn bgra_to_i420_into(
+    source: &BgraFrame<'_>,
+    matrix: Matrix,
+    dst: &mut Vec<u8>,
+) -> Result<(u32, u32), Error> {
     let (width, height) = (source.width as usize & !1, source.height as usize & !1);
     if width == 0 || height == 0 {
         return Err(Error::Invalid(
@@ -233,8 +247,11 @@ pub fn bgra_to_i420(source: &BgraFrame<'_>, matrix: Matrix) -> Result<I420Pictur
     let luma_bytes = width * height;
     let chroma_width = width / 2;
     let chroma_bytes = luma_bytes / 4;
-    let mut data = vec![0u8; luma_bytes + 2 * chroma_bytes];
-    let (y_plane, uv_planes) = data.split_at_mut(luma_bytes);
+    let total_bytes = luma_bytes + 2 * chroma_bytes;
+    if dst.len() != total_bytes {
+        dst.resize(total_bytes, 0);
+    }
+    let (y_plane, uv_planes) = dst.split_at_mut(luma_bytes);
     let (cb_plane, cr_plane) = uv_planes.split_at_mut(chroma_bytes);
     for pair in 0..height / 2 {
         let top = pair * 2;
@@ -271,11 +288,7 @@ pub fn bgra_to_i420(source: &BgraFrame<'_>, matrix: Matrix) -> Result<I420Pictur
                 (128 + ((cr0 * sr + cr1 * sg + cr2 * sb + (1 << 17)) >> 18)).clamp(16, 240) as u8;
         }
     }
-    Ok(I420Picture {
-        width: width as u32,
-        height: height as u32,
-        data,
-    })
+    Ok((width as u32, height as u32))
 }
 
 fn dot(coefficients: &[i32; 3], rgb: [i32; 3]) -> i32 {
@@ -464,5 +477,43 @@ mod tests {
         assert!(BgraFrame::new(&pixels, 0, 2, 16).is_err());
         // The last row needs only its pixels, not a whole stride.
         assert!(BgraFrame::new(&pixels[..16 + 12], 3, 2, 16).is_ok());
+    }
+
+    #[test]
+    fn bgra_to_i420_into_reuses_buffer_and_matches_allocating_path() {
+        let red = [0, 0, 255, 255];
+        let blue = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        let pixels_a = solid(4, 4, red);
+        let source_a = BgraFrame::new(&pixels_a, 4, 4, 16).unwrap();
+        let expected_a = bgra_to_i420(&source_a, Matrix::Bt709).unwrap();
+
+        let mut dst = Vec::new();
+        let dims_a = bgra_to_i420_into(&source_a, Matrix::Bt709, &mut dst).unwrap();
+        assert_eq!(dims_a, (expected_a.width, expected_a.height));
+        assert_eq!(dst, expected_a.data);
+
+        let ptr = dst.as_ptr();
+        let cap = dst.capacity();
+
+        let pixels_b = solid(4, 4, blue);
+        let source_b = BgraFrame::new(&pixels_b, 4, 4, 16).unwrap();
+        let expected_b = bgra_to_i420(&source_b, Matrix::Bt601).unwrap();
+        let dims_b = bgra_to_i420_into(&source_b, Matrix::Bt601, &mut dst).unwrap();
+        assert_eq!(dims_b, (expected_b.width, expected_b.height));
+        assert_eq!(dst, expected_b.data);
+        assert_eq!(dst.as_ptr(), ptr);
+        assert_eq!(dst.capacity(), cap);
+
+        let pixels_small = solid(2, 2, green);
+        let source_small = BgraFrame::new(&pixels_small, 2, 2, 8).unwrap();
+        let expected_small = bgra_to_i420(&source_small, Matrix::Bt709).unwrap();
+        let dims_small = bgra_to_i420_into(&source_small, Matrix::Bt709, &mut dst).unwrap();
+        assert_eq!(dims_small, (2, 2));
+        assert_eq!(dst, expected_small.data);
+
+        let thin = BgraFrame::new(&pixels_small[..8], 1, 2, 4).unwrap();
+        assert!(bgra_to_i420_into(&thin, Matrix::Bt709, &mut dst).is_err());
+        assert_eq!(dst, expected_small.data);
     }
 }

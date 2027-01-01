@@ -818,6 +818,9 @@ fn run_owner(
                         );
                     }
                     CaptureEvent::Frame(frame) => {
+                        if frame.pixels_omitted {
+                            continue;
+                        }
                         let Some(requested_at) = capture.frame_requested_at() else {
                             fail_and_notify(&state, DesktopError::Capture);
                             continue;
@@ -917,7 +920,7 @@ fn run_owner(
                 };
                 let mut should_notify = false;
                 match capture.poll() {
-                    CaptureEvent::Frame(frame) => {
+                    CaptureEvent::Frame(mut frame) => {
                         let Some(requested_at) = capture.frame_requested_at() else {
                             lock(&state).retire(generation, Some(DesktopError::Capture));
                             notify(&state);
@@ -925,6 +928,16 @@ fn run_owner(
                         };
                         let mut shared = lock(&state);
                         if matches!(shared.link, Link::Ready(current) if current == generation) {
+                            if frame.pixels_omitted {
+                                if let Some((prev_gen, prev_frame, _)) = shared.frame.take() {
+                                    if prev_gen == generation && !prev_frame.pixels_omitted {
+                                        frame.pixels = prev_frame.pixels;
+                                        frame.pixels_omitted = false;
+                                        frame.pixels_damaged = prev_frame.pixels_damaged;
+                                        frame.damage_rect = prev_frame.damage_rect;
+                                    }
+                                }
+                            }
                             shared.frame = Some((generation, frame, requested_at));
                             should_notify = true;
                         }
@@ -1218,6 +1231,7 @@ mod tests {
             damage_tracked: false,
             pixels_damaged: true,
             damage_rect: None,
+            pixels_omitted: false,
         }
     }
 

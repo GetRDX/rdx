@@ -179,6 +179,7 @@ pub struct BgraFrame {
     pub(crate) pixels_damaged: bool,
     /// Optional bounding box of changed pixels in output coordinates when XDamage reported one.
     pub(crate) damage_rect: Option<DamageRect>,
+    pub(crate) pixels_omitted: bool,
 }
 
 /// The largest pointer image a frame carries, in pixels on a side.
@@ -334,6 +335,9 @@ impl BgraFrame {
     }
     pub fn damage_rect(&self) -> Option<DamageRect> {
         self.damage_rect
+    }
+    pub fn pixels_omitted(&self) -> bool {
+        self.pixels_omitted
     }
 
     pub fn into_pixels(self) -> Vec<u8> {

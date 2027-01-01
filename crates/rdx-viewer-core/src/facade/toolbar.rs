@@ -42,8 +42,8 @@ pub enum CardAction {
 pub fn card_actions(state: SessionState) -> Vec<CardAction> {
     use CardAction::{Cancel, Close, ForgetHostKey, TryAgain};
     match state {
-        SessionState::Connecting => vec![Cancel],
-        SessionState::Presenting | SessionState::Recovering { .. } => Vec::new(),
+        SessionState::Connecting | SessionState::Recovering { .. } => vec![Cancel],
+        SessionState::Presenting => Vec::new(),
         SessionState::Failed { reason } => match reason {
             // The host, or the tailnet, said that this device may not join: asking again
             // changes nothing, and a refused device is not invited to.
@@ -62,6 +62,7 @@ pub fn card_actions(state: SessionState) -> Vec<CardAction> {
             FailReason::DirectUnavailable => vec![Close],
             // The host does not stream one application: asking again gets the same answer.
             FailReason::AppWindowUnavailable => vec![Close],
+            FailReason::Protocol | FailReason::NoBinding | FailReason::ThisComputer => vec![Close],
             FailReason::Attempt(reason) => match reason {
                 AttemptReason::None
                 | AttemptReason::HandshakeTimeout
@@ -95,11 +96,8 @@ pub fn card_actions(state: SessionState) -> Vec<CardAction> {
             | FailReason::Unreachable
             | FailReason::TailscaleUnavailable
             | FailReason::TailscaleNotRunning
-            | FailReason::Protocol
             | FailReason::Internal
-            | FailReason::NoBinding
             | FailReason::UnknownDevice
-            | FailReason::ThisComputer
             | FailReason::NotPaired
             | FailReason::PairingStore
             | FailReason::TailscaleNotFound
@@ -1493,11 +1491,11 @@ mod tests {
             (FailReason::Unreachable, vec![TryAgain, Close]),
             (FailReason::TailscaleUnavailable, vec![TryAgain, Close]),
             (FailReason::TailscaleNotRunning, vec![TryAgain, Close]),
-            (FailReason::Protocol, vec![TryAgain, Close]),
+            (FailReason::Protocol, vec![Close]),
             (FailReason::Internal, vec![TryAgain, Close]),
-            (FailReason::NoBinding, vec![TryAgain, Close]),
+            (FailReason::NoBinding, vec![Close]),
             (FailReason::UnknownDevice, vec![TryAgain, Close]),
-            (FailReason::ThisComputer, vec![TryAgain, Close]),
+            (FailReason::ThisComputer, vec![Close]),
             (FailReason::NotPaired, vec![TryAgain, Close]),
             (FailReason::PairingStore, vec![TryAgain, Close]),
             (FailReason::PairingNotAccepted, vec![Close]),
@@ -1586,7 +1584,7 @@ mod tests {
                 card_title(state, String::new()),
                 Some("Reconnecting…".to_owned())
             );
-            assert!(card_actions(state).is_empty());
+            assert_eq!(card_actions(state), [CardAction::Cancel]);
             assert_eq!(card_sentence(state, 1999, false, None, String::new()), None);
             assert!(
                 !card_sentence(state, 2000, false, None, String::new())

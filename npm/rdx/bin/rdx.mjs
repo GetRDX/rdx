@@ -12,6 +12,7 @@ const NATIVE_PACKAGE = '@getrdx/rdx-darwin-arm64';
 const OWNER_VARIABLE = 'RDX_LAUNCHER_OWNER_FD';
 const GREETING = 'RDX-LAUNCHER-OWNER/1\n';
 const MAX_BINARY = 128 * 1024 * 1024;
+const CHUNK_SIZE = 64 * 1024;
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 const SCRIPT = realpathSync(fileURLToPath(import.meta.url));
 const exact = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value) &&
@@ -37,6 +38,33 @@ function readRegular(path, maximum, executable = false) {
     return data;
   } catch {
     throw Error(executable ? 'The native RDX executable is missing or unsafe. Reinstall this preview from its matching local tarballs.' : 'RDX package metadata is missing or invalid. Stage and reinstall the matching preview packages.');
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function hashRegularExecutable(path, maximum) {
+  let fd;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const before = fstatSync(fd);
+    if (!before.isFile() || before.size < 1 || before.size > maximum || !(before.mode & 0o111)) throw Error();
+    const chunk = Buffer.allocUnsafe(Math.min(CHUNK_SIZE, before.size));
+    const hash = createHash('sha256');
+    let total = 0;
+    while (total < before.size) {
+      const toRead = Math.min(chunk.length, before.size - total);
+      const count = readSync(fd, chunk, 0, toRead, null);
+      if (count === 0) throw Error();
+      hash.update(count === chunk.length ? chunk : chunk.subarray(0, count));
+      total += count;
+    }
+    if (readSync(fd, chunk, 0, 1, null) !== 0) throw Error();
+    const after = fstatSync(fd);
+    if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) throw Error();
+    return { size: total, sha256: hash.digest('hex') };
+  } catch {
+    throw Error('The native RDX executable is missing or unsafe. Reinstall this preview from its matching local tarballs.');
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
@@ -85,8 +113,8 @@ export function verifiedExecutable(wrapperDirectory, platform = process.platform
     if (!directory.isDirectory() || directory.isSymbolicLink()) throw Error();
     executable = join(packageDirectory, target.binary);
   } catch { throw Error('The native RDX executable directory is missing or unsafe. Reinstall the matching preview packages.'); }
-  const binary = readRegular(executable, MAX_BINARY, true);
-  if (binary.length !== target.size || createHash('sha256').update(binary).digest('hex') !== target.sha256) throw Error('The native RDX executable failed its integrity check. Reinstall the matching preview packages.');
+  const binary = hashRegularExecutable(executable, MAX_BINARY);
+  if (binary.size !== target.size || binary.sha256 !== target.sha256) throw Error('The native RDX executable failed its integrity check. Reinstall the matching preview packages.');
   return executable;
 }
 

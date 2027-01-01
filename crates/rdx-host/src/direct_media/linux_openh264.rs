@@ -10,6 +10,7 @@
 
 use super::{Coded, Picture, PictureCoder, Rate};
 use rdx_openh264::{Encoder, EncoderSettings};
+use std::sync::Arc;
 
 /// What the host log says of a session on openh264.
 pub(super) fn describe() -> String {
@@ -23,7 +24,7 @@ pub(super) fn describe() -> String {
 /// session with the settings above, and codes a small picture as a key frame. Err says why not.
 pub(super) fn probe() -> Result<(), String> {
     let picture = Picture {
-        bgra: vec![0x80; 64 * 64 * 4],
+        bgra: Arc::new(vec![0x80; 64 * 64 * 4]),
         dmabuf: None,
         width: 64,
         height: 64,
@@ -44,11 +45,15 @@ pub(super) fn probe() -> Result<(), String> {
 /// The openh264 encoder of a session, with the encoding session it codes in now.
 pub(super) struct Software {
     session: Option<Encoder>,
+    i420_scratch: Vec<u8>,
 }
 
 impl Software {
     pub(super) fn new() -> Self {
-        Self { session: None }
+        Self {
+            session: None,
+            i420_scratch: Vec::new(),
+        }
     }
 }
 
@@ -61,11 +66,12 @@ impl PictureCoder for Software {
             picture.width as usize * 4,
         )
         .map_err(|error| error.to_string())?;
-        let planar = rdx_vaapi::bgra_to_i420(&source, rdx_vaapi::Matrix::Bt709)
-            .map_err(|error| error.to_string())?;
+        let (width, height) =
+            rdx_vaapi::bgra_to_i420_into(&source, rdx_vaapi::Matrix::Bt709, &mut self.i420_scratch)
+                .map_err(|error| error.to_string())?;
         let wanted = EncoderSettings {
-            width: planar.width,
-            height: planar.height,
+            width,
+            height,
             bitrate_bps: rate.bitrate_bps,
             fps: rate.fps,
             max_qp: rate.max_qp,
@@ -85,14 +91,14 @@ impl PictureCoder for Software {
         let session = self.session.insert(session);
         // A failed session is not kept: the next picture opens a new one.
         let frame = session
-            .encode(&planar.data, picture.capture_us / 1000)
+            .encode(&self.i420_scratch, picture.capture_us / 1000)
             .inspect_err(|_| self.session = None)?;
         Ok(Coded {
             data: frame.data,
             key: frame.is_key,
             recovery: frame.is_recovery,
-            width: planar.width,
-            height: planar.height,
+            width,
+            height,
         })
     }
 
@@ -184,7 +190,7 @@ mod tests {
             }
         }
         Picture {
-            bgra,
+            bgra: Arc::new(bgra),
             dmabuf: None,
             width,
             height,

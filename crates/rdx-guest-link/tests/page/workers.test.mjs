@@ -197,9 +197,12 @@ test("video-worker decodes frames, posts done/stats to self, and repaints retain
       selfMessages.filter((m) => m.type === "done").map((m) => m.frames),
       [[1]],
     );
-    const paintedStats = selfMessages.find((m) => m.type === "painted")?.videoStats;
-    assert.ok(paintedStats && typeof paintedStats.presentWaitMs === "number" && paintedStats.presentWaitMs >= 0);
-    assert.deepEqual({ ...paintedStats, presentWaitMs: 0 }, {
+    const paintedMsg = selfMessages.find((m) => m.type === "painted");
+    assert.equal("videoStats" in paintedMsg, false);
+    fakeSelf.onmessage({ data: { type: "stats", sessionId: 7 } });
+    const pulledStats = selfMessages.find((m) => m.type === "stats" && m.sessionId === 7)?.videoStats;
+    assert.ok(pulledStats && typeof pulledStats.presentWaitMs === "number" && pulledStats.presentWaitMs >= 0);
+    assert.deepEqual({ ...pulledStats, presentWaitMs: 0 }, {
       decodeQueueSize: 0,
       held: 0,
       heldAgeMs: 0,
@@ -288,8 +291,11 @@ test("video-worker decodes frames, posts done/stats to self, and repaints retain
       fakeSelf.onmessage({
         data: { type: "frame", sessionId: 10, frame: 2, width: 640, height: 360, key: false, format: 1, codec: "avc1.640028", bytes: new Uint8Array([2]) },
       });
-      // Drain RAF #1 at fakeNow + 7 ms -> paints frame 1, RAF #2 -> paints frame 2.
       fakeNow = 234;
+      rafQueue.shift()(0);
+      fakeSelf.onmessage({ data: { type: "stats", sessionId: 10 } });
+      const statsAfterFirst = selfMessages.find((m) => m.type === "stats" && m.sessionId === 10)?.videoStats;
+      assert.equal(statsAfterFirst?.presentWaitMs, 30, "stats query exposes frame present-queue wait");
       drainRaf();
       const painted = selfMessages.filter((m) => m.type === "painted" && m.sessionId === 10);
       assert.deepEqual(
@@ -297,7 +303,7 @@ test("video-worker decodes frames, posts done/stats to self, and repaints retain
         [[1, 4], [2, 11]],
         "each frame retains its own decodeMs across depth-2 PresentQueue",
       );
-      assert.equal(painted[0].videoStats.presentWaitMs, 30, "painted stats expose frame present-queue wait");
+      assert.equal(painted.every((m) => !("videoStats" in m)), true, "painted messages omit per-frame videoStats");
 
       // Worker "stats" query exposes live held count and oldest held age when frames await output().
       class StalledDecoder extends FakeVideoDecoder {

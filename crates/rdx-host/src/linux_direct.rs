@@ -717,7 +717,7 @@ impl Input {
 /// The newest picture the desktop gave, as it gave it, with the pointer it saw, optional
 /// zero-copy Wayland DMA-BUF handle, and damage tracking metadata.
 struct Raw {
-    pixels: Vec<u8>,
+    pixels: Arc<Vec<u8>>,
     dmabuf: Option<Arc<rdx_wayland::DmabufExport>>,
     size: Size,
     cursor: Option<CursorSample>,
@@ -735,7 +735,7 @@ impl Raw {
     fn composed(&self) -> std::borrow::Cow<'_, [u8]> {
         match (&self.cursor, self.draws_cursor) {
             (Some(cursor), true) => {
-                let mut pixels = self.pixels.clone();
+                let mut pixels = (*self.pixels).clone();
                 crate::linux_cursor::composite(
                     &mut pixels,
                     self.size.width,
@@ -744,7 +744,7 @@ impl Raw {
                 );
                 std::borrow::Cow::Owned(pixels)
             }
-            _ => std::borrow::Cow::Borrowed(&self.pixels),
+            _ => std::borrow::Cow::Borrowed(self.pixels.as_slice()),
         }
     }
 
@@ -843,16 +843,18 @@ impl Feed {
             return false;
         }
         let (bgra, dmabuf) = if let (Some(dmabuf), true) = (&raw.dmabuf, raw.pixels.is_empty()) {
-            (Vec::new(), Some(Arc::clone(dmabuf)))
+            (Arc::new(Vec::new()), Some(Arc::clone(dmabuf)))
         } else if raw.size == target {
-            let mut out = raw.pixels.clone();
             if let (Some(cursor), true) = (&raw.cursor, raw.draws_cursor) {
+                let mut out = (*raw.pixels).clone();
                 crate::linux_cursor::composite(&mut out, raw.size.width, raw.size.height, cursor);
+                (Arc::new(out), None)
+            } else {
+                (Arc::clone(&raw.pixels), None)
             }
-            (out, None)
         } else {
             let src = raw.compose_into(&mut self.compose_scratch);
-            (self.scaler.scale(src, raw.size, target), None)
+            (Arc::new(self.scaler.scale(src, raw.size, target)), None)
         };
         let picture = Arc::new(Picture {
             bgra,
@@ -970,15 +972,25 @@ impl Pump {
                 DesktopHandle::X11(desktop) => match desktop.take_frame() {
                     Ok(Some(frame)) => {
                         let (width, height) = frame.geometry().dimensions();
+                        let size = Size {
+                            width: u32::from(width),
+                            height: u32::from(height),
+                        };
                         let timestamp_us = frame.timestamp_us();
                         let damage_tracked = frame.is_damage_tracked();
                         let pixels_damaged = frame.pixels_damaged();
+                        let pixels_omitted = frame.pixels_omitted();
                         let (pixels, cursor) = frame.into_parts();
+                        let pixels = if pixels_omitted {
+                            match self.feed.raw.as_ref().filter(|prev| prev.size == size) {
+                                Some(prev) => Arc::clone(&prev.pixels),
+                                None => return,
+                            }
+                        } else {
+                            Arc::new(pixels)
+                        };
                         (
-                            Size {
-                                width: u32::from(width),
-                                height: u32::from(height),
-                            },
+                            size,
                             timestamp_us,
                             pixels,
                             None,
@@ -997,7 +1009,7 @@ impl Pump {
                             height: frame.height,
                         },
                         frame.timestamp_us,
-                        frame.bgra,
+                        Arc::new(frame.bgra),
                         frame.dmabuf.map(Arc::new),
                         None,
                         true,
@@ -1449,7 +1461,7 @@ mod tests {
         let capture = DirectCapture::default();
         let mut feed = Feed::default();
         let raw = Raw {
-            pixels: vec![7; 4 * 2 * 4],
+            pixels: Arc::new(vec![7; 4 * 2 * 4]),
             dmabuf: None,
             size,
             cursor: None,
@@ -1470,6 +1482,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn native_size_handoff_shares_pixel_arc_when_cursor_is_not_drawn() {
+        #[derive(Default)]
+        struct CapturePtr(Mutex<Option<Arc<Vec<u8>>>>);
+        impl crate::direct_media::Encoder for CapturePtr {
+            fn submit_picture(&self, picture: Arc<Picture>) {
+                *self.0.lock().unwrap() = Some(Arc::clone(&picture.bgra));
+            }
+            fn kick(&self) {}
+            fn set_running(&self, _running: bool) {}
+            fn set_codec(&self, _codec: rdx_direct_media::VideoCodec) -> bool {
+                true
+            }
+            fn refresh(&self, _force_key: bool) -> bool {
+                true
+            }
+            fn set_rate(&self, _bitrate_bps: u32, _expected_fps: u32, _max_qp: u8) {}
+            fn set_max_fps(&self, _max_fps: u32) {}
+            fn inject_stall(&self) {}
+        }
+
+        let size = Size {
+            width: 4,
+            height: 2,
+        };
+        let pixels = Arc::new(vec![7; 4 * 2 * 4]);
+        let cursor = CursorSample::from_bgra(1, (0, 0), 1, 1, (0, 0), vec![0, 0, 255, 255]);
+        let capture = DirectCapture::default();
+        let encoder = Arc::new(CapturePtr::default());
+        capture.install(encoder.clone());
+        let mut feed = Feed::default();
+        let raw = Raw {
+            pixels: Arc::clone(&pixels),
+            dmabuf: None,
+            size,
+            cursor,
+            draws_cursor: false,
+            damage_tracked: true,
+            pixels_damaged: true,
+        };
+        let _ = feed.replace(raw, &capture, Some(size), 1);
+        let submitted = encoder.0.lock().unwrap().clone().unwrap();
+        assert!(Arc::ptr_eq(&pixels, &submitted));
+    }
+
     /// A picture whose pixels did not change is a new one when the pointer drawn into it moved
     /// or changed, or when it starts or stops being drawn; a pointer not drawn changes nothing.
     /// The pointer is drawn into what the encoder is handed only while it is drawn.
@@ -1484,7 +1541,7 @@ mod tests {
             CursorSample::from_bgra(serial, (x, 0), 1, 1, (0, 0), bgra)
         };
         let raw = |cursor, draws_cursor| Raw {
-            pixels: vec![7; 4 * 2 * 4],
+            pixels: Arc::new(vec![7; 4 * 2 * 4]),
             dmabuf: None,
             size,
             cursor,

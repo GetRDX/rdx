@@ -1349,3 +1349,33 @@ fn an_action_begun_without_a_lease_goes_by_the_one_its_first_packet_found() {
     assert_eq!(text, rdx_words::agent::input::stopped_during(FAKE_NOTE));
     assert_eq!(harness.input_events(), key_events(&press(KEY_A)));
 }
+
+#[test]
+fn action_screenshot_takes_frame_arriving_during_action_without_settling_stall() {
+    let baseline = Harness::new(MAC);
+    baseline.show(0, picture(1, 2560, 1600, |_, _| [10, 20, 30, 255]));
+    baseline.show(10, picture(2, 2560, 1600, |_, _| [40, 50, 60, 255]));
+    baseline.call(&[
+        ("screenshot", json!({})),
+        ("click", json!({"x": 640, "y": 400})),
+    ]);
+
+    let harness = Harness::new(MAC);
+    harness.show(0, picture(1, 2560, 1600, |_, _| [10, 20, 30, 255]));
+    harness.show(10, picture(2, 2560, 1600, |_, _| [40, 50, 60, 255]));
+    let results = harness.call(&[
+        ("screenshot", json!({})),
+        ("click", json!({"x": 640, "y": 400, "screenshot": true})),
+    ]);
+    assert!(!Harness::is_error(&results[1]), "{}", results[1]);
+    let texts: Vec<&str> = results[1]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "text")
+        .map(|item| item["text"].as_str().unwrap())
+        .collect();
+    let described: Value = serde_json::from_str(texts.last().unwrap()).unwrap();
+    assert_eq!(described["frame_id"], 2);
+    assert_eq!(harness.now_ms(), baseline.now_ms());
+}

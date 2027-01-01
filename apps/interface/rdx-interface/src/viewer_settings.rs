@@ -28,7 +28,6 @@ use rdx_app_chrome::settings::{
 };
 use rdx_app_chrome::settings_sheet::{Edit, Saved};
 use slot::{Read, Slot};
-use std::sync::Arc;
 
 /// What the writer is asked.
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +55,7 @@ enum Saving {
 
 pub struct ViewerSettingsEditor {
     faults: Faults,
+    settings_root: Option<String>,
     slot: Slot,
     /// The writer's queue, from the first time the page is shown.
     writes: Option<async_channel::Sender<Write>>,
@@ -64,9 +64,10 @@ pub struct ViewerSettingsEditor {
 }
 
 impl ViewerSettingsEditor {
-    pub fn new(faults: Faults) -> Self {
+    pub fn new(faults: Faults, settings_root: Option<String>) -> Self {
         Self {
             faults,
+            settings_root,
             slot: Slot::default(),
             writes: None,
             _listen: None,
@@ -116,11 +117,15 @@ impl ViewerSettingsEditor {
             Saving::Files
         };
         let has_no_folder = self.faults.is_viewer_settings_none();
+        let root = if has_no_folder {
+            None
+        } else {
+            self.settings_root.clone()
+        };
         let writer_tell = tell.clone();
         let writer = std::thread::Builder::new()
             .name("rdx-interface-viewer-settings".into())
             .spawn(move || {
-                let root = if has_no_folder { None } else { settings_root() };
                 serve(root, saving, &queued, |told| {
                     writer_tell.send_blocking(told).is_ok()
                 });
@@ -169,18 +174,6 @@ impl ViewerSettingsEditor {
             Told::Codecs(answer) => self.slot.answered(answer),
         }
         self.slot.shown() != before
-    }
-}
-
-/// The channel's settings folder, which `rdx viewer` and `rdx quality` write too; None under
-/// `RDX_STATE_DIR`, or where the platform's services could not be had. Off the main thread.
-fn settings_root() -> Option<String> {
-    match rdx_app::platform(Arc::new(crate::directory::StderrLog)) {
-        Ok(services) => services.settings_root(),
-        Err(error) => {
-            eprintln!("The viewer settings folder could not be found: {error}");
-            None
-        }
     }
 }
 

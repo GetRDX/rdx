@@ -14,25 +14,21 @@
 <link rel="modulepreload" href="{{v}}/frames.js">
 <link rel="modulepreload" href="{{v}}/keys.js">
 <link rel="modulepreload" href="{{v}}/mic.js">
-<link rel="modulepreload" href="{{v}}/mic-worklet.js">
 <link rel="modulepreload" href="{{v}}/p2p.js">
-<link rel="modulepreload" href="{{v}}/password-worker.js">
 <link rel="modulepreload" href="{{v}}/picture.js">
 <link rel="modulepreload" href="{{v}}/pointer.js">
 <link rel="modulepreload" href="{{v}}/quality.js">
 <link rel="modulepreload" href="{{v}}/route.js">
 <link rel="modulepreload" href="{{v}}/sound.js">
-<link rel="modulepreload" href="{{v}}/sound-worklet.js">
 <link rel="modulepreload" href="{{v}}/toolbar.js">
 <link rel="modulepreload" href="{{v}}/video.js">
-<link rel="modulepreload" href="{{v}}/video-worker.js">
 <link rel="modulepreload" href="{{v}}/web.js">
 <link rel="modulepreload" href="{{v}}/pkg/rdx_guest_page.js">
 <link rel="preload" href="{{v}}/pkg/rdx_guest_page_bg.wasm" as="fetch" type="application/wasm" crossorigin>
 </head>
 <body>
 <canvas id="c" width="2" height="2"></canvas>
-<p id="m"></p>
+<p id="m" role="status" aria-live="polite"></p>
 <script type="module" src="{{v}}/guest.js"></script>
 </body>
 </html>

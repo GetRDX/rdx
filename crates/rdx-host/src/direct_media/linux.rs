@@ -220,7 +220,7 @@ pub(crate) fn long_edge_ceiling(backend: Option<Backend>) -> Option<u32> {
 /// One picture of the screen as the session encodes it: either tightly packed BGRA (`width * 4`
 /// bytes a row) or a zero-copy Wayland DMA-BUF export, captured at `capture_us` on the host clock.
 pub(crate) struct Picture {
-    pub bgra: Vec<u8>,
+    pub bgra: Arc<Vec<u8>>,
     pub dmabuf: Option<Arc<rdx_wayland::DmabufExport>>,
     pub width: u32,
     pub height: u32,
@@ -1528,7 +1528,7 @@ mod tests {
 
     fn picture(tag: u8) -> Arc<Picture> {
         Arc::new(Picture {
-            bgra: vec![tag; 16 * 16 * 4],
+            bgra: Arc::new(vec![tag; 16 * 16 * 4]),
             dmabuf: None,
             width: 16,
             height: 16,

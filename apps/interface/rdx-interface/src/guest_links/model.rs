@@ -69,6 +69,7 @@ pub enum Target {
     /// waits while that link's revoke is under way, since its disabled Revoke… cannot hold it,
     /// and where it lands once a revoke that went through leaves no Revoke… to keep it.
     Row(String),
+    Paste,
 }
 
 /// A button as drawn: its control, its words, what a press sends (None: drawn disabled, out of
@@ -311,7 +312,7 @@ pub fn focus_after(
         Target::Heading(Heading::Page) if before.now.is_some() && now.now.is_none() => {
             Some(fallback(&Control::CreateArm, before, now))
         }
-        Target::Heading(_) => None,
+        Target::Heading(_) | Target::Paste => None,
         Target::Control(Control::Cancel | Control::Confirm) if now.armed().is_some() => None,
         Target::Control(Control::Cancel | Control::Confirm) => Some(match before.armed_by() {
             Some(arm) => fallback(&arm, before, now),

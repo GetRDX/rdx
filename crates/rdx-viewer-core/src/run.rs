@@ -961,6 +961,10 @@ impl Running {
         if let Some(lane) = &mut running.clipboard {
             // The viewer says first that it takes part; a host answers and never starts.
             lane.driver.connected(now_ns());
+            let wake = Arc::clone(&running.shared);
+            running
+                .session
+                .wake_on_clipboard_written(Arc::new(move || wake.wake.notify_one()));
         }
         running.start_quality(now);
         running.start_displays();
@@ -2272,8 +2276,7 @@ impl Running {
             || self.mic.is_writing()
             || self.displays.is_writing()
             || self.app_window.is_writing()
-            || self.stills.is_writing()
-            || clipboard.is_some_and(|lane| lane.receipt.is_some());
+            || self.stills.is_writing();
         let is_moving_text = clipboard.is_some_and(|lane| lane.driver.is_busy());
         let is_syncing = clipboard.is_some_and(|lane| lane.driver.is_syncing());
         let deadlines = [

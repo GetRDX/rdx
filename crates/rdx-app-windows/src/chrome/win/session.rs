@@ -1355,7 +1355,7 @@ impl SessionChrome {
                     .iter()
                     .any(|part| part.presence.is_animating(now_ms))
         };
-        self.frame(now_ms)?;
+        self.frame(now_ms, false)?;
         Ok(self.wants_tick(now_ms).then_some(if is_animating {
             ANIMATING_TICK_MS
         } else {
@@ -1392,7 +1392,7 @@ impl SessionChrome {
 
     /// Stands every part that has been drawn as its motion says at `now_ms`, and commits. A
     /// part that was never drawn has no visual and nothing to stand.
-    fn frame(&self, now_ms: u64) -> Result<()> {
+    fn frame(&self, now_ms: u64, force_commit: bool) -> Result<()> {
         let scale = self.scale().factor();
         let mut inner = self.inner.borrow_mut();
         let anchor_opacity = if inner.is_anchor_hot || inner.is_dragging_anchor {
@@ -1400,6 +1400,7 @@ impl SessionChrome {
         } else {
             ANCHOR_RESTING_OPACITY
         };
+        let mut dirty = force_commit;
         for (slot, part) in SLOTS.iter().zip(&mut inner.parts) {
             let is_visible = part.presence.is_visible(now_ms);
             let frame = part.presence.frame(now_ms);
@@ -1407,7 +1408,7 @@ impl SessionChrome {
                 continue;
             };
             if part.built.is_none() && !is_visible {
-                visual.release()?;
+                dirty |= visual.release()?;
             }
             let opacity = match *slot {
                 Slot::Anchor => frame.opacity * anchor_opacity,
@@ -1416,7 +1417,10 @@ impl SessionChrome {
                 }
                 _ => frame.opacity,
             };
-            visual.show(opacity, frame.slide * scale)?;
+            dirty |= visual.show(opacity, frame.slide * scale)?;
+        }
+        if !dirty {
+            return Ok(());
         }
         if let Some(device) = &inner.device {
             // SAFETY: commits this window's composition device, on its thread.
@@ -1440,6 +1444,7 @@ impl SessionChrome {
     pub fn repaint(&self, surfaces: Surfaces<'_>, now_ms: u64) -> Result<()> {
         let scale = self.scale();
         let margin = scale.px(SHADOW_REACH + 2.0);
+        let mut dirty = false;
         {
             let mut inner = self.inner.borrow_mut();
             if inner.device.is_none() {
@@ -1447,6 +1452,7 @@ impl SessionChrome {
                     part.visual = Some(PartVisual::new(surfaces.device, surfaces.parent)?);
                 }
                 inner.device = Some(surfaces.device.clone());
+                dirty = true;
             }
         }
         for slot in SLOTS {
@@ -1463,7 +1469,7 @@ impl SessionChrome {
             let Some(visual) = part.visual.as_mut() else {
                 continue;
             };
-            visual.paint(
+            dirty |= visual.paint(
                 surfaces.device,
                 &self.renderer,
                 &self.host,
@@ -1472,7 +1478,7 @@ impl SessionChrome {
                 margin,
             )?;
         }
-        self.frame(now_ms)
+        self.frame(now_ms, dirty)
     }
 
     /// Whether any part stands at `at` (client pixels) and takes the pointer: the pill only

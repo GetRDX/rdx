@@ -257,6 +257,15 @@ impl Tools {
                 ))
             }
         };
+        let before_id = if wants_screenshot {
+            self.driver
+                .frame()
+                .ok()
+                .flatten()
+                .map_or(0, |frame| frame.id)
+        } else {
+            0
+        };
         let arguments = &arguments;
         self.watch = input::Watch::default();
         let output = match name {
@@ -273,7 +282,7 @@ impl Tools {
             return Ok(output);
         }
         let mut output = output;
-        let shot = self.fresh_screenshot()?;
+        let shot = self.fresh_screenshot(before_id)?;
         output.content.extend(shot.content);
         Ok(output)
     }

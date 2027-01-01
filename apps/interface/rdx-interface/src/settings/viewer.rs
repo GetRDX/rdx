@@ -116,7 +116,7 @@ impl Shown {
         }
     }
 
-    fn row(&self, id: SettingId) -> Option<&Row> {
+    pub(crate) fn row(&self, id: SettingId) -> Option<&Row> {
         self.groups()
             .iter()
             .flat_map(|group| &group.rows)
@@ -178,6 +178,19 @@ pub fn keyboard_after(held: Key, now: &Shown) -> Option<Key> {
     let (id, index) = held;
     let row = now.row(id)?;
     (!row.control.holds(index)).then(|| (id, row.control.tab_stop()))
+}
+
+pub fn dropdown_step(key: &str, at: usize, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    match key {
+        "down" => Some((at + 1) % count),
+        "up" => Some((at + count - 1) % count),
+        "home" => Some(0),
+        "end" => Some(count - 1),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -339,5 +352,17 @@ mod tests {
         assert_eq!(keyboard_after((id, 3), &narrow), Some((id, 1)));
         let switch = shown_with(SettingId::ModifierSwap, RowControl::Switch { is_on: true });
         assert_eq!(keyboard_after((SettingId::ModifierSwap, 0), &switch), None);
+    }
+
+    #[test]
+    fn dropdown_step_navigates_and_wraps() {
+        assert_eq!(dropdown_step("down", 0, 5), Some(1));
+        assert_eq!(dropdown_step("down", 4, 5), Some(0));
+        assert_eq!(dropdown_step("up", 0, 5), Some(4));
+        assert_eq!(dropdown_step("up", 3, 5), Some(2));
+        assert_eq!(dropdown_step("home", 3, 5), Some(0));
+        assert_eq!(dropdown_step("end", 1, 5), Some(4));
+        assert_eq!(dropdown_step("enter", 1, 5), None);
+        assert_eq!(dropdown_step("down", 0, 0), None);
     }
 }

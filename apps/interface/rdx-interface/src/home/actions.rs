@@ -54,6 +54,8 @@ impl Home {
             return;
         }
         self.is_pasting = true;
+        self.guest_links
+            .update(cx, |guest_links, cx| guest_links.set_pasting(true, cx));
         cx.spawn(async move |home, cx| {
             let answer = answered.recv().await.unwrap_or(Err(Fault::Failed));
             // The window may be gone by now; nothing is left to tell then.
@@ -68,8 +70,10 @@ impl Home {
     fn pasted(&mut self, answer: &Result<Answer, Fault>, cx: &mut Context<Self>) {
         self.is_pasting = false;
         // A progress line told on Guest Links must not stay there if the person went elsewhere.
-        self.guest_links
-            .update(cx, |guest_links, cx| guest_links.end_progress(cx));
+        self.guest_links.update(cx, |guest_links, cx| {
+            guest_links.set_pasting(false, cx);
+            guest_links.end_progress(cx);
+        });
         let (words, mark) = guest_paste::answer_line(answer);
         self.tell_line(words, mark, cx);
     }
@@ -109,9 +113,12 @@ impl Home {
             let dismissed = self.settings.update(cx, |settings, cx| {
                 settings.cancel_open_interaction(window, cx)
             });
+            #[cfg(not(target_os = "macos"))]
             if !dismissed {
                 self.show_page(Page::Devices, window, cx);
             }
+            #[cfg(target_os = "macos")]
+            let _ = dismissed;
         }
     }
 }
