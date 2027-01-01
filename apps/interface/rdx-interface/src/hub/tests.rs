@@ -1258,7 +1258,18 @@ fn identical_follow_polls_do_not_mark_pages_changed() {
     };
     updated.lan = setting(Some(true));
     run.answer(&Request::Status, Ok(Answer::Status(updated)));
-    let changed = run.hear(2 * ticks * FOLLOW + 1);
-    assert!(changed.changed);
+    let mut updated_changed = false;
+    let mut saw_updated = false;
+    while !saw_updated {
+        run.wait_told();
+        let told = run.heard.try_recv().expect("told");
+        let is_watch = matches!(told, Heard::WatchStop(_));
+        let effects = run.pages.heard(2 * ticks * FOLLOW + 1, told);
+        if !is_watch {
+            updated_changed = effects.changed;
+            saw_updated = true;
+        }
+    }
+    assert!(updated_changed);
     let _ = run.end();
 }

@@ -789,15 +789,16 @@ fn spawn_host_code(
 /// The saved LAN hosting setting, and what the host that runs does about it.
 type LanRead = (Option<bool>, crate::host_lan::Answer);
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+type MicCache = rdx_ops::doctor_components::VirtualMicCache;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[derive(Default)]
+struct MicCache;
+
 /// The saved LAN hosting setting, the saved choice to keep media inside Tailscale, the saved
 /// choice to share this computer's sound, and the saved choice to allow direct peer-to-peer
 /// upgrades, each with what the host that `status` found does about it, by one read of that
 /// host's own report. Reading them opens no pairing storage.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-type MicCache = rdx_ops::doctor_components::VirtualMicCache;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-type MicCache = ();
-
 fn read_settings(
     status: &host_status::HostStatus,
     mic_cache: &mut MicCache,
