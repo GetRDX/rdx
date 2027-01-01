@@ -917,6 +917,8 @@ class ReleaseWorkflowPolicyContracts(unittest.TestCase):
 
     def test_valid_release_workflow_passes(self):
         self.assertEqual(policy.validate_workflow_text("release.yml", self.VALID_RELEASE), [])
+        with_write = self.VALID_RELEASE.replace("  contents: read\n", "  contents: write\n")
+        self.assertEqual(policy.validate_workflow_text("release.yml", with_write), [])
 
     def test_release_workflow_rejects_pull_request_triggers_and_missing_environment(self):
         bad_trigger = self.VALID_RELEASE.replace("  workflow_dispatch:\n", "  pull_request:\n  workflow_dispatch:\n")
@@ -927,6 +929,9 @@ class ReleaseWorkflowPolicyContracts(unittest.TestCase):
 
         wrong_env = self.VALID_RELEASE.replace("    environment: release\n", "    environment: staging\n")
         self.assertTrue(policy.validate_workflow_text("release.yml", wrong_env))
+
+        broad_perms = self.VALID_RELEASE.replace("  contents: read\n", "  contents: write\n  packages: write\n")
+        self.assertTrue(policy.validate_workflow_text("release.yml", broad_perms))
 
     def test_release_workflow_allows_secrets_only_in_env_values(self):
         secret_in_run = self.VALID_RELEASE.replace("run: echo ok", "run: echo ${{ secrets.R2_BUCKET }}")

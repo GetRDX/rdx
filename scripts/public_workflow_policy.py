@@ -36,6 +36,7 @@ SHA_PINNED_USES_RE = re.compile(
 GITHUB_LOGIN_RE = re.compile(r"^(?!.*--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
 EXPECTED_PERMISSIONS_CI = {"contents": "read"}
 EXPECTED_PERMISSIONS_PR_GATE = {"contents": "read", "pull-requests": "write"}
+EXPECTED_PERMISSIONS_RELEASE_ALLOWED = ({"contents": "read"}, {"contents": "write"})
 PR_GATE_FILENAME = "pr-contributor-gate.yml"
 RELEASE_FILENAME = "release.yml"
 RELEASE_ENVIRONMENT = "release"
@@ -785,11 +786,15 @@ def validate_workflow_document(
     )
 
     has_perms, perms_key, perms_val = _ci_lookup(doc, "permissions")
-    expected_perms = EXPECTED_PERMISSIONS_PR_GATE if is_pr_gate else EXPECTED_PERMISSIONS_CI
     if not has_perms or not isinstance(perms_val, dict) or not perms_val:
         errors.append(f"{filename} missing explicit top-level permissions map")
-    elif perms_key != "permissions" or perms_val != expected_perms:
-        errors.append(f"{filename} has unexpected permissions ({perms_key!r}: {perms_val!r})")
+    elif is_release:
+        if perms_key != "permissions" or perms_val not in EXPECTED_PERMISSIONS_RELEASE_ALLOWED:
+            errors.append(f"{filename} has unexpected permissions ({perms_key!r}: {perms_val!r})")
+    else:
+        expected_perms = EXPECTED_PERMISSIONS_PR_GATE if is_pr_gate else EXPECTED_PERMISSIONS_CI
+        if perms_key != "permissions" or perms_val != expected_perms:
+            errors.append(f"{filename} has unexpected permissions ({perms_key!r}: {perms_val!r})")
 
     has_on, _, on_val = _ci_lookup(doc, "on")
     if not has_on or on_val is None:
