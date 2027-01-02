@@ -239,7 +239,7 @@ def collect_release_plan(staged_dir, version, *, required_targets=REQUIRED_TARGE
 
         for comp_entry in data.get("components", []):
             comp_path, comp_sha, _ = verify_staged_file(target_dir, comp_entry, is_component=True)
-            comp_name = Path(comp_entry["file"]).name
+            comp_name = f"update-component-{comp_sha}.tar.gz"
             existing = component_uploads.get(comp_name)
             if existing is not None:
                 if existing[1] != comp_sha:
@@ -267,6 +267,53 @@ def collect_release_plan(staged_dir, version, *, required_targets=REQUIRED_TARGE
         "component_uploads": dict(sorted(component_uploads.items())),
         "versioned_uploads": dict(sorted(versioned_uploads.items())),
     }
+
+
+def render_release_body(*, repo, tag, manifest, generated_notes=""):
+    base = f"https://github.com/{repo}/releases/download/{tag}"
+    rows = [
+        ("macOS (Apple Silicon)", "macos-arm64"),
+        ("Windows (x64)", "windows-x64"),
+        ("Linux (x64)", "linux-x64"),
+        ("Linux (arm64)", "linux-arm64"),
+    ]
+    lines = [
+        "## Downloads",
+        "",
+        "| Platform | Desktop App | CLI |",
+        "| --- | --- | --- |",
+    ]
+    for label, target in rows:
+        app_file = Path(manifest["apps"][target]["url"]).name
+        cli_file = Path(manifest["artifacts"][target]["url"]).name
+        lines.append(f"| **{label}** | [{app_file}]({base}/{app_file}) | [{cli_file}]({base}/{cli_file}) |")
+    lines.extend(
+        [
+            "",
+            f"Checksums: [`SHA256SUMS`]({base}/SHA256SUMS) · Signed updater manifest: [`manifest.json`]({base}/manifest.json) + [`manifest.json.sig`]({base}/manifest.json.sig)",
+            "",
+            "> `update-component-*.tar.gz` assets are internal CLI component packages fetched and cryptographically verified automatically by `rdx`.",
+        ]
+    )
+    notes = generated_notes.strip()
+    if notes:
+        lines.extend(["", "---", "", notes])
+    return "\n".join(lines) + "\n"
+
+
+def fetch_generated_notes(*, repo, tag, token, api_request=github_api_request):
+    try:
+        generated = api_request(
+            method="POST",
+            path=f"/repos/{repo}/releases/generate-notes",
+            token=token,
+            payload={"tag_name": tag},
+        )
+    except ReleaseError:
+        return ""
+    if isinstance(generated, dict) and isinstance(generated.get("body"), str):
+        return generated["body"]
+    return ""
 
 
 def resolve_signer_binary(explicit_signer=None):
@@ -388,6 +435,14 @@ def publish(
         if not token:
             raise ReleaseError("GITHUB_TOKEN is required")
 
+        generated_notes = fetch_generated_notes(repo=repo, tag=tag, token=token, api_request=api_request)
+        release_body = render_release_body(
+            repo=repo,
+            tag=tag,
+            manifest=plan["manifest"],
+            generated_notes=generated_notes,
+        )
+
         existing = find_release_by_tag(repo=repo, tag=tag, token=token, api_request=api_request)
         if existing is not None:
             if not existing.get("draft", False):
@@ -410,9 +465,10 @@ def publish(
                 payload={
                     "tag_name": tag,
                     "name": f"RDX {tag}",
+                    "body": release_body,
                     "draft": True,
                     "prerelease": is_prerelease,
-                    "generate_release_notes": True,
+                    "generate_release_notes": False,
                 },
             )
             release_id = created.get("id") if isinstance(created, dict) else None
@@ -435,6 +491,7 @@ def publish(
             path=f"/repos/{repo}/releases/{release_id}",
             token=token,
             payload={
+                "body": release_body,
                 "draft": False,
                 "prerelease": is_prerelease,
                 "make_latest": "false" if is_prerelease else "true",
