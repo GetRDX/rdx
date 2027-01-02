@@ -23,7 +23,7 @@ from rdx_runtime import runtime_directory
 
 MAX_FRAME = 16 * 1024
 CONTROL_PROTOCOL = 4
-CURRENT_COMPONENT_VERSION = "0.3.2"
+CURRENT_COMPONENT_VERSION = "0.3.3"
 
 
 class _InspectionProtocol(IntEnum):
