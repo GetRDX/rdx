@@ -5037,7 +5037,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-account"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ed25519-dalek",
  "rdx-control",
@@ -5056,7 +5056,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-app"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "cc",
  "libc",
@@ -5078,7 +5078,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-app-chrome"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "qrcodegen-no-heap",
  "rdx-app",
@@ -5092,7 +5092,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-client-owner"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "rdx-control",
@@ -5106,7 +5106,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-clipboard"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -5120,7 +5120,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-control"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
@@ -5138,7 +5138,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-datagram"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chacha20poly1305",
  "reed-solomon-simd",
@@ -5148,7 +5148,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-devices"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "rdx-input",
@@ -5164,7 +5164,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-direct-audio"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "nnnoiseless",
  "opus",
@@ -5173,7 +5173,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-direct-media"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "rdx-datagram",
@@ -5186,7 +5186,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-guest"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "curve25519-dalek",
  "getrandom 0.2.17",
@@ -5204,7 +5204,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-guest-link"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -5233,11 +5233,11 @@ dependencies = [
 
 [[package]]
 name = "rdx-input"
-version = "0.3.1"
+version = "0.3.2"
 
 [[package]]
 name = "rdx-interface"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-channel",
  "gpui-base",
@@ -5262,7 +5262,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-interface-signals"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ashpd",
  "async-channel",
@@ -5279,14 +5279,14 @@ dependencies = [
 
 [[package]]
 name = "rdx-openh264"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "rdx-ops"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "flate2",
  "libc",
@@ -5320,7 +5320,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-protocol"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "serde",
  "zeroize",
@@ -5328,7 +5328,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-session"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -5356,7 +5356,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-viewer-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytes",
  "futures-util",
@@ -5384,7 +5384,7 @@ dependencies = [
 
 [[package]]
 name = "rdx-win-desktop"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "cc",
  "flate2",
@@ -5394,25 +5394,25 @@ dependencies = [
 
 [[package]]
 name = "rdx-windows-lifetime"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "rdx-windows-task"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "windows 0.61.3",
 ]
 
 [[package]]
 name = "rdx-words"
-version = "0.3.1"
+version = "0.3.2"
 
 [[package]]
 name = "rdx-x11"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "rdx-input",

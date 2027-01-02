@@ -2,6 +2,7 @@
 """Reject common identifying data and credentials. This is not exhaustive PII detection."""
 
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -28,15 +29,71 @@ PATTERNS = {
         r"|\bPuTTY-User-Key-File-[0-9]+:"
         r"|\bgh[pousr]_[A-Za-z0-9]{20,}"
         r"|\bgithub_pat_[A-Za-z0-9_]{20,}"
-        r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"
+        r"|\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b"
         r"|\bxox[baprs]-[A-Za-z0-9-]{20,}"
-        r"|\b(?:sk_live_|sk_test_|pk_live_|pk_test_|rk_live_|rk_test_|whsec_)[A-Za-z0-9]{24,}"
-        r"|\bsb_secret_[A-Za-z0-9_-]{20,}"
+        r"|\b(?:sk_live_|sk_test_|pk_live_|pk_test_|rk_live_|rk_test_|ek_live_|ek_test_|mk_live_|mk_test_|whsec_)[A-Za-z0-9]{24,}"
+        r"|\bsb_(?:secret|publishable)_[A-Za-z0-9_-]{20,}"
         r"|\bsbp_[0-9a-fA-F]{20,}"
         r"|\btskey-(?:auth|api|client)-[A-Za-z0-9_-]{12,}"
     ),
 }
+PREFILTERED_CREDENTIAL_PATTERNS = (
+    (("sk-",), re.compile(r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|\bsk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}\b|\bsk-ant-(?:api[0-9]{2}|admin[0-9]{2}|oat[0-9]{2})-[A-Za-z0-9_-]{20,}")),
+    (("AIza",), re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    (("GOCSPX-",), re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{28}\b")),
+    (("private_key_id",), re.compile(r'"private_key_id"[ \t]*:[ \t]*"[0-9a-f]{40}"')),
+    (("cfut_", "cfat_"), re.compile(r"\bcf(?:ut|at)_[A-Za-z0-9_-]{20,}")),
+    (("npm_",), re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
+    (("_authToken",), re.compile(r":_authToken[ \t]*=[ \t]*(?!\$\{)[A-Za-z0-9._-]{16,}")),
+    (("pypi-",), re.compile(r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{30,}")),
+    (("cio",), re.compile(r"\bcio[A-Za-z0-9]{32}\b")),
+    (("glpat-", "glptt-", "glrt-", "gldt-", "gloft-"), re.compile(r"\bgl(?:pat|ptt|rt|dt|oft)-[A-Za-z0-9_-]{20,}")),
+    (("dop_v1_", "doo_v1_", "dor_v1_"), re.compile(r"\bdo[por]_v1_[0-9a-f]{64}\b")),
+    (("SG.",), re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b")),
+    (("lin_api_",), re.compile(r"\blin_api_[A-Za-z0-9]{40}\b")),
+    (("pscale_",), re.compile(r"\bpscale_(?:tkn|pw|oauth)_[A-Za-z0-9_=-]{32,}")),
+    (("shpat_", "shpca_", "shppa_", "shpss_"), re.compile(r"\bsh(?:pat|pca|ppa|pss)_[0-9a-fA-F]{32}\b")),
+    (("hf_",), re.compile(r"\bhf_[A-Za-z]{34}\b")),
+    (("xai-",), re.compile(r"\bxai-[A-Za-z0-9]{40,}")),
+    (("gsk_",), re.compile(r"\bgsk_[A-Za-z0-9]{40,}")),
+    (("r8_",), re.compile(r"\br8_[A-Za-z0-9]{37}\b")),
+    (("dp.st.", "dp.pt.", "dp.sa.", "dp.scim.", "dp.audit."), re.compile(r"\bdp\.(?:st|pt|sa|scim|audit)\.[A-Za-z0-9_-]{30,}")),
+    (("AGE-SECRET-KEY-1",), re.compile(r"\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}\b")),
+    (("hooks.slack.com/services/",), re.compile(r"https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{20,}")),
+    (("/api/webhooks/",), re.compile(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/[0-9]{17,20}/[A-Za-z0-9_-]{60,}")),
+)
 STRIPE_OBJECT_ID = re.compile(r"\b(?:bpc_|price_|prod_)([A-Za-z0-9]{14,})")
+JWT_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{6,})\.(eyJ[A-Za-z0-9_-]{6,})\.[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])")
+CREDENTIAL_URL = re.compile(
+    r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?)://[^/\s:@\"'<>]+:([^/\s@\"'<>]+)@(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)",
+    re.IGNORECASE,
+)
+CREDENTIAL_URL_PLACEHOLDER_PASSWORDS = frozenset({
+    "pass", "password", "secret", "changeme", "placeholder",
+    "your-password", "your_password", "example", "test", "fixture", "dummy", "redacted",
+})
+SECRET_ENV_NAMES = (
+    "RDX_UPDATE_SIGNING_KEY",
+    "RDX_ACCOUNT_ANON_KEY",
+    "RDX_GUEST_TOKEN",
+    "GUEST_SPLICE_SECRET",
+    "GUEST_UNPROXIED_SPLICE_SECRET",
+    "AWS_SECRET_ACCESS_KEY",
+    "SUPABASE_SERVICE_ROLE_KEY",
+    "STRIPE_SECRET_KEY",
+    "STRIPE_WEBHOOK_SECRET",
+    "CLOUDFLARE_API_TOKEN",
+    "TAILSCALE_AUTHKEY",
+    "APPLE_API_KEY",
+    "NOTARIZE_PASSWORD",
+    "CSC_KEY_PASSWORD",
+)
+SECRET_ENV_ASSIGNMENT = re.compile(
+    r"(?<![A-Za-z0-9_])(?:" + "|".join(SECRET_ENV_NAMES) + r")[ \t]*[:=][ \t]*['\"]?([A-Za-z0-9+/=._:-]{16,})['\"]?"
+)
+SECRET_PLACEHOLDER_WORDS = (
+    "example", "placeholder", "changeme", "synthetic", "fixture", "dummy", "fake", "sample", "redacted", "your-", "your_",
+)
 SUPABASE_SUFFIX = re.compile(r"\.supabase\.co(?![A-Za-z0-9-]|\.[A-Za-z0-9-])", re.IGNORECASE)
 _LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
 SUPABASE_SERVICE_SUBDOMAINS = frozenset({
@@ -159,9 +216,20 @@ TEST_KEYS = {path: frozenset(digests) for path, digests in {
     "apps/ios/StdioTests/SSHAgentTests.swift":
         ("8965978b6b067eaddba477912bc6baf8ff3f69eaa323cd0552ad2dd034870d80",),
 }.items()}
-FORBIDDEN_PARTS = {".env", ".verification", "evidence", "node_modules", "target", "id_rsa", "id_ed25519"}
-FORBIDDEN_SECRET_FILES = {"signing.env", "asc.env", "r2-release.env", "nas-dev.env"}
-FORBIDDEN_SECRET_EXTENSIONS = (".p8", ".p12", ".pfx", ".mobileprovision", ".provisionprofile")
+FORBIDDEN_PARTS = {
+    ".env", ".envrc", ".verification", "evidence", "node_modules", "target",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_ed25519_sk", "id_ecdsa_sk",
+}
+FORBIDDEN_SECRET_FILES = {
+    "signing.env", "asc.env", "r2-release.env", "nas-dev.env",
+    ".netrc", ".pypirc", ".pgpass", ".htpasswd",
+    "credentials.json", "service-account.json", "secrets.json", "secrets.yaml", "secrets.yml",
+    "google-services.json", "googleservice-info.plist",
+}
+FORBIDDEN_SECRET_EXTENSIONS = (
+    ".p8", ".p12", ".pfx", ".pkcs12", ".mobileprovision", ".provisionprofile",
+    ".jks", ".keystore", ".kdbx", ".keychain", ".keychain-db", ".age", ".key",
+)
 DOCUMENTATION_DOMAINS = {"example.com", "example.org", "example.invalid"}
 ALLOWED_EMAIL_DOMAINS = {
     "users.noreply.github.com",
@@ -631,10 +699,97 @@ def has_split_private(text):
     return False
 
 
+def _decode_jwt_json_object(segment):
+    padded = segment + "=" * (-len(segment) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        parsed = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def has_jwt(text):
+    if "eyJ" not in text:
+        return False
+    for match in JWT_TOKEN.finditer(text):
+        header = _decode_jwt_json_object(match.group(1))
+        if header is None or ("alg" not in header and "typ" not in header):
+            continue
+        payload = _decode_jwt_json_object(match.group(2))
+        if payload is not None:
+            return True
+    return False
+
+
+def _is_non_personal_url_host(host):
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+        return True
+    if host in DOCUMENTATION_DOMAINS or host.endswith(".example"):
+        return True
+    if any(host.endswith("." + reserved) for reserved in DOCUMENTATION_DOMAINS):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_unspecified or any(
+        address in network for network in NON_PERSONAL_NETWORKS
+    )
+
+
+def has_credential_url(text, lower):
+    if "://" not in lower or "@" not in lower:
+        return False
+    for match in CREDENTIAL_URL.finditer(text):
+        password = match.group(1)
+        if password.startswith(("${", "$", "<", "{{")):
+            continue
+        if password.lower() in CREDENTIAL_URL_PLACEHOLDER_PASSWORDS:
+            continue
+        host = match.group(2).strip("[]").lower()
+        if _is_non_personal_url_host(host):
+            continue
+        return True
+    return False
+
+
+def has_secret_env_assignment(text):
+    if not any(name in text for name in SECRET_ENV_NAMES):
+        return False
+    for match in SECRET_ENV_ASSIGNMENT.finditer(text):
+        value = match.group(1)
+        val_lower = value.lower()
+        if any(word in val_lower for word in SECRET_PLACEHOLDER_WORDS):
+            continue
+        if val_lower.startswith(("test", "dev-", "dev_", "local-", "local_", "mock", "stub", "http://", "https://", "env:", "secrets.")):
+            continue
+        if len(set(value)) < 6:
+            continue
+        if any(ch.isdigit() for ch in value) and any(ch.isalpha() for ch in value):
+            return True
+    return False
+
+
+def has_prefiltered_credential(text):
+    for needles, pattern in PREFILTERED_CREDENTIAL_PATTERNS:
+        if any(needle in text for needle in needles) and pattern.search(text):
+            return True
+    return False
+
+
 def _scan_text(text, path=None, *, check_private_key=True):
     lower = text.lower()
     findings = {name for name, pattern in PATTERNS.items() if pattern.search(text)}
-    if has_stripe_object_id(text):
+    if "credential" not in findings and has_prefiltered_credential(text):
+        findings.add("credential")
+    if "credential" not in findings and has_stripe_object_id(text):
+        findings.add("credential")
+    if "credential" not in findings and has_jwt(text):
+        findings.add("credential")
+    if "credential" not in findings and has_credential_url(text, lower):
+        findings.add("credential")
+    if "credential" not in findings and has_secret_env_assignment(text):
         findings.add("credential")
     if (".ingest" in lower or "sentry.io" in lower) and SENTRY_DSN.search(text):
         findings.add("credential")
