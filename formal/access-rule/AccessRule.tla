@@ -32,117 +32,232 @@ ASSUME UNANSWERED_LIMIT = 3
 
 Origin == {"ThisComputer", "AnotherDevice"}
 
-Capability == {"Full", "Absent", "NotUnderstood"}
-
-\* Whois CapMap shapes Capability::of distinguishes (access.rs).
-CapMapShape == {
-  "NullMap",           \* Value::Null → Absent
-  "NonObject",         \* not an object → NotUnderstood
-  "NoKey",             \* object without getrdx.io/cap/rdx → Absent
-  "KeyNull",           \* key → null → Full
-  "KeyEmptyObjects",   \* key → [ {}, ... ] → Full
-  "KeyOther"           \* any other value → NotUnderstood
+Capability == {
+  "LegacyFull",
+  "StructuredOwnerView",
+  "StructuredOwnerControl",
+  "StructuredDelegatedView",
+  "StructuredDelegatedControl",
+  "Absent",
+  "NotUnderstood"
 }
 
-\* Identity outcomes before CapMap is consulted (tailscale.rs shown/fails_identity).
+CapMapShape == {
+  "NullMap",
+  "NonObject",
+  "NoKey",
+  "KeyNull",
+  "KeyEmptyObjects",
+  "StructuredEmptyModes",
+  "StructuredOwnerView",
+  "StructuredOwnerControl",
+  "StructuredDelegatedView",
+  "StructuredDelegatedControl",
+  "MixedLegacyEmptyAndDelegatedView",
+  "MixedOwnerControlAndDelegatedView",
+  "KeyOther"
+}
+
 Identity == {
-  "Ok",            \* approved, untagged, same owner, address matches, …
-  "Tagged",
+  "SameOwnerUntagged",
+  "DelegatedTaggedOrCrossUser",
   "Shared",
   "Expired",
-  "OtherUser",
-  "Unauthorized",  \* machine_authorized false / local not true, etc.
-  "Unreadable"     \* parse failure / whois unanswered at admission
+  "NotAuthorized",
+  "OtherInvalid"
+}
+
+ValidIdentity == {"SameOwnerUntagged", "DelegatedTaggedOrCrossUser"}
+
+OwnerAdmittingCapabilities == {
+  "LegacyFull",
+  "StructuredOwnerView",
+  "StructuredOwnerControl",
+  "StructuredDelegatedView",
+  "StructuredDelegatedControl"
+}
+
+DelegatedCapabilities == {
+  "StructuredDelegatedView",
+  "StructuredDelegatedControl"
+}
+
+Policy == {
+  "None",
+  "OwnerView",
+  "OwnerControl",
+  "DelegatedView",
+  "DelegatedControl"
 }
 
 Role == {"Host", "Viewer"}
 
-\* Session after a host admitted; Ended reasons mirror AccessEnd / Revoked.
 Session == {"None", "Open", "EndedNotGranted", "EndedIdentityLost", "EndedUnverifiable"}
 
 Denial == {"ThisComputer", "NotGranted", "GrantNotUnderstood", "Unauthorized"}
 
-Check == {"PeerFull", "PeerAbsent", "PeerNotUnderstood", "IdentityLost", "Unanswered"}
+PeerChecks == {
+  "PeerLegacyFull",
+  "PeerStructuredOwnerView",
+  "PeerStructuredOwnerControl",
+  "PeerStructuredDelegatedView",
+  "PeerStructuredDelegatedControl",
+  "PeerMixedLegacyEmptyAndDelegatedView",
+  "PeerMixedOwnerControlAndDelegatedView",
+  "PeerAbsent",
+  "PeerNotUnderstood"
+}
 
-\* ---- Capability::of (access.rs) ----------------------------------------
+Check == PeerChecks \cup {"IdentityLost", "Unanswered"}
 
-CapabilityOf[shape \in CapMapShape] ==
-  CASE shape = "NullMap"         -> "Absent"
-    [] shape = "NonObject"       -> "NotUnderstood"
-    [] shape = "NoKey"           -> "Absent"
-    [] shape = "KeyNull"         -> "Full"
-    [] shape = "KeyEmptyObjects" -> "Full"
-    [] shape = "KeyOther"        -> "NotUnderstood"
+OwnerCapabilityOf[shape \in CapMapShape] ==
+  CASE shape = "NullMap"                            -> "Absent"
+    [] shape = "NonObject"                          -> "NotUnderstood"
+    [] shape = "NoKey"                              -> "Absent"
+    [] shape = "KeyNull"                            -> "LegacyFull"
+    [] shape = "KeyEmptyObjects"                    -> "LegacyFull"
+    [] shape = "StructuredEmptyModes"               -> "Absent"
+    [] shape = "StructuredOwnerView"                -> "StructuredOwnerView"
+    [] shape = "StructuredOwnerControl"             -> "StructuredOwnerControl"
+    [] shape = "StructuredDelegatedView"            -> "StructuredDelegatedView"
+    [] shape = "StructuredDelegatedControl"         -> "StructuredDelegatedControl"
+    [] shape = "MixedLegacyEmptyAndDelegatedView"   -> "StructuredOwnerControl"
+    [] shape = "MixedOwnerControlAndDelegatedView"  -> "StructuredOwnerControl"
+    [] shape = "KeyOther"                           -> "NotUnderstood"
 
-\* ---- decide (access.rs) ------------------------------------------------
+DelegatedCapabilityOf[shape \in CapMapShape] ==
+  CASE shape = "NullMap"                            -> "Absent"
+    [] shape = "NonObject"                          -> "NotUnderstood"
+    [] shape = "NoKey"                              -> "Absent"
+    [] shape = "KeyNull"                            -> "LegacyFull"
+    [] shape = "KeyEmptyObjects"                    -> "LegacyFull"
+    [] shape = "StructuredEmptyModes"               -> "Absent"
+    [] shape = "StructuredOwnerView"                -> "Absent"
+    [] shape = "StructuredOwnerControl"             -> "Absent"
+    [] shape = "StructuredDelegatedView"            -> "StructuredDelegatedView"
+    [] shape = "StructuredDelegatedControl"         -> "StructuredDelegatedControl"
+    [] shape = "MixedLegacyEmptyAndDelegatedView"   -> "StructuredDelegatedView"
+    [] shape = "MixedOwnerControlAndDelegatedView"  -> "StructuredDelegatedView"
+    [] shape = "KeyOther"                           -> "NotUnderstood"
 
-Decide(origin, capability) ==
+CapabilityFor(id, shape) ==
+  IF id = "DelegatedTaggedOrCrossUser"
+  THEN DelegatedCapabilityOf[shape]
+  ELSE OwnerCapabilityOf[shape]
+
+CheckShape[c \in PeerChecks] ==
+  CASE c = "PeerLegacyFull"                         -> "KeyEmptyObjects"
+    [] c = "PeerStructuredOwnerView"                -> "StructuredOwnerView"
+    [] c = "PeerStructuredOwnerControl"             -> "StructuredOwnerControl"
+    [] c = "PeerStructuredDelegatedView"            -> "StructuredDelegatedView"
+    [] c = "PeerStructuredDelegatedControl"         -> "StructuredDelegatedControl"
+    [] c = "PeerMixedLegacyEmptyAndDelegatedView"   -> "MixedLegacyEmptyAndDelegatedView"
+    [] c = "PeerMixedOwnerControlAndDelegatedView"  -> "MixedOwnerControlAndDelegatedView"
+    [] c = "PeerAbsent"                             -> "NoKey"
+    [] c = "PeerNotUnderstood"                      -> "KeyOther"
+
+PolicyOf(id, cap) ==
+  CASE id = "SameOwnerUntagged" ->
+         CASE cap = "LegacyFull"                 -> "OwnerControl"
+           [] cap = "StructuredOwnerView"        -> "OwnerView"
+           [] cap = "StructuredOwnerControl"     -> "OwnerControl"
+           [] cap = "StructuredDelegatedView"    -> "OwnerView"
+           [] cap = "StructuredDelegatedControl" -> "OwnerControl"
+           [] OTHER                              -> "None"
+    [] id = "DelegatedTaggedOrCrossUser" ->
+         CASE cap = "StructuredDelegatedView"    -> "DelegatedView"
+           [] cap = "StructuredDelegatedControl" -> "DelegatedControl"
+           [] OTHER                              -> "None"
+    [] OTHER -> "None"
+
+Covers(required, live) ==
+  CASE required = "OwnerView"        -> live \in {"OwnerView", "OwnerControl"}
+    [] required = "OwnerControl"     -> live = "OwnerControl"
+    [] required = "DelegatedView"    -> live \in {"DelegatedView", "DelegatedControl"}
+    [] required = "DelegatedControl" -> live = "DelegatedControl"
+    [] OTHER                         -> FALSE
+
+Decide(id, origin, cap, optIn) ==
   CASE origin = "ThisComputer" -> "ThisComputer"
     [] /\ origin = "AnotherDevice"
-       /\ capability = "Full"
+       /\ id = "SameOwnerUntagged"
+       /\ cap \in OwnerAdmittingCapabilities
        -> "Admit"
     [] /\ origin = "AnotherDevice"
-       /\ capability = "Absent"
+       /\ id = "SameOwnerUntagged"
+       /\ cap = "Absent"
        -> "NotGranted"
     [] /\ origin = "AnotherDevice"
-       /\ capability = "NotUnderstood"
+       /\ id = "SameOwnerUntagged"
+       /\ cap = "NotUnderstood"
        -> "GrantNotUnderstood"
+    [] /\ origin = "AnotherDevice"
+       /\ id = "DelegatedTaggedOrCrossUser"
+       /\ cap \in DelegatedCapabilities
+       /\ optIn = TRUE
+       -> "Admit"
+    [] /\ origin = "AnotherDevice"
+       /\ id = "DelegatedTaggedOrCrossUser"
+       /\ cap = "NotUnderstood"
+       -> "GrantNotUnderstood"
+    [] /\ origin = "AnotherDevice"
+       /\ id = "DelegatedTaggedOrCrossUser"
+       -> "NotGranted"
 
-\* ---- Host admission after identity (connection.rs Verdict::by_rule) ----
-\* Identity failure never reaches decide (shown returns None).
-
-HostAdmit(identity, origin, capability) ==
-  IF identity # "Ok"
+HostAdmit(id, origin, cap, optIn) ==
+  IF id \notin ValidIdentity
   THEN "Unauthorized"
-  ELSE Decide(origin, capability)
+  ELSE Decide(id, origin, cap, optIn)
 
-\* Viewer never calls decide (Verdict::for_role Role::Viewer).
-ViewerAdmit(identity) ==
-  IF identity # "Ok" THEN "Unauthorized" ELSE "Admit"
+ViewerAdmit(id) ==
+  IF id \notin ValidIdentity THEN "Unauthorized" ELSE "Admit"
 
-\* ---- Watch::rechecked (access/watch.rs) --------------------------------
-\* WATCHED origin is always AnotherDevice for an open session.
+StillAdmitted(id, admittedPol, cap, optIn) ==
+  /\ Decide(id, "AnotherDevice", cap, optIn) = "Admit"
+  /\ Covers(admittedPol, PolicyOf(id, cap))
 
-Rechecked(unanswered, check) ==
+Rechecked(id, admittedPol, curUnanswered, check, optIn) ==
   CASE check = "IdentityLost" ->
-         [revoked |-> "IdentityLost", unanswered |-> unanswered]
+         [revoked |-> "IdentityLost", unanswered |-> curUnanswered]
+    [] /\ id = "DelegatedTaggedOrCrossUser"
+       /\ ~optIn ->
+         [revoked |-> "NotGranted", unanswered |-> 0]
     [] check = "Unanswered" ->
-         LET n == unanswered + 1 IN
+         LET n == curUnanswered + 1 IN
          IF n >= UNANSWERED_LIMIT
          THEN [revoked |-> "Unverifiable", unanswered |-> n]
          ELSE [revoked |-> "None", unanswered |-> n]
-    [] check \in {"PeerFull", "PeerAbsent", "PeerNotUnderstood"} ->
-         LET cap == CASE check = "PeerFull" -> "Full"
-                      [] check = "PeerAbsent" -> "Absent"
-                      [] OTHER -> "NotUnderstood"
-             decision == Decide("AnotherDevice", cap)
-         IN IF decision = "Admit"
-            THEN [revoked |-> "None", unanswered |-> 0]
-            ELSE [revoked |-> "NotGranted", unanswered |-> 0]
-
-\* ---- State -------------------------------------------------------------
+    [] check \in PeerChecks ->
+         LET cap == CapabilityFor(id, CheckShape[check]) IN
+         IF StillAdmitted(id, admittedPol, cap, optIn)
+         THEN [revoked |-> "None", unanswered |-> 0]
+         ELSE [revoked |-> "NotGranted", unanswered |-> 0]
 
 VARIABLES
-  role,            \* which end this computer is on the connection
-  identity,        \* last whois identity outcome at admission
-  origin,          \* ThisComputer iff verified node ids match
-  capMap,          \* CapMap shape from whois (only meaningful when identity Ok)
-  capability,      \* Capability::of(capMap)
-  admission,       \* result of HostAdmit / ViewerAdmit
-  session,         \* None | Open | Ended…
-  unanswered,      \* consecutive Unanswered rechecks while Open
-  lastCheck,       \* most recent watch Check, or "None"
-  stepKind         \* Init | AdmitAttempt | Recheck | Idle
+  role,
+  identity,
+  origin,
+  HostDelegatedOptIn,
+  capMap,
+  capability,
+  admittedPolicy,
+  admission,
+  session,
+  unanswered,
+  lastCheck,
+  stepKind
 
-vars == <<role, identity, origin, capMap, capability, admission,
-          session, unanswered, lastCheck, stepKind>>
+vars == <<role, identity, origin, HostDelegatedOptIn, capMap, capability,
+          admittedPolicy, admission, session, unanswered, lastCheck, stepKind>>
 
 TypeOK ==
   /\ role \in Role
   /\ identity \in Identity
   /\ origin \in Origin
+  /\ HostDelegatedOptIn \in BOOLEAN
   /\ capMap \in CapMapShape
   /\ capability \in Capability
+  /\ admittedPolicy \in Policy
   /\ admission \in {"None"} \cup {"Admit"} \cup Denial
   /\ session \in Session
   /\ unanswered \in 0..UNANSWERED_LIMIT
@@ -151,28 +266,34 @@ TypeOK ==
 
 Init ==
   /\ role = "Host"
-  /\ identity = "Ok"
+  /\ identity = "SameOwnerUntagged"
   /\ origin = "AnotherDevice"
+  /\ HostDelegatedOptIn = FALSE
   /\ capMap = "NoKey"
   /\ capability = "Absent"
+  /\ admittedPolicy = "None"
   /\ admission = "None"
   /\ session = "None"
   /\ unanswered = 0
   /\ lastCheck = "None"
   /\ stepKind = "Init"
 
-\* One admission attempt: pick role, identity, origin, CapMap; apply the rule.
 AdmitAttempt ==
   /\ session = "None"
-  /\ \E r \in Role, id \in Identity, o \in Origin, shape \in CapMapShape :
+  /\ \E r \in Role, id \in Identity, o \in Origin, shape \in CapMapShape, optIn \in BOOLEAN :
+       LET cap == CapabilityFor(id, shape) IN
        /\ role' = r
        /\ identity' = id
        /\ origin' = o
+       /\ HostDelegatedOptIn' = optIn
        /\ capMap' = shape
-       /\ capability' = CapabilityOf[shape]
+       /\ capability' = cap
        /\ IF r = "Host"
-          THEN admission' = HostAdmit(id, o, CapabilityOf[shape])
+          THEN admission' = HostAdmit(id, o, cap, optIn)
           ELSE admission' = ViewerAdmit(id)
+       /\ IF r = "Host" /\ admission' = "Admit"
+          THEN admittedPolicy' = PolicyOf(id, cap)
+          ELSE admittedPolicy' = "None"
        /\ IF admission' = "Admit"
           THEN session' = "Open"
           ELSE session' = "None"
@@ -180,12 +301,12 @@ AdmitAttempt ==
        /\ lastCheck' = "None"
        /\ stepKind' = "AdmitAttempt"
 
-\* One watch look while the session is open (host only; viewer keeps no watch).
 Recheck ==
   /\ session = "Open"
   /\ role = "Host"
-  /\ \E c \in Check :
-       LET result == Rechecked(unanswered, c) IN
+  /\ \E c \in Check, optIn \in BOOLEAN :
+       LET result == Rechecked(identity, admittedPolicy, unanswered, c, optIn) IN
+       /\ HostDelegatedOptIn' = optIn
        /\ lastCheck' = c
        /\ unanswered' = result.unanswered
        /\ IF result.revoked = "None"
@@ -193,76 +314,115 @@ Recheck ==
           ELSE session' = CASE result.revoked = "NotGranted" -> "EndedNotGranted"
                             [] result.revoked = "IdentityLost" -> "EndedIdentityLost"
                             [] result.revoked = "Unverifiable" -> "EndedUnverifiable"
-       /\ UNCHANGED <<role, identity, origin, capMap, capability, admission>>
+       /\ UNCHANGED <<role, identity, origin, capMap, capability, admittedPolicy, admission>>
        /\ stepKind' = "Recheck"
 
-\* After an end, stay ended (no silent re-admit without a new AdmitAttempt).
 IdleEnded ==
   /\ session \in {"EndedNotGranted", "EndedIdentityLost", "EndedUnverifiable"}
   /\ stepKind' = "Idle"
-  /\ UNCHANGED <<role, identity, origin, capMap, capability, admission,
-                 session, unanswered, lastCheck>>
+  /\ UNCHANGED <<role, identity, origin, HostDelegatedOptIn, capMap, capability,
+                 admittedPolicy, admission, session, unanswered, lastCheck>>
 
-\* Reset to try another admission (models a new connection, not a third way in).
 NewConnection ==
   /\ session \in {"None", "EndedNotGranted", "EndedIdentityLost", "EndedUnverifiable"}
   /\ session' = "None"
   /\ admission' = "None"
+  /\ admittedPolicy' = "None"
   /\ unanswered' = 0
   /\ lastCheck' = "None"
   /\ stepKind' = "Init"
-  /\ UNCHANGED <<role, identity, origin, capMap, capability>>
+  /\ UNCHANGED <<role, identity, origin, HostDelegatedOptIn, capMap, capability>>
 
 Next == AdmitAttempt \/ Recheck \/ IdleEnded \/ NewConnection
 
 Spec == Init /\ [][Next]_vars
 
-\* ---- State predicates (TLC INVARIANT; each []-holds under Spec) ---------
-
-\* Property: grant-only over Tailscale for a host.
-\* Harm if broken: a device without getrdx.io/cap/rdx reaches the desktop.
-HostOpenOnlyWithFullGrant ==
+HostOpenOnlyWithValidGrant ==
   /\ session = "Open"
   /\ role = "Host"
-  => /\ identity = "Ok"
-     /\ origin = "AnotherDevice"
-     /\ capability = "Full"
+  => /\ origin = "AnotherDevice"
      /\ admission = "Admit"
+     /\ ( \/ ( /\ identity = "SameOwnerUntagged"
+               /\ capability \in OwnerAdmittingCapabilities
+               /\ admittedPolicy \in {"OwnerView", "OwnerControl"} )
+          \/ ( /\ identity = "DelegatedTaggedOrCrossUser"
+               /\ capability \in DelegatedCapabilities
+               /\ admittedPolicy \in {"DelegatedView", "DelegatedControl"}
+               /\ HostDelegatedOptIn = TRUE ) )
 
-\* Property: a host never lets its own computer in, whatever CapMap says.
-\* (A viewer does not apply decide; self-join refusal is the host's rule.)
-\* Harm if broken: any local program can view the person's own screen.
+DelegatedRequiresBothGrantAndOptIn ==
+  /\ ( /\ role = "Host"
+       /\ identity = "DelegatedTaggedOrCrossUser"
+       /\ session = "Open"
+       => /\ capability \in DelegatedCapabilities
+          /\ admittedPolicy \in {"DelegatedView", "DelegatedControl"}
+          /\ HostDelegatedOptIn = TRUE )
+  /\ ( /\ role = "Host"
+       /\ identity = "DelegatedTaggedOrCrossUser"
+       /\ stepKind = "AdmitAttempt"
+       /\ admission = "Admit"
+       => /\ capability \in DelegatedCapabilities
+          /\ HostDelegatedOptIn = TRUE )
+
+DelegatedNeverInheritsNonDelegated ==
+  /\ ( /\ role = "Host"
+       /\ identity = "DelegatedTaggedOrCrossUser"
+       /\ capMap \in {"MixedLegacyEmptyAndDelegatedView", "MixedOwnerControlAndDelegatedView"}
+       /\ session = "Open"
+       => admittedPolicy = "DelegatedView" )
+  /\ ( /\ role = "Host"
+       /\ identity = "DelegatedTaggedOrCrossUser"
+       /\ stepKind = "Recheck"
+       /\ admittedPolicy = "DelegatedControl"
+       /\ lastCheck \in {"PeerMixedLegacyEmptyAndDelegatedView", "PeerMixedOwnerControlAndDelegatedView"}
+       => session = "EndedNotGranted" )
+
+LegacyEmptyGrantNeverAdmitsDelegated ==
+  /\ role = "Host"
+  /\ identity = "DelegatedTaggedOrCrossUser"
+  /\ capability = "LegacyFull"
+  => /\ admission # "Admit"
+     /\ session # "Open"
+
+SharedOrExpiredNeverAdmitted ==
+  identity \in {"Shared", "Expired"}
+  => /\ admission # "Admit"
+     /\ session # "Open"
+
 SelfNeverOpen ==
   /\ role = "Host"
   /\ origin = "ThisComputer"
   => session # "Open"
 
-\* Property: identity failure never yields Admit (capability cannot rescue).
-\* Harm if broken: a tagged/shared/other-user node with a wide grant gets in.
 IdentityBeforeCapability ==
-  identity # "Ok" => admission # "Admit"
+  identity \notin ValidIdentity => admission # "Admit"
 
-\* Property: a viewer does not apply decide; identity alone settles Admit.
 ViewerNeverDeniedByGrant ==
   /\ role = "Viewer"
-  /\ identity = "Ok"
+  /\ identity \in ValidIdentity
   => admission \in {"None", "Admit"}
 
-\* Property: removing the grant (or making it unreadable) ends as not_granted.
-\* Harm if broken: the session keeps the desktop after access is taken away.
+GrantNarrowingOrRemovalRevokes ==
+  /\ ( /\ stepKind = "Recheck"
+       /\ lastCheck \in PeerChecks
+       /\ ~StillAdmitted(identity, admittedPolicy, CapabilityFor(identity, CheckShape[lastCheck]), HostDelegatedOptIn)
+       => session = "EndedNotGranted" )
+  /\ ( /\ stepKind = "Recheck"
+       /\ lastCheck # "IdentityLost"
+       /\ identity = "DelegatedTaggedOrCrossUser"
+       /\ ~HostDelegatedOptIn
+       => session = "EndedNotGranted" )
+
 GrantRemovalEndsNotGranted ==
   /\ stepKind = "Recheck"
   /\ lastCheck \in {"PeerAbsent", "PeerNotUnderstood"}
   => session = "EndedNotGranted"
 
-\* Property: identity lost on a recheck ends as identity_lost.
 IdentityLostEnds ==
   /\ stepKind = "Recheck"
   /\ lastCheck = "IdentityLost"
   => session = "EndedIdentityLost"
 
-\* Property: the unanswered streak never exceeds the code's limit, and hitting
-\* the limit ends the session as unverifiable.
 UnansweredBound ==
   /\ unanswered <= UNANSWERED_LIMIT
   /\ ( /\ stepKind = "Recheck"
@@ -270,23 +430,33 @@ UnansweredBound ==
        /\ unanswered = UNANSWERED_LIMIT
        => session = "EndedUnverifiable" )
 
-\* Property: no host-side widen — admission inputs are only identity, origin, CapMap.
-\* (Modeled by construction: Next has no HostFile / saved-switch variable.)
 NoThirdWayInputs ==
-  admission \in {"None", "Admit"} \cup Denial
+  /\ admission \in {"None", "Admit"} \cup Denial
+  /\ ( /\ role = "Host"
+       /\ HostDelegatedOptIn = TRUE
+       /\ identity = "SameOwnerUntagged"
+       /\ capability \in {"Absent", "NotUnderstood"}
+       => admission # "Admit" )
+  /\ ( /\ role = "Host"
+       /\ HostDelegatedOptIn = TRUE
+       /\ identity = "DelegatedTaggedOrCrossUser"
+       /\ capability \notin DelegatedCapabilities
+       => admission # "Admit" )
 
-\* Open session always came from a successful Admit.
 OpenImpliesLastAdmitOk ==
   session = "Open" => admission = "Admit"
 
-\* ---- Combined safety for TLC ------------------------------------------
-
 Safety ==
   /\ TypeOK
-  /\ HostOpenOnlyWithFullGrant
+  /\ HostOpenOnlyWithValidGrant
+  /\ DelegatedRequiresBothGrantAndOptIn
+  /\ DelegatedNeverInheritsNonDelegated
+  /\ LegacyEmptyGrantNeverAdmitsDelegated
+  /\ SharedOrExpiredNeverAdmitted
   /\ SelfNeverOpen
   /\ IdentityBeforeCapability
   /\ ViewerNeverDeniedByGrant
+  /\ GrantNarrowingOrRemovalRevokes
   /\ GrantRemovalEndsNotGranted
   /\ IdentityLostEnds
   /\ UnansweredBound

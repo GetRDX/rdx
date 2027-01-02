@@ -382,6 +382,9 @@ struct Loop<'a, H: PeerlessHost> {
     /// clock.
     stills: Option<Stills>,
     origin: Instant,
+    policy: rdx_host::tailscale_policy::SessionPolicy,
+    host_tailscale_route: Option<rdx_direct_media::host::TailscaleRoute>,
+    tailscale_path_checked_at: Option<Instant>,
 }
 
 /// The host's settings as one session goes by them.
@@ -439,6 +442,16 @@ pub(crate) async fn run<H: PeerlessHost>(
     limits: Limits,
 ) -> Ended {
     let Settings { offer, sound, mic } = settings;
+    let policy = rdx_host::tailscale_policy::SessionPolicy::for_session(session);
+    if matches!(
+        session.peer_identity(),
+        rdx_session::PeerIdentity::Tailscale(_)
+    ) && session.lan_approval().is_none()
+    {
+        if let Some(peer_ip) = session.peer_ip() {
+            rdx_host::tailscale_policy::spawn_disco_ping(peer_ip);
+        }
+    }
     shared.attach_direct_wake(wake.clone());
     if session.transport() == rdx_session::Transport::Direct {
         if session.features().contains(rdx_session::FEATURE_ECN) {
@@ -451,14 +464,22 @@ pub(crate) async fn run<H: PeerlessHost>(
             direct.enable_compact_ping();
             direct.enable_unpadded_shards();
             direct.enable_adaptive_fec();
-            if session.features().contains(rdx_session::FEATURE_AUDIO) {
+            if policy.should_enable_audio(session.features().contains(rdx_session::FEATURE_AUDIO)) {
                 direct.enable_audio_low_data();
             }
         }
     }
+    let sound = if policy.allows_audio() {
+        sound
+    } else {
+        if let Some(sound_session) = sound {
+            sound_session.went_by(sound_session.now().turn);
+        }
+        None
+    };
     #[cfg(feature = "direct-audio")]
     if session.transport() == rdx_session::Transport::Direct
-        && session.features().contains(rdx_session::FEATURE_AUDIO)
+        && policy.should_enable_audio(session.features().contains(rdx_session::FEATURE_AUDIO))
     {
         if let Some(sound_session) = &sound {
             let initial_sharing = sound_session.now().shares;
@@ -475,15 +496,15 @@ pub(crate) async fn run<H: PeerlessHost>(
         direct.enable_quality();
     }
     let settled = rdx_session::clipboard::Settled::of(session.features());
-    let clipboard = session
-        .features()
-        .contains(rdx_session::FEATURE_CLIPBOARD)
+    let clipboard = policy
+        .should_enable_clipboard(session.features().contains(rdx_session::FEATURE_CLIPBOARD))
         .then(|| DirectClipboard::new(clipboard.settled(settled), wake.clone()));
     if clipboard.is_some() {
         let written = wake.clone();
         session.wake_on_clipboard_written(Arc::new(move || written.wake()));
     }
-    let stills = (session.features().contains(rdx_session::FEATURE_STILLS)
+    let stills = (policy
+        .should_enable_stills(session.features().contains(rdx_session::FEATURE_STILLS))
         && shared.stills().is_some())
     .then(Stills::new);
     if stills.is_some() {
@@ -496,7 +517,7 @@ pub(crate) async fn run<H: PeerlessHost>(
     // `takes_mic = false` and probes the virtual mic off the session loop so `DriverMissing` or
     // `Ready` is sent immediately.
     let direct_mic = if session.transport() == rdx_session::Transport::Direct
-        && session.features().contains(rdx_session::FEATURE_MICROPHONE)
+        && policy.should_enable_mic(session.features().contains(rdx_session::FEATURE_MICROPHONE))
     {
         direct.set_takes_mic(false);
         let receiver = direct.take_mic_receiver();
@@ -510,11 +531,19 @@ pub(crate) async fn run<H: PeerlessHost>(
         direct.set_mic_wake(mic_wake);
         Some(machine)
     } else {
+        direct.set_takes_mic(false);
         if let Some(mic_session) = mic {
             mic_session.went_by(mic_session.now().turn);
         }
         None
     };
+    let mic_pending = (!policy.allows_mic()
+        && session.transport() == rdx_session::Transport::Direct
+        && session.features().contains(rdx_session::FEATURE_MICROPHONE))
+    .then_some(MicState {
+        state: rdx_input::mic::MicHostState::Disallowed,
+        flags: rdx_input::mic::MicStateFlags::default(),
+    });
     let wait = EventWait::new(None, Some(wake));
     let mut state = Loop {
         session,
@@ -531,7 +560,7 @@ pub(crate) async fn run<H: PeerlessHost>(
         sound,
         sharing_since: None,
         mic: direct_mic,
-        mic_pending: None,
+        mic_pending,
         clipboard,
         clipboard_incoming: None,
         clipboard_pending: None,
@@ -547,6 +576,9 @@ pub(crate) async fn run<H: PeerlessHost>(
         app_window: None,
         stills,
         origin: Instant::now(),
+        policy,
+        host_tailscale_route: None,
+        tailscale_path_checked_at: None,
     };
     if state
         .session
@@ -799,12 +831,35 @@ impl<H: PeerlessHost> Loop<'_, H> {
         Ok(())
     }
 
+    fn sync_host_tailscale_route(&mut self) {
+        if !matches!(
+            self.session.peer_identity(),
+            rdx_session::PeerIdentity::Tailscale(_)
+        ) {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(checked_at) = self.tailscale_path_checked_at {
+            if now.saturating_duration_since(checked_at) < Duration::from_millis(250) {
+                return;
+            }
+        }
+        self.tailscale_path_checked_at = Some(now);
+        let route =
+            rdx_host::tailscale_policy::map_peer_path(self.session.tailscale_path().as_ref());
+        if route != self.host_tailscale_route {
+            self.host_tailscale_route = route;
+            self.direct.set_host_tailscale_route(route);
+        }
+    }
+
     /// Runs the controller and its timers, keeps its DM messages in order for the `direct`
     /// lane, and returns how soon it must run again. Nothing once Direct media was stopped.
     fn poll_direct(&mut self) -> Option<Duration> {
         if self.report.is_some() {
             return None;
         }
+        self.sync_host_tailscale_route();
         if let Some(capture) = self.shared.take_quality_capture() {
             self.direct.set_capture(capture);
         }
@@ -871,10 +926,13 @@ impl<H: PeerlessHost> Loop<'_, H> {
             .displays
             .as_ref()
             .is_some_and(DisplaySwitch::is_input_held);
-        if self.shutdown.is_some() || is_held {
+        if self.shutdown.is_some() || is_held || !self.policy.allows_input() {
             return;
         }
-        if let Some(grant) = self.shared.take_direct_grant() {
+        if let Some(grant) = self
+            .policy
+            .should_send_grant(self.shared.take_direct_grant())
+        {
             self.grants.count(self.direct.send_grant(grant));
         }
     }
@@ -1204,6 +1262,11 @@ impl<H: PeerlessHost> Loop<'_, H> {
 
     /// What the host does with the session's sound now, when it differs from what it said.
     fn audio_state_pending(&self) -> Option<HostAudioState> {
+        if !self.policy.allows_audio()
+            && self.session.features().contains(rdx_session::FEATURE_AUDIO)
+        {
+            return (self.audio_said != HostAudioState::Off).then_some(HostAudioState::Off);
+        }
         let state = self.direct.audio_state()?;
         (state != self.audio_said).then_some(state)
     }
@@ -1275,6 +1338,14 @@ impl<H: PeerlessHost> Loop<'_, H> {
             return Ok(());
         }
         let request = rdx_input::mic::decode_request(message).map_err(|_| "mic_invalid")?;
+        if !self.policy.allows_mic() {
+            self.direct.set_takes_mic(false);
+            self.mic_pending = Some(MicState {
+                state: rdx_input::mic::MicHostState::Disallowed,
+                flags: rdx_input::mic::MicStateFlags::default(),
+            });
+            return Ok(());
+        }
         if let Some(mic) = &mut self.mic {
             let step = mic.on_request(request, std::time::Instant::now());
             self.apply_mic_step(step);
@@ -1356,6 +1427,25 @@ impl<H: PeerlessHost> Loop<'_, H> {
     /// all of them. A session that shows an application's window shows no display, so it is
     /// given none. Once the shutdown began, none is read.
     fn still_message(&mut self, message: StillMessage) -> Result<()> {
+        if self.stills.is_none()
+            && !self.policy.allows_mcp()
+            && self
+                .session
+                .features()
+                .contains(rdx_session::FEATURE_STILLS)
+        {
+            if self.shutdown.is_none() {
+                if let StillMessage::Request { id, .. } = message {
+                    if let Ok(Some(receipt)) = self.session.enqueue_still(StillMessage::Failed {
+                        id,
+                        reason: StillReason::Unavailable,
+                    }) {
+                        self.writes.push_back((receipt, Write::Still));
+                    }
+                }
+            }
+            return Ok(());
+        }
         let (Some(stills), Some(platform)) = (&mut self.stills, self.shared.stills()) else {
             return Err("signal_protocol");
         };
@@ -1544,6 +1634,14 @@ impl<H: PeerlessHost> Loop<'_, H> {
                 Some(_) if self.shutdown.is_some() => Ok(()),
                 Some(clipboard) => {
                     self.clipboard_incoming = clipboard.receive(message)?;
+                    Ok(())
+                }
+                None if !self.policy.allows_clipboard()
+                    && self
+                        .session
+                        .features()
+                        .contains(rdx_session::FEATURE_CLIPBOARD) =>
+                {
                     Ok(())
                 }
                 None => Err("signal_protocol"),

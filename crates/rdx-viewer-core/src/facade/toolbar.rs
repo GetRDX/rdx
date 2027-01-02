@@ -1670,7 +1670,7 @@ mod tests {
                 None,
                 String::new()
             ),
-            Some("This device is not allowed to connect to that host.".to_owned())
+            Some(rdx_words::TAILSCALE_NOT_PERMITTED_HINT.to_owned())
         );
         assert_eq!(
             card_sentence(

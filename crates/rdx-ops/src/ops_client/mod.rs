@@ -18,9 +18,14 @@ pub mod update;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub mod watch;
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub use crate::installed_viewer::{JoinFailureDetail, TailscaleFailureKind};
 pub use code::CodeOffer;
 pub use guest::{GuestLink, GuestStop};
-pub use join::{JoinStop, JoinStream};
+pub use join::{DetailedJoinEvent, JoinStop, JoinStream};
+pub use rdx_words::TAILSCALE_ACLS_URL;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub use status::{OpsStatus, TailscaleHealth, TailscaleRefusalKind};
 pub use update::UpdateOutcome;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub use watch::{StatusWatch, WatchStop};
@@ -75,6 +80,30 @@ impl OpsClient {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub fn watch_status(&self, sign_in_startup: SignInStartup) -> StatusWatch {
         StatusWatch::start(sign_in_startup)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub fn status_detailed(&self) -> OpsStatus {
+        status::read_detailed()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub fn tailscale_health(&self) -> TailscaleHealth {
+        status::tailscale_health()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub fn access_snippet_json(&self, devices: &[String], all: bool) -> Result<String, String> {
+        if !all && (devices.is_empty() || devices.iter().any(|d| not_a_flag(d).is_none())) {
+            return Err(words::UNREADABLE_NAME.to_owned());
+        }
+        crate::host_access::read_pure_json_for_devices(devices, all)
+            .map(|lines| lines.join("\n"))
+            .map_err(|refusal| refusal.reason())
+    }
+
+    pub fn admin_acls_url() -> &'static str {
+        TAILSCALE_ACLS_URL
     }
 
     /// Requests a fresh LAN pairing code from the running background host in-process.
@@ -280,36 +309,27 @@ fn dispatch(request: &Request) -> Answer {
 fn access_snippet(devices: &[String], all: bool) -> Answer {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
-        let mut words: Vec<&str> = vec!["snippet"];
-        if all {
-            words.push("--all");
-        } else {
+        if !all {
             if devices.is_empty() {
                 return Answer::Refused {
                     sentence: words::UNREADABLE_NAME.to_owned(),
                 };
             }
             for device in devices {
-                let Some(valid) = not_a_flag(device) else {
+                if not_a_flag(device).is_none() {
                     return Answer::Refused {
                         sentence: words::UNREADABLE_NAME.to_owned(),
                     };
-                };
-                words.push(valid);
+                }
             }
         }
-        let cmd = match crate::host_access::parse(&words) {
-            Ok(cmd) => cmd,
-            Err(sentence) => {
-                return Answer::Done(Done {
-                    ok: false,
-                    lines: vec![sentence.to_owned()],
-                });
-            }
-        };
-        let mut out = Vec::new();
-        let res = crate::host_access::run(cmd, &mut out);
-        Answer::Done(done_from_run(res, out))
+        match crate::host_access::read_pure_json_for_devices(devices, all) {
+            Ok(lines) => Answer::Done(Done { ok: true, lines }),
+            Err(refusal) => Answer::Done(Done {
+                ok: false,
+                lines: vec![refusal.reason()],
+            }),
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -557,5 +577,34 @@ mod tests {
                 sentence: words::UNREADABLE_REQUEST.to_owned(),
             }
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn access_snippet_all_returns_strictly_valid_hujson_without_prose() {
+        let client = OpsClient::new();
+        let Answer::Done(done) = client.call(&Request::AccessSnippet {
+            devices: Vec::new(),
+            all: true,
+        }) else {
+            panic!("expected Answer::Done");
+        };
+        assert!(done.ok);
+        let text = done.lines.join("\n");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&text).expect("clipboard snippet must be valid JSON");
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "grants": [{
+                    "src": ["autogroup:member"],
+                    "dst": ["autogroup:self"],
+                    "app": {"getrdx.io/cap/rdx": [{}]}
+                }]
+            })
+        );
+        assert!(!text.contains("Lines for the tailnet policy file"));
+        assert!(!text.contains("hosts"));
+        assert_eq!(client.access_snippet_json(&[], true).unwrap(), text);
     }
 }

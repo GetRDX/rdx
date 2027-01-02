@@ -104,10 +104,10 @@ pub enum Answer {
     Unknown,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-pub use running::status_line_with;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub use running::{apply, change, host_sentence, NOT_CONFIRMED, NOT_FOLLOWED, OLDER_HOST, SCOPE};
+pub use running::{
+    apply, change, host_sentence, status_line_with, NOT_CONFIRMED, NOT_FOLLOWED, OLDER_HOST, SCOPE,
+};
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod running {
@@ -357,7 +357,7 @@ mod running {
     }
 
     /// Where Tailscale media routing stands from an already-read setting, running host, and report.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     pub fn status_line_with(saved: MediaRoute, running: &Running, report: &Report) -> String {
         shown_line(saved, Answer::of(running, report))
     }

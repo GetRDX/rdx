@@ -18,11 +18,15 @@
 
 // Only a platform's endpoint rule constructs the client, and so far only macOS has one that
 // does. Elsewhere the client still has to build, and nothing but its tests uses it.
-#![cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#![cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
 
 use std::{
     fmt,
     future::{poll_fn, Future},
+    net::IpAddr,
     pin::Pin,
     sync::{Arc, Mutex},
     task::Poll,
@@ -38,14 +42,12 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
-#[cfg(any(target_os = "macos", test))]
-use super::local::Ticks;
 use super::local::{
-    Answer, Asked, Changes, LocalTailscale, NoAnswer, Peers, Proto, Subject, DEADLINE,
+    route, Answer, Asked, Changes, LocalPrefs, LocalTailscale, NoAnswer, PeerPath, Peers,
+    PingReport, Proto, Subject, Ticks, DEADLINE,
 };
+use crate::NodeId;
 
-// The bus is read where a client is constructed: see `local::subscription`.
-#[cfg(any(target_os = "macos", test))]
 mod bus;
 mod http;
 #[cfg(test)]
@@ -102,9 +104,7 @@ impl<S> Connected<S> {
 
     /// Sends `credentials` with every request on this connection. They belong to the
     /// connection because the daemon that published them is the one it was verified to reach.
-    // No endpoint that is selected so far asks for a token: of those on macOS only the
-    // standalone app's does, and it is not selected (`local/macos.rs`).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn with_credentials(mut self, credentials: &Credentials) -> Self {
         self.authorization = Some(credentials.authorization());
         self
@@ -113,12 +113,12 @@ impl<S> Connected<S> {
 
 /// The token a server asks for: the password of HTTP Basic authentication, with no user
 /// name, as Tailscale's own client sends it.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) struct Credentials {
     token: String,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 impl Credentials {
     pub(crate) fn token(token: String) -> Self {
         Self { token }
@@ -152,7 +152,6 @@ pub(crate) struct ApiTailscale<C: Connector> {
     /// midway leaves nothing here.
     kept: Mutex<Option<Connected<C::Stream>>>,
     /// The subscription to the notification bus, where anyone reads it.
-    #[cfg(any(target_os = "macos", test))]
     ticks: Ticks,
 }
 
@@ -171,7 +170,6 @@ impl<C: Connector> ApiTailscale<C> {
             deadline,
             turns: Semaphore::new(MAX_CONNECTIONS),
             kept: Mutex::new(None),
-            #[cfg(any(target_os = "macos", test))]
             ticks: Ticks::default(),
         }
     }
@@ -180,13 +178,26 @@ impl<C: Connector> ApiTailscale<C> {
     /// the connection it was using is then closed and never used again.
     async fn ask(&self, target: String) -> Result<Answer, NoAnswer> {
         let until = Instant::now() + self.deadline;
-        match timeout_at(until, self.exchange(&target, until)).await {
+        match timeout_at(until, self.exchange(&target, false, until)).await {
             Ok(answered) => answered,
             Err(_) => Err(NoAnswer::IdentityTimeout),
         }
     }
 
-    async fn exchange(&self, target: &str, until: Instant) -> Result<Answer, NoAnswer> {
+    async fn post(&self, target: String) -> Result<Answer, NoAnswer> {
+        let until = Instant::now() + self.deadline;
+        match timeout_at(until, self.exchange(&target, true, until)).await {
+            Ok(answered) => answered,
+            Err(_) => Err(NoAnswer::IdentityTimeout),
+        }
+    }
+
+    async fn exchange(
+        &self,
+        target: &str,
+        is_post: bool,
+        until: Instant,
+    ) -> Result<Answer, NoAnswer> {
         let _turn = self
             .turns
             .acquire()
@@ -206,7 +217,11 @@ impl<C: Connector> ApiTailscale<C> {
                 .await
                 .map_err(|NoConnection| NoAnswer::DaemonUnavailable)?,
         };
-        let request = http::request(target, connection.authorization.as_deref());
+        let request = if is_post {
+            http::post_request(target, connection.authorization.as_deref())
+        } else {
+            http::request(target, connection.authorization.as_deref())
+        };
         let sent = async {
             connection.stream.write_all(&request).await?;
             connection.stream.flush().await
@@ -237,20 +252,46 @@ impl<C: Connector> ApiTailscale<C> {
     }
 }
 
-/// The one connection a lookup verified, for the lookup's question: it is handed out once,
-/// and there is no other.
-struct Verified<S>(Mutex<Option<Connected<S>>>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeReply {
+    Answered,
+    Unauthorized,
+    Unavailable,
+}
 
-impl<S> Connector for Verified<S>
+pub(crate) async fn probe_answers<S>(mut verified: Connected<S>, wait: Duration) -> ProbeReply
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    type Stream = S;
-
-    fn connect(&self) -> Connecting<'_, S> {
-        let verified = self.0.lock().ok().and_then(|mut held| held.take());
-        Box::pin(async move { verified.ok_or(NoConnection) })
-    }
+    let target = http::status(Peers::Omitted);
+    let request = http::request(&target, verified.authorization.as_deref());
+    let until = Instant::now() + wait;
+    let outcome = timeout_at(until, async {
+        if verified.stream.write_all(&request).await.is_err()
+            || verified.stream.flush().await.is_err()
+        {
+            return ProbeReply::Unavailable;
+        }
+        match http::read_reply_classified(&mut verified.stream).await {
+            Ok(reply) => {
+                if Answer::new(reply.body)
+                    .ok()
+                    .and_then(|status| {
+                        serde_json::from_slice::<Map<String, Value>>(status.as_bytes()).ok()
+                    })
+                    .is_some()
+                {
+                    ProbeReply::Answered
+                } else {
+                    ProbeReply::Unavailable
+                }
+            }
+            Err(http::ReplyError::Unauthorized) => ProbeReply::Unauthorized,
+            Err(http::ReplyError::Other(_)) => ProbeReply::Unavailable,
+        }
+    })
+    .await;
+    outcome.unwrap_or(ProbeReply::Unavailable)
 }
 
 /// The lookup's one question (§4.3), put on `verified`, a connection whose server the
@@ -258,15 +299,15 @@ where
 /// that holds a JSON object within `wait`, which for the lookup is [`LOOKUP_WAIT`]. The
 /// question admits nobody and its answer is not kept. Anything else says that this server
 /// is not one to ask, and the lookup goes on to the command-line program.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) async fn answers<S>(verified: Connected<S>, wait: Duration) -> bool
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let api = ApiTailscale::within(Verified(Mutex::new(Some(verified))), wait);
-    let Ok(status) = api.status(Peers::Omitted).await else {
-        return false;
-    };
-    serde_json::from_slice::<Map<String, Value>>(status.as_bytes()).is_ok()
+    probe_answers(verified, wait).await == ProbeReply::Answered
 }
 
 /// Runs what a lookup has to wait for, an endpoint's rule and its one question, and gives
@@ -334,20 +375,46 @@ impl<C: Connector> LocalTailscale for ApiTailscale<C> {
     fn changes(&self) -> Changes {
         self.bus()
     }
+
+    fn prefs(&self) -> Asked<'_, LocalPrefs> {
+        Box::pin(async move {
+            let answer = self.ask(http::prefs()).await?;
+            LocalPrefs::parse(answer.as_bytes())
+        })
+    }
+
+    fn ping(&self, ip: IpAddr) -> Asked<'_, PingReport> {
+        Box::pin(async move {
+            let answer = self.post(http::ping(ip)).await?;
+            PingReport::parse(answer.as_bytes())
+        })
+    }
+
+    fn peer_path_by_id<'a>(&'a self, node_id: &'a NodeId) -> Asked<'a, Option<PeerPath>> {
+        Box::pin(async move {
+            match self.ask(http::peer_by_id(node_id)).await {
+                Ok(answer) => {
+                    if let Some(path) = route::peer_path_entry(answer.as_bytes(), node_id) {
+                        return Ok(Some(path));
+                    }
+                }
+                Err(NoAnswer::IdentityTimeout) => return Err(NoAnswer::IdentityTimeout),
+                Err(NoAnswer::DaemonUnavailable | NoAnswer::LimitExceeded) => {}
+            }
+            let status = self.status(Peers::Included).await?;
+            let node = node_id.clone();
+            tokio::task::spawn_blocking(move || route::peer_path_found(status.as_bytes(), &node))
+                .await
+                .map_err(|_| NoAnswer::DaemonUnavailable)
+        })
+    }
 }
 
 impl<C: Connector> ApiTailscale<C> {
     /// The subscription to the notification bus, started where nobody reads it yet.
-    #[cfg(any(target_os = "macos", test))]
     fn bus(&self) -> Changes {
         let (connector, deadline) = (Arc::clone(&self.connector), self.deadline);
         self.ticks
             .subscribe(|ticker| bus::follow(connector, deadline, ticker))
-    }
-
-    /// No client is constructed on this platform, so there is no bus to read.
-    #[cfg(not(any(target_os = "macos", test)))]
-    fn bus(&self) -> Changes {
-        Changes::none()
     }
 }

@@ -9,6 +9,23 @@ use rdx_words::interface;
 
 use crate::home::RowAction;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureAction {
+    OpenTailscaleAcls,
+    CopyJsonGrant,
+    ClearSavedKey,
+}
+
+impl FailureAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenTailscaleAcls => interface::OPEN_TAILSCALE_ACLS,
+            Self::CopyJsonGrant => interface::COPY_JSON_GRANT,
+            Self::ClearSavedKey => "Clear Saved Key",
+        }
+    }
+}
+
 /// Where a row's Connect stands. The join that drives it is not here.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum ConnectState {
@@ -23,10 +40,31 @@ pub enum ConnectState {
     Failed {
         sentence: String,
         can_retry: bool,
+        actions: Vec<FailureAction>,
     },
 }
 
 impl ConnectState {
+    pub fn failed(sentence: impl Into<String>, can_retry: bool) -> Self {
+        Self::Failed {
+            sentence: sentence.into(),
+            can_retry,
+            actions: Vec::new(),
+        }
+    }
+
+    pub fn failed_with_actions(
+        sentence: impl Into<String>,
+        can_retry: bool,
+        actions: Vec<FailureAction>,
+    ) -> Self {
+        Self::Failed {
+            sentence: sentence.into(),
+            can_retry,
+            actions,
+        }
+    }
+
     pub fn is_connecting(&self) -> bool {
         matches!(self, Self::Connecting | Self::Preparing | Self::Launching)
     }
@@ -54,6 +92,7 @@ pub struct RowButton {
 pub struct Failure {
     pub sentence: String,
     pub can_retry: bool,
+    pub actions: Vec<FailureAction>,
 }
 
 /// What one row shows for its action and its Connect.
@@ -94,9 +133,11 @@ pub fn row_shows(action: &RowAction, state: &ConnectState) -> RowShows {
             ConnectState::Failed {
                 sentence,
                 can_retry,
+                actions,
             } => Some(Failure {
                 sentence: sentence.clone(),
                 can_retry: *can_retry,
+                actions: actions.clone(),
             }),
             _ => None,
         },
@@ -133,16 +174,14 @@ mod tests {
     }
 
     fn failed(can_retry: bool) -> ConnectState {
-        ConnectState::Failed {
-            sentence: "Sentence".to_owned(),
-            can_retry,
-        }
+        ConnectState::failed("Sentence", can_retry)
     }
 
     fn failure(can_retry: bool) -> Option<Failure> {
         Some(Failure {
             sentence: "Sentence".to_owned(),
             can_retry,
+            actions: Vec::new(),
         })
     }
 

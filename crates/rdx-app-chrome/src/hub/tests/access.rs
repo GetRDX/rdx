@@ -497,3 +497,213 @@ fn the_list_goes_when_the_page_opens_and_refresh_asks_it_again() {
     );
     assert!(told_of(&mut hub).is_empty(), "nor is it told");
 }
+
+#[test]
+fn welcome_tailscale_step_guides_missing_grant_and_flips_ready_when_granted() {
+    let mut ready_status = status(HostState::NotRunning, None);
+    ready_status.tailscale.found = true;
+    ready_status.tailscale.running = true;
+    ready_status.tailscale.lines = Vec::new();
+    let mut hub = with(Page::Welcome, ready_status.clone());
+    hub.act(Page::Welcome, Act::WelcomeNext, "", "");
+    hub.act(Page::Welcome, Act::WelcomeNext, "", "");
+    assert_eq!(hub.step(), Step::Tailscale);
+
+    assert!(hub.set_tailscale_health(TailscaleHealthInfo {
+        found: true,
+        running: true,
+        causes: Vec::new(),
+        shields_up: Some(false),
+        route_all: Some(false),
+        exit_node_active: false,
+        peer_count: Some(2),
+        granted_peer_count: Some(0),
+        delegated_opt_in: false,
+        lines: Vec::new(),
+    }));
+    let missing_blocks = hub.blocks(Page::Welcome);
+    let missing_texts = texts(&missing_blocks);
+    assert!(missing_texts
+        .iter()
+        .any(|t| t == rdx_words::interface::TAILSCALE_GRANTS_MISSING));
+    let missing_controls = controls(&missing_blocks);
+    assert!(missing_controls.iter().any(|c| matches!(
+        c,
+        Control::Button {
+            act: Act::CopyAccessSnippet,
+            label,
+            ..
+        } if label == rdx_words::interface::COPY_JSON_GRANT
+    )));
+    assert!(missing_controls.iter().any(|c| matches!(
+        c,
+        Control::Button {
+            act: Act::OpenTailscaleAcls,
+            label,
+            ..
+        } if label == rdx_words::interface::OPEN_TAILSCALE_ACLS
+    )));
+    assert_eq!(
+        hub.act(Page::Welcome, Act::OpenTailscaleAcls, "", ""),
+        [Job::Open(rdx_words::TAILSCALE_ACLS_URL)]
+    );
+
+    assert!(hub.set_tailscale_health(TailscaleHealthInfo {
+        found: true,
+        running: true,
+        causes: Vec::new(),
+        shields_up: Some(false),
+        route_all: Some(false),
+        exit_node_active: false,
+        peer_count: Some(2),
+        granted_peer_count: Some(1),
+        delegated_opt_in: false,
+        lines: Vec::new(),
+    }));
+    let ready_blocks = hub.blocks(Page::Welcome);
+    let ready_texts = texts(&ready_blocks);
+    assert!(ready_texts.contains(&words::STEP_TAILSCALE_READY.to_owned()));
+    assert!(!ready_texts
+        .iter()
+        .any(|t| t == rdx_words::interface::TAILSCALE_GRANTS_MISSING));
+}
+
+#[test]
+fn welcome_tailscale_step_surfaces_tagged_shared_key_expired_and_shields_up() {
+    let mut running_status = status(HostState::NotRunning, None);
+    running_status.tailscale.found = true;
+    running_status.tailscale.running = true;
+    running_status.tailscale.lines = Vec::new();
+    let mut hub = with(Page::Welcome, running_status);
+    hub.act(Page::Welcome, Act::WelcomeNext, "", "");
+    hub.act(Page::Welcome, Act::WelcomeNext, "", "");
+    assert_eq!(hub.step(), Step::Tailscale);
+
+    for (cause, expected) in [
+        (
+            TailscaleCause::Tagged,
+            rdx_words::interface::JOIN_TAILSCALE_TAGGED,
+        ),
+        (
+            TailscaleCause::Shared,
+            rdx_words::interface::JOIN_TAILSCALE_SHARED,
+        ),
+        (
+            TailscaleCause::KeyExpired,
+            rdx_words::interface::JOIN_TAILSCALE_KEY_EXPIRED,
+        ),
+        (
+            TailscaleCause::SignedOut,
+            rdx_words::interface::JOIN_TAILSCALE_SIGNED_OUT,
+        ),
+        (
+            TailscaleCause::WaitingForApproval,
+            rdx_words::interface::JOIN_TAILSCALE_WAITING_APPROVAL,
+        ),
+    ] {
+        hub.set_tailscale_health(TailscaleHealthInfo {
+            found: true,
+            running: true,
+            causes: vec![cause],
+            shields_up: Some(false),
+            ..TailscaleHealthInfo::default()
+        });
+        let shown_texts = texts(&hub.blocks(Page::Welcome));
+        assert!(
+            shown_texts.iter().any(|t| t == expected),
+            "missing {cause:?}: {shown_texts:?}"
+        );
+    }
+
+    hub.set_tailscale_health(TailscaleHealthInfo {
+        found: true,
+        running: true,
+        causes: Vec::new(),
+        shields_up: Some(true),
+        ..TailscaleHealthInfo::default()
+    });
+    let shields_texts = texts(&hub.blocks(Page::Welcome));
+    assert!(shields_texts
+        .iter()
+        .any(|t| t == rdx_words::TAILSCALE_SHIELDS_UP));
+}
+
+#[test]
+fn this_pc_access_rows_offer_per_device_grant_copy_and_admin_console_link() {
+    let mut hub = this_pc(running("vacant"));
+    let page_controls = controls(&hub.blocks(Page::ThisPc));
+    assert!(page_controls.iter().any(|c| matches!(
+        c,
+        Control::Button {
+            act: Act::OpenTailscaleAcls,
+            label,
+            enabled: true,
+            ..
+        } if label == rdx_words::interface::OPEN_TAILSCALE_ACLS
+    )));
+    assert_eq!(
+        hub.act(Page::ThisPc, Act::OpenTailscaleAcls, "", ""),
+        [Job::Open(rdx_words::TAILSCALE_ACLS_URL)]
+    );
+
+    shown(
+        &mut hub,
+        list(
+            AccessRule::GrantedOnly,
+            &[
+                ("Den Phone", AccessGrant::NotGranted, None),
+                ("studio-mbp (Studio)", AccessGrant::Granted, None),
+            ],
+            None,
+        ),
+    );
+    let access_controls = controls(&section(&hub));
+    assert!(access_controls.iter().any(|c| matches!(
+        c,
+        Control::Button {
+            act: Act::CopyDeviceAccessSnippet(device),
+            label,
+            enabled: true,
+            ..
+        } if device == "Den Phone" && label == "Copy Device Grant"
+    )));
+    assert!(access_controls.iter().any(|c| matches!(
+        c,
+        Control::Button {
+            act: Act::CopyDeviceAccessSnippet(device),
+            label,
+            enabled: true,
+            ..
+        } if device == "studio-mbp" && label == "Copy Device Grant"
+    )));
+
+    let request = Request::AccessSnippet {
+        devices: vec!["studio-mbp".to_owned()],
+        all: false,
+    };
+    assert_eq!(
+        hub.act(
+            Page::ThisPc,
+            Act::CopyDeviceAccessSnippet("studio-mbp".to_owned()),
+            "",
+            ""
+        ),
+        [Job::Ask(request.clone())]
+    );
+    let json_lines = vec![
+        "{".to_owned(),
+        "  \"grants\": [{\"src\": [\"studio-mbp\"], \"dst\": [\"autogroup:self\"], \"app\": {\"getrdx.io/cap/rdx\": [{}]}}]".to_owned(),
+        "}".to_owned(),
+    ];
+    let follow = hub.outcome(
+        Page::ThisPc,
+        Outcome::Answer(
+            request,
+            Ok(Answer::Done(Done {
+                ok: true,
+                lines: json_lines.clone(),
+            })),
+        ),
+    );
+    assert_eq!(follow[0], Job::Copy(Zeroizing::new(json_lines.join("\n"))));
+}

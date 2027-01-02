@@ -39,5 +39,12 @@ pub mod stills;
 #[cfg(feature = "windows-capture-adapter")]
 pub mod windows_capture;
 
+#[cfg(any(
+    feature = "development-session",
+    feature = "windows-owned-session",
+    feature = "linux-direct-session"
+))]
+pub mod tailscale_policy;
+
 // Pure-Rust media primitives inlined for the public export.
 pub mod media_primitives;

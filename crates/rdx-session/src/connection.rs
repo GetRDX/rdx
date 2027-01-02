@@ -2,7 +2,7 @@ use crate::{
     access::{
         self,
         watch::{AccessWatch, Recheck},
-        Denial, Origin, PeerView, Refusal, Role,
+        Denial, GrantedPolicy, Origin, PeerStanding, PeerView, Refusal, Role,
     },
     peer_name::Report,
     tailscale::{Authority, PeerPlatform},
@@ -143,10 +143,7 @@ pub(crate) struct AuthorizedConnection {
     identity: ConnectionIdentity,
     peer_platform: Option<PeerPlatform>,
     viewer_name: Report,
-    /// Whether a host let its Tailscale peer in by the access rule, which it then goes on
-    /// asking about for as long as a session with that peer lasts. False on a viewer, which
-    /// lets in nobody, and over LAN, where a lease says for how long the peer may stay.
-    was_admitted_by_host: bool,
+    granted_policy: Option<GrantedPolicy>,
 }
 enum Stream {
     Tailscale {
@@ -230,38 +227,55 @@ pub(crate) enum Verdict {
     Refused(RefusedConnection),
 }
 impl Verdict {
-    /// What becomes of a verified connection at the end of it that this computer is. A viewer
-    /// has nobody to refuse. A host judges the peer by the access rule, which reads nothing
-    /// but what the local Tailscale said of the peer when the connection was verified.
+    #[cfg(test)]
     pub(crate) fn for_role(connection: AuthorizedConnection, role: Role) -> Self {
+        let host_delegated_opt_in = if role == Role::Host
+            && connection
+                .identity
+                .tailscale
+                .as_ref()
+                .is_some_and(|peer| peer.standing == PeerStanding::Delegated)
+        {
+            access::host_delegated_opt_in_enabled()
+        } else {
+            false
+        };
+        Self::for_role_with_opt_in(connection, role, host_delegated_opt_in)
+    }
+
+    pub(crate) fn for_role_with_opt_in(
+        connection: AuthorizedConnection,
+        role: Role,
+        host_delegated_opt_in: bool,
+    ) -> Self {
         match role {
             Role::Viewer => Self::Admitted(connection),
-            Role::Host => Self::by_rule(connection),
+            Role::Host => Self::by_rule(connection, host_delegated_opt_in),
         }
     }
 
-    fn by_rule(mut connection: AuthorizedConnection) -> Self {
+    fn by_rule(mut connection: AuthorizedConnection, host_delegated_opt_in: bool) -> Self {
         let origin = connection.identity.origin();
         let peer = connection.identity.tailscale.as_ref();
-        let decision = match peer.map(|peer| peer.capability) {
-            Some(capability) => access::decide(origin, capability),
-            // Only a Tailscale connection is judged, and one always says what its peer
-            // holds. A connection that says nothing of it is let in by nothing.
+        let decision = match peer.map(|peer| (peer.standing, peer.capability)) {
+            Some((standing, capability)) => {
+                access::decide_policy(origin, standing, capability, host_delegated_opt_in)
+            }
             None => Err(Denial::Device(Refusal::NotGranted)),
         };
         match decision {
-            Ok(()) => {
-                // Kept for as long as the session lasts: the capability can be taken away,
-                // and the session then ends.
-                connection.was_admitted_by_host = true;
+            Ok(policy) => {
+                connection.granted_policy = Some(policy);
                 Self::Admitted(connection)
             }
-            Err(denial) => Self::Refused(RefusedConnection { connection, denial }),
+            Err(denial) => Self::Refused(RefusedConnection {
+                connection,
+                denial,
+                host_delegated_opt_in,
+            }),
         }
     }
 
-    /// The connection when it was admitted. A refused one is closed here with nothing said,
-    /// for a handshake that has no frame to say it with.
     pub(crate) fn admitted(self) -> Result<AuthorizedConnection, Error> {
         match self {
             Self::Admitted(connection) => Ok(connection),
@@ -270,13 +284,11 @@ impl Verdict {
     }
 }
 
-/// A connection from one of the owner's devices that the host does not let in, its own
-/// computer included. It can be told so and closed. No session is made of it.
-// Without `host` it is only closed: see `Verdict::Refused`.
 #[cfg_attr(not(feature = "host"), expect(dead_code))]
 pub(crate) struct RefusedConnection {
     connection: AuthorizedConnection,
     denial: Denial,
+    host_delegated_opt_in: bool,
 }
 #[cfg(feature = "host")]
 impl RefusedConnection {
@@ -284,38 +296,29 @@ impl RefusedConnection {
         &self.connection.identity
     }
 
-    /// The device as the host lists it among those it refused, and why it was refused. None
-    /// for the host's own computer: no grant lets it in, so there is nothing for the owner
-    /// to do about it, and the list is of devices the owner may want to grant access to.
     pub(crate) fn listed(&self) -> Option<(&PeerView, Refusal)> {
         match self.denial {
             Denial::Device(refusal) => {
-                Some((self.connection.identity.tailscale.as_ref()?, refusal))
+                let peer = self.connection.identity.tailscale.as_ref()?;
+                if peer.standing == PeerStanding::Delegated && !self.host_delegated_opt_in {
+                    return None;
+                }
+                Some((peer, refusal))
             }
             Denial::ThisComputer => None,
         }
     }
 
-    /// Where the one frame that tells the peer is written, and the connection closed.
     pub(crate) fn stream(&mut self) -> &mut (impl AsyncWrite + Unpin) {
         &mut self.connection
     }
 
-    /// The address the peer connects from, as this end sees it, which a signed refusal names.
     pub(crate) fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
         self.connection.peer_addr()
     }
 }
 
 impl AuthorizedConnection {
-    /// Verifies both ends of `stream` with the local Tailscale and, for a host, judges the
-    /// peer by the access rule. Every Tailscale connection is made here, so no host-role path
-    /// gets a connection that was not judged. An identity that cannot be verified is an
-    /// error, whatever the peer holds.
-    ///
-    /// A build without the `host` feature is nobody's host: it has no listener, cannot tell a
-    /// device that it is refused and keeps no list of the devices it refused. Asked to judge a
-    /// peer as one, it lets nobody in, before the local Tailscale is asked anything.
     pub(crate) async fn tailscale(
         stream: TcpStream,
         authority: &Authority,
@@ -332,6 +335,19 @@ impl AuthorizedConnection {
         let verified = timeout_at(until, authority.verify_addresses(local.ip(), peer))
             .await
             .map_err(|_| Error::IdentityTimeout)??;
+        let host_delegated_opt_in =
+            if role == Role::Host && verified.peer.standing == PeerStanding::Delegated {
+                timeout_at(
+                    until,
+                    tokio::task::spawn_blocking(access::host_delegated_opt_in_enabled),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false)
+            } else {
+                false
+            };
         let recheck = Recheck::new(authority.clone(), local, peer, verified.connection.clone());
         let mut identity = ConnectionIdentity::try_from(verified.connection)?;
         identity.tailscale = Some(verified.peer);
@@ -340,9 +356,13 @@ impl AuthorizedConnection {
             identity,
             peer_platform: verified.platform,
             viewer_name: Report::NotNegotiated,
-            was_admitted_by_host: false,
+            granted_policy: None,
         };
-        Ok(Verdict::for_role(connection, role))
+        Ok(Verdict::for_role_with_opt_in(
+            connection,
+            role,
+            host_delegated_opt_in,
+        ))
     }
     #[cfg(feature = "experimental-lan")]
     pub(crate) fn lan(proof: crate::lan::session::ProvenConnection) -> Result<Self, Error> {
@@ -376,17 +396,11 @@ impl AuthorizedConnection {
                 last_word,
             },
             identity: parts.identity,
-            // A LAN host reports its platform later, in its desktop acceptance.
             peer_platform: None,
-            // A LAN helper reports its name later, in its final acknowledgement.
             viewer_name: Report::NotNegotiated,
-            was_admitted_by_host: false,
+            granted_policy: None,
         })
     }
-    /// A viewer's connection over Tailscale to the host it pins by `host_key`, whose hello
-    /// claimed the two nodes of `identity`. Nobody verified them: the acceptance must carry
-    /// the host's signature over them, and the connection admits nobody. A viewer that has a
-    /// local Tailscale verifies the host by it ([`Self::tailscale`]) and never makes one.
     #[cfg(feature = "experimental-lan")]
     pub(crate) fn pinned(
         stream: TcpStream,
@@ -398,11 +412,9 @@ impl AuthorizedConnection {
             identity,
             peer_platform: None,
             viewer_name: Report::NotNegotiated,
-            was_admitted_by_host: false,
+            granted_policy: None,
         }
     }
-    /// The host key this viewer's connection pins, which the acceptance must be signed by.
-    /// None for every connection that a local Tailscale or a pairing verified.
     pub(crate) fn pinned_key(&self) -> Option<&crate::HostKey> {
         #[cfg(feature = "experimental-lan")]
         if let Stream::Pinned { host_key, .. } = &self.stream {
@@ -410,10 +422,6 @@ impl AuthorizedConnection {
         }
         None
     }
-    /// A verified Tailscale connection whose peer is one of the owner's devices and holds no
-    /// capability, on a computer whose Tailscale answers no question after that. A host
-    /// refuses the peer. A test that needs a host's session takes
-    /// [`granted_fixture`](Self::granted_fixture).
     #[cfg(test)]
     pub(crate) fn fixture(
         stream: TcpStream,
@@ -427,6 +435,7 @@ impl AuthorizedConnection {
             name: None,
             addresses: vec![remote.ip()],
             capability: access::Capability::Absent,
+            standing: PeerStanding::SameOwnerUntagged,
             os: None,
         };
         let mut identity = ConnectionIdentity::try_from(identity).unwrap();
@@ -436,11 +445,9 @@ impl AuthorizedConnection {
             identity,
             peer_platform: None,
             viewer_name: Report::NotNegotiated,
-            was_admitted_by_host: false,
+            granted_policy: None,
         }
     }
-    /// As [`fixture`](Self::fixture) for a peer that holds the capability. A host lets it
-    /// in, and no re-check of its watch is answered.
     #[cfg(test)]
     pub(crate) fn granted_fixture(
         stream: TcpStream,
@@ -448,20 +455,41 @@ impl AuthorizedConnection {
     ) -> Self {
         let mut connection = Self::fixture(stream, identity);
         if let Some(peer) = &mut connection.identity.tailscale {
-            peer.capability = access::Capability::Full;
+            peer.capability = access::Capability::LegacyFull;
         }
         connection
     }
-    /// The watch a host keeps over the Tailscale peer it let in. None on a viewer, which
-    /// lets in nobody, and over LAN.
+    #[cfg(test)]
+    pub(crate) fn fixture_with_recheck(
+        stream: TcpStream,
+        identity: ConnectionIdentity,
+        recheck: Recheck,
+    ) -> Self {
+        Self {
+            stream: Stream::Tailscale { stream, recheck },
+            identity,
+            peer_platform: None,
+            viewer_name: Report::NotNegotiated,
+            granted_policy: None,
+        }
+    }
+    pub(crate) fn granted_policy(&self) -> Option<GrantedPolicy> {
+        self.granted_policy
+    }
     pub(crate) fn access_watch(&self) -> Option<AccessWatch> {
-        match &self.stream {
-            Stream::Tailscale { recheck, .. } if self.was_admitted_by_host => {
-                Some(AccessWatch::new(recheck.clone()))
+        match (&self.stream, self.granted_policy) {
+            (Stream::Tailscale { recheck, .. }, Some(policy)) => {
+                let standing = self
+                    .identity
+                    .tailscale
+                    .as_ref()
+                    .map(|peer| peer.standing)
+                    .unwrap_or(PeerStanding::SameOwnerUntagged);
+                Some(AccessWatch::for_policy(recheck.clone(), standing, policy))
             }
-            Stream::Tailscale { .. } => None,
+            (Stream::Tailscale { .. }, None) => None,
             #[cfg(feature = "experimental-lan")]
-            Stream::Lan { .. } | Stream::Pinned { .. } => None,
+            (Stream::Lan { .. } | Stream::Pinned { .. }, _) => None,
         }
     }
     /// The local Tailscale to ask how this computer reaches the peer, for a Tailscale
@@ -744,10 +772,10 @@ mod tests {
             (Viewer, another, Absent, unwatched),
             (Viewer, another, NotUnderstood, unwatched),
             (Viewer, itself, Absent, unwatched),
-            (Host, another, Full, watched),
+            (Host, another, LegacyFull, watched),
             (Host, another, Absent, refused(NotGranted)),
             (Host, another, NotUnderstood, refused(GrantNotUnderstood)),
-            (Host, itself, Full, Err(Denial::ThisComputer)),
+            (Host, itself, LegacyFull, Err(Denial::ThisComputer)),
             (Host, itself, Absent, Err(Denial::ThisComputer)),
         ] {
             let connection = verified(peer, capability).await;
@@ -756,6 +784,78 @@ mod tests {
                 Verdict::Refused(refused) => Err(refused.denial),
             };
             assert_eq!(outcome, expected, "{role:?} {peer} {capability:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_host_verdict_requires_both_structured_grant_and_opt_in() {
+        let delegated_view = GrantedPolicy {
+            allow_view: true,
+            delegated: true,
+            ..GrantedPolicy::empty()
+        };
+        let owner_view = GrantedPolicy {
+            allow_view: true,
+            ..GrantedPolicy::empty()
+        };
+
+        let make = |capability: Capability| async move {
+            let mut conn = verified("client-fixture", capability).await;
+            conn.identity.tailscale.as_mut().unwrap().standing = PeerStanding::Delegated;
+            conn
+        };
+
+        let legacy_opted_in =
+            Verdict::for_role_with_opt_in(make(Capability::LegacyFull).await, Role::Host, true);
+        assert!(matches!(
+            legacy_opted_in,
+            Verdict::Refused(RefusedConnection {
+                denial: Denial::Device(Refusal::NotGranted),
+                ..
+            })
+        ));
+
+        let non_delegated_opted_in = Verdict::for_role_with_opt_in(
+            make(Capability::Structured(owner_view)).await,
+            Role::Host,
+            true,
+        );
+        assert!(matches!(
+            non_delegated_opted_in,
+            Verdict::Refused(RefusedConnection {
+                denial: Denial::Device(Refusal::NotGranted),
+                ..
+            })
+        ));
+
+        let opted_out = Verdict::for_role_with_opt_in(
+            make(Capability::Structured(delegated_view)).await,
+            Role::Host,
+            false,
+        );
+        assert!(matches!(
+            opted_out,
+            Verdict::Refused(RefusedConnection {
+                denial: Denial::Device(Refusal::NotGranted),
+                ..
+            })
+        ));
+        #[cfg(feature = "host")]
+        if let Verdict::Refused(refused) = opted_out {
+            assert!(refused.listed().is_none());
+        }
+
+        let admitted = Verdict::for_role_with_opt_in(
+            make(Capability::Structured(delegated_view)).await,
+            Role::Host,
+            true,
+        );
+        match admitted {
+            Verdict::Admitted(connection) => {
+                assert_eq!(connection.granted_policy(), Some(delegated_view));
+                assert!(connection.access_watch().is_some());
+            }
+            Verdict::Refused(_) => panic!("expected delegated peer with both gates to be admitted"),
         }
     }
 

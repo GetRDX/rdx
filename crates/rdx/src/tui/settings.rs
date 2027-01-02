@@ -1962,7 +1962,12 @@ mod tests {
             .collect();
         assert_eq!(
             hosting,
-            [Row::LanHosting, Row::HostMedia, Row::SoundSharing]
+            [
+                Row::LanHosting,
+                Row::HostMedia,
+                Row::SoundSharing,
+                Row::HostMic
+            ]
         );
         assert!(entries().contains(&Entry::Heading(Group::Hosting)));
     }

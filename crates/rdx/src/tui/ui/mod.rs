@@ -618,6 +618,8 @@ mod tests {
                 no_program: Some(none),
                 source: None,
                 facts: None,
+                prefs: None,
+                grants: None,
             };
             crate::record_tailscale(&mut report, read);
             let rows = crate::tui::model::DoctorData::from_report(&report).rows;

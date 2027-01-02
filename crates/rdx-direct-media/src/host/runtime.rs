@@ -111,10 +111,7 @@ enum Which {
 /// Result of sending a burst of video datagrams off-lock.
 enum BatchReports {
     AllOk,
-    Detailed {
-        items: [net::SendReport; MAX_BATCH_SHARDS],
-        len: usize,
-    },
+    Detailed(Vec<(net::SendReport, usize)>),
 }
 
 struct AttemptIo {
@@ -220,11 +217,9 @@ impl AttemptIo {
         let (result, attempted) = if first_error.is_none() && sent == packets.len() {
             (BatchReports::AllOk, packets.len())
         } else {
-            let mut items = [net::SendReport::ok(); MAX_BATCH_SHARDS];
-            let mut len = 0usize;
-            if sent > 0 && len < MAX_BATCH_SHARDS {
-                items[len] = net::SendReport::ok();
-                len += 1;
+            let mut items = Vec::with_capacity((packets.len() - sent).saturating_add(1));
+            if sent > 0 {
+                items.push((net::SendReport::ok(), packets[0].len()));
             }
             let mut tried = 0usize;
             for packet in &packets[sent..] {
@@ -248,15 +243,12 @@ impl AttemptIo {
                     report.final_error(),
                     Some(net::SendErrorClass::TooLarge | net::SendErrorClass::Other)
                 );
-                if len < MAX_BATCH_SHARDS {
-                    items[len] = report;
-                    len += 1;
-                }
+                items.push((report, packet.len()));
                 if is_fatal {
                     break;
                 }
             }
-            (BatchReports::Detailed { items, len }, sent + tried)
+            (BatchReports::Detailed(items), sent + tried)
         };
         #[cfg(any(test, feature = "sim"))]
         if attempted > 0 {
@@ -578,13 +570,14 @@ impl Shared {
                     .push(outgoing);
                 continue;
             }
+            let bytes_len = outgoing.bytes.len();
             let Some(report) = io.send(outgoing.local, outgoing.destination, &outgoing.bytes)
             else {
                 continue;
             };
             if self.needs_report(report) {
                 let serial = outgoing.serial;
-                self.run(|engine| engine.on_send_report(now_us(), serial, report));
+                self.run(|engine| engine.on_send_report(now_us(), serial, report, bytes_len));
             }
         }
         if out.wake_sender {
@@ -675,17 +668,30 @@ impl Shared {
     }
 
     pub(crate) fn submit(&self, frame: EncodedFrame) -> bool {
-        let Some((serial, shard_size, preview_layout)) =
-            self.lock().shard_size_and_layout(frame.width, frame.height)
-        else {
-            return false;
-        };
-        let admit = AdmitFrame::build(&frame, shard_size, preview_layout);
-        let k = admit.k;
-        let Some((id, m, blob)) =
-            self.run(|engine| engine.admit_with_layout(now_us(), serial, admit))
-        else {
-            return false;
+        let mut attempts = 0;
+        let (serial, shard_size, k, id, m, blob) = loop {
+            let Some((serial, shard_size, preview_layout)) =
+                self.lock().shard_size_and_layout(frame.width, frame.height)
+            else {
+                return false;
+            };
+            let admit = AdmitFrame::build(&frame, shard_size, preview_layout);
+            let k = admit.k;
+            if let Some((id, m, blob)) =
+                self.run(|engine| engine.admit_with_layout(now_us(), serial, admit))
+            {
+                break (serial, shard_size, k, id, m, blob);
+            }
+            attempts += 1;
+            let resized = self
+                .lock()
+                .shard_size()
+                .is_some_and(|(cur_serial, cur_shard)| {
+                    cur_serial == serial && cur_shard != shard_size
+                });
+            if attempts >= 2 || !resized {
+                return false;
+            }
         };
         let parity = if m == 0 {
             Vec::new()
@@ -1005,6 +1011,11 @@ impl Runtime {
             .run(|engine| engine.set_quality(now_us(), request));
     }
 
+    pub fn set_host_tailscale_route(&mut self, route: Option<rdx_input::quality::TailscaleRoute>) {
+        self.shared
+            .run(|engine| engine.set_host_tailscale_route(now_us(), route));
+    }
+
     pub fn set_capture(&mut self, capture: super::Capture) {
         self.shared
             .run(|engine| engine.set_capture(now_us(), capture));
@@ -1242,15 +1253,16 @@ fn send_loop(shared: Arc<Shared>, io: Arc<AttemptIo>, waiter: Waiter) {
                     BatchReports::AllOk => {
                         if shared.needs_report(net::SendReport::ok()) {
                             shared.run(|engine| {
-                                engine.on_send_report(now_us(), serial, net::SendReport::ok())
+                                engine.on_send_report(now_us(), serial, net::SendReport::ok(), 0)
                             });
                         }
                     }
-                    BatchReports::Detailed { items, len } => {
-                        for &report in &items[..len] {
+                    BatchReports::Detailed(items) => {
+                        for (report, bytes) in items {
                             if shared.needs_report(report) {
-                                shared
-                                    .run(|engine| engine.on_send_report(now_us(), serial, report));
+                                shared.run(|engine| {
+                                    engine.on_send_report(now_us(), serial, report, bytes)
+                                });
                             }
                         }
                     }

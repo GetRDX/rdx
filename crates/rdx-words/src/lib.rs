@@ -360,6 +360,41 @@ pub const TUI_ENDPOINT_ROW: &str = "Tailscale endpoint not used: /host access sa
 pub const TUI_HOST_NO_PROGRAM_ROW: &str =
     "Running host has no Tailscale to ask: /host access says why.";
 
+pub const TAILSCALE_ACLS_URL: &str = "https://login.tailscale.com/admin/acls";
+
+pub const TAILSCALE_NOT_PERMITTED_HINT: &str = "This device is not permitted to connect over Tailscale. Add the getrdx.io/cap/rdx grant in the Tailscale admin console, or run rdx host access on that host.";
+
+pub const TAILSCALE_REFUSED_HINT: &str = "RDX found a Tailscale installation on this computer and refused to use it for security reasons. Run rdx doctor for details.";
+
+pub const PATH_DIRECT_UDP: &str = "Direct UDP";
+pub const PATH_PEER_RELAY_UDP: &str = "Peer Relay UDP";
+pub const PATH_DERP_TCP: &str = "DERP TCP";
+
+pub fn path_derp_region(region: Option<&str>) -> String {
+    match region {
+        Some(region) => format!("{PATH_DERP_TCP} ({region})"),
+        None => PATH_DERP_TCP.to_owned(),
+    }
+}
+
+pub const TAILSCALE_SHIELDS_UP: &str = "Incoming Tailscale connections are blocked by Shields Up.";
+pub const TAILSCALE_EXIT_NODE: &str =
+    "Tailscale is routing traffic through an exit node, which can add latency or affect direct connections.";
+pub const TAILSCALE_ROUTE_ALL: &str =
+    "Tailscale is accepting advertised subnet routes, which can affect local network routing.";
+
+pub const DELEGATED_STATUS_ON: &str = "Delegated Tailscale access is saved as on. Tagged or cross-user peers with a getrdx.io/cap/rdx grant setting \"delegated\": true may connect.";
+pub const DELEGATED_STATUS_OFF: &str = "Delegated Tailscale access is saved as off. Only your own untagged Tailscale devices with a getrdx.io/cap/rdx grant may connect.";
+pub const DELEGATED_STATUS_UNREADABLE: &str =
+    "The saved delegated Tailscale access setting cannot be read, which a host takes for off.";
+pub const DELEGATED_SAVED_ON: &str = "Saved: this host allows delegated Tailscale access for tagged or cross-user peers whose getrdx.io/cap/rdx grant sets \"delegated\": true.";
+pub const DELEGATED_SAVED_OFF: &str = "Saved: this host allows only your own untagged Tailscale devices with a getrdx.io/cap/rdx grant.";
+pub const DELEGATED_SCOPE: &str = "Tailscale policy still controls access: every peer must hold an explicit getrdx.io/cap/rdx grant in the Tailscale admin console.";
+pub const DELEGATED_ISOLATED: &str = "Delegated Tailscale access is a setting of the installed RDX, so it is not changed while RDX_STATE_DIR is set.";
+pub const DELEGATED_ISOLATED_VIEW: &str =
+    "Delegated Tailscale access is not read while RDX_STATE_DIR is set.";
+pub const DELEGATED_SAVE_FAILED: &str = "Could not save the delegated Tailscale access setting.";
+
 #[cfg(test)]
 mod tests {
     use super::*;

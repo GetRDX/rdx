@@ -1,7 +1,7 @@
 use crate::{
     access::{
         watch::{AccessWatch, Vouching},
-        AccessEnd,
+        AccessEnd, GrantedPolicy,
     },
     clipboard::{ClipboardMessage, MAX_ENCODED_FRAME},
     connection::{AuthorizedConnection, ConnectionIdentity, PeerIdentity, Verdict},
@@ -400,6 +400,10 @@ impl TailnetListener {
         self.authority.changes()
     }
 
+    pub fn has_live_changes(&self) -> bool {
+        matches!(self.source, crate::TailscaleSource::Api)
+    }
+
     pub fn refresh_request(
         &self,
     ) -> impl std::future::Future<Output = Result<TailnetRefresh, Error>> + Send + 'static {
@@ -562,6 +566,7 @@ pub struct Session {
     /// The word of a host's watch that the Tailscale device it let in may stay. None on a
     /// viewer and over LAN.
     vouching: Option<Vouching>,
+    granted_policy: Option<GrantedPolicy>,
     /// Where the path of a Tailscale session's peer is read from. None over LAN, where
     /// Tailscale has no part in the route, and for a session made on no runtime.
     path: Option<PathReader>,
@@ -1132,6 +1137,7 @@ impl Session {
         let identity = stream.identity().clone();
         let peer_platform = stream.peer_platform();
         let viewer_name = stream.viewer_name().clone();
+        let granted_policy = stream.granted_policy();
         let access = stream.access_watch();
         let path = match (&identity.remote_node, stream.path_source()) {
             (PeerIdentity::Tailscale(node), Some(authority)) => {
@@ -1169,6 +1175,7 @@ impl Session {
         result.peer_ip = peer_ip;
         result.host_key = host_key;
         result.instance = instance;
+        result.granted_policy = granted_policy;
         result.path = path;
         #[cfg(feature = "experimental-lan")]
         {
@@ -1331,6 +1338,7 @@ impl Session {
             writer,
             tasks,
             vouching: None,
+            granted_policy: None,
             path: None,
             #[cfg(feature = "experimental-lan")]
             lease: None,
@@ -1339,6 +1347,10 @@ impl Session {
 
     pub fn peer_identity(&self) -> &PeerIdentity {
         &self.identity.remote_node
+    }
+
+    pub fn granted_policy(&self) -> Option<GrantedPolicy> {
+        self.granted_policy
     }
 
     /// What the host's own Tailscale said of the peer when the connection was verified: its
@@ -4743,5 +4755,142 @@ mod tests {
             .apply_refresh(TailnetRefresh(vec!["127.0.0.1".parse().unwrap()]), port)
             .unwrap();
         assert!(listener.refresh_failed(Error::IdentityTimeout).is_ok());
+    }
+
+    #[tokio::test]
+    async fn tailnet_listener_reports_live_changes_only_for_api_source() {
+        let mut listener = fixture_listener();
+        assert!(!listener.has_live_changes());
+        listener.source = crate::TailscaleSource::Api;
+        assert!(listener.has_live_changes());
+    }
+
+    #[tokio::test]
+    async fn host_admitted_tailscale_session_exposes_granted_policy_and_live_path() {
+        use crate::{
+            access::CAPABILITY,
+            tailscale::local::{
+                Answer, Asked, Changes, LocalTailscale, NoAnswer, Peers, Proto, Subject,
+            },
+            PeerPath, RelayRegion, Route,
+        };
+        use serde_json::json;
+        use std::sync::Mutex;
+
+        struct PathTailscale {
+            status: Vec<u8>,
+            own: Vec<u8>,
+            remote: Vec<u8>,
+            route: Mutex<Route>,
+        }
+
+        impl LocalTailscale for PathTailscale {
+            fn status(&self, _peers: Peers) -> Asked<'_, Answer> {
+                let bytes = self.status.clone();
+                Box::pin(async move { Answer::new(bytes) })
+            }
+            fn whois(&self, _proto: Proto, about: Subject) -> Asked<'_, Answer> {
+                let bytes = match about {
+                    Subject::Address(_) => self.own.clone(),
+                    Subject::Socket(_) => self.remote.clone(),
+                };
+                Box::pin(async move { Answer::new(bytes) })
+            }
+            fn path<'a>(&'a self, _node: &'a crate::NodeId) -> Asked<'a, PeerPath> {
+                let route = self.route.lock().unwrap().clone();
+                Box::pin(async move {
+                    Ok::<PeerPath, NoAnswer>(PeerPath {
+                        route,
+                        last_handshake: None,
+                        online: true,
+                    })
+                })
+            }
+            fn changes(&self) -> Changes {
+                Changes::none()
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_viewer_tcp, incoming) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let host_tcp = incoming.unwrap().0;
+        let local_ip = host_tcp.local_addr().unwrap().ip();
+        let peer_ip = host_tcp.peer_addr().unwrap().ip();
+
+        let status = serde_json::to_vec(&json!({
+            "BackendState": "Running",
+            "Self": {"ID": "host-fixture", "UserID": 7, "TailscaleIPs": [local_ip.to_string()]}
+        }))
+        .unwrap();
+        let own = serde_json::to_vec(&json!({
+            "Node": {"StableID": "host-fixture", "User": 7, "Addresses": [format!("{local_ip}/32")], "MachineAuthorized": true},
+            "UserProfile": {"ID": 7}
+        }))
+        .unwrap();
+        let remote = serde_json::to_vec(&json!({
+            "Node": {"StableID": "peer-fixture", "User": 7, "Addresses": [format!("{peer_ip}/32")], "MachineAuthorized": true},
+            "UserProfile": {"ID": 7},
+            "CapMap": { CAPABILITY: [{"v": 1, "modes": ["view"], "features": ["audio"]}] }
+        }))
+        .unwrap();
+
+        let backend = Arc::new(PathTailscale {
+            status,
+            own,
+            remote,
+            route: Mutex::new(Route::Relayed {
+                region: Some(RelayRegion::new("fra").unwrap()),
+            }),
+        });
+        let authority = Authority::asking(backend.clone());
+        let recheck = crate::access::watch::Recheck::new(
+            authority,
+            host_tcp.local_addr().unwrap(),
+            host_tcp.peer_addr().unwrap(),
+            crate::tailscale::VerifiedConnection {
+                local_node: "host-fixture".to_owned(),
+                remote_node: "peer-fixture".to_owned(),
+            },
+        );
+        let expected_policy = GrantedPolicy {
+            allow_view: true,
+            allow_audio: true,
+            ..GrantedPolicy::empty()
+        };
+        let mut identity = ConnectionIdentity::try_from(crate::tailscale::VerifiedConnection {
+            local_node: "host-fixture".to_owned(),
+            remote_node: "peer-fixture".to_owned(),
+        })
+        .unwrap();
+        identity.tailscale = Some(crate::access::PeerView {
+            node: crate::NodeId::try_from("peer-fixture".to_owned()).unwrap(),
+            name: None,
+            addresses: vec![peer_ip],
+            capability: crate::access::Capability::Structured(expected_policy),
+            standing: crate::PeerStanding::SameOwnerUntagged,
+            os: None,
+        });
+        let conn = AuthorizedConnection::fixture_with_recheck(host_tcp, identity, recheck);
+        let admitted = Verdict::for_role(conn, Role::Host).admitted().unwrap();
+        let session = Session::admitted(admitted, [7; 32], direct(Role::Host));
+        assert_eq!(session.granted_policy(), Some(expected_policy));
+
+        assert!(session.tailscale_path().is_none());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let path = session
+            .tailscale_path()
+            .expect("host path reader should return live path");
+        assert_eq!(
+            path.route,
+            Route::Relayed {
+                region: Some(RelayRegion::new("fra").unwrap())
+            }
+        );
+
+        *backend.route.lock().unwrap() = Route::PeerRelay;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = session.tailscale_path();
+        assert!(session.tailscale_path().is_some());
     }
 }

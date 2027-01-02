@@ -15,7 +15,7 @@ use gpui::{
 };
 use rdx_app_chrome::home::{filter_choice, is_group_shown};
 use rdx_app_chrome::hub::{Act, Page};
-use rdx_viewer_core::facade::{DeviceGroup, HiddenGroup, group_title};
+use rdx_viewer_core::facade::{DeviceGroup, HiddenGroup, TailscaleFilterMode, group_title};
 use rdx_words::app_shell;
 
 /// What the controls keep while the window lives.
@@ -27,6 +27,7 @@ pub(super) struct ListControls {
     /// Paste Guest Link, where the row has it: tracked while it is enabled, so the window knows
     /// the row holds the keyboard.
     pub(super) paste: FocusHandle,
+    pub(super) filter_modes: Vec<FocusHandle>,
     is_open: bool,
     modal: Modal,
     /// Done, at the sheet's foot: what takes the keyboard where nothing else in it can.
@@ -41,6 +42,10 @@ impl ListControls {
             refresh: cx.focus_handle().tab_stop(true),
             opener: cx.focus_handle().tab_stop(true),
             paste: cx.focus_handle().tab_stop(true),
+            filter_modes: TailscaleFilterMode::ALL
+                .iter()
+                .map(|_| cx.focus_handle().tab_stop(true))
+                .collect(),
             is_open: false,
             modal: Modal::new(cx),
             done: cx.focus_handle().tab_stop(true),
@@ -57,6 +62,29 @@ impl ListControls {
 }
 
 impl Home {
+    pub(super) fn set_tailscale_filter_mode(
+        &mut self,
+        mode: TailscaleFilterMode,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(directory) = &self.directory {
+            directory.set_filter_mode(mode);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_tracked_device(
+        &mut self,
+        row_id: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(directory) = &self.directory {
+            directory.toggle_tracked(row_id.to_owned(), name.to_owned());
+        }
+        cx.notify();
+    }
+
     /// Refresh: the list reads again as Retry has it, the hub reads the page's own again, and
     /// the keyboard stays on the button. Where no directory runs, one starts.
     pub(super) fn refresh_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {

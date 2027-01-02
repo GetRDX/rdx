@@ -26,32 +26,32 @@ use crate::discovery::{
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub use app::for_app;
 use rdx_session::access;
+pub use rdx_words::TAILSCALE_ACLS_URL;
 use rule::{Running, Standing};
 use snippet::{Refusal, Snippet, Source};
 use std::io::Write;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::Duration;
 
-/// Longest device name `snippet` takes: the longest DNS name.
 const MAX_DEVICE: usize = 253;
-const USAGE: &str = "Run rdx host access to see who may connect over Tailscale, or rdx host access snippet <device> for the lines to add in the Tailscale admin console.";
+const USAGE: &str = "Run rdx host access to see who may connect over Tailscale, rdx host access snippet <device> for policy lines, or rdx host access delegated [on|off|status].";
 const ISOLATED_VIEW: &str = "The running host and the devices that tried to reach this host are not read while RDX_STATE_DIR is set.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelegatedCommand {
+    Status,
+    Set(bool),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Show,
-    /// Which devices the lines can name, with what to run for each. Nothing that grants.
     SnippetDevices,
-    /// The lines for the policy file, with this as the source of their grant, then a wait
-    /// until the running host lets the named device in. It only reads (`wait`).
     Snippet(Source),
-    /// `--wait <device>`: the lines that grant that one device, then a wait.
     Wait(String),
+    Delegated(DelegatedCommand),
 }
 
-/// The words after `rdx host access`. No word saves anything: the Tailscale admin console
-/// is the only place access is given. After `snippet` each word names one device, and the
-/// lines for every device are made for `--all` alone, never for a name that was left out.
 pub fn parse(words: &[&str]) -> Result<Command, &'static str> {
     match words {
         [] => Ok(Command::Show),
@@ -62,13 +62,13 @@ pub fn parse(words: &[&str]) -> Result<Command, &'static str> {
             let devices: Result<Vec<String>, _> = names.iter().map(|name| device(name)).collect();
             devices.map(|devices| Command::Snippet(Source::Devices(devices)))
         }
+        ["delegated"] | ["delegated", "status"] => Ok(Command::Delegated(DelegatedCommand::Status)),
+        ["delegated", "on"] => Ok(Command::Delegated(DelegatedCommand::Set(true))),
+        ["delegated", "off"] => Ok(Command::Delegated(DelegatedCommand::Set(false))),
         _ => Err(USAGE),
     }
 }
 
-/// A device's name as typed: plain text of a length a name can have, and no option. A name
-/// of nothing but blanks is none: every device's name begins with it, so it would stand for
-/// the only other device there is.
 fn device(name: &str) -> Result<String, &'static str> {
     let is_text = !name.trim().is_empty() && safe_text(name) == name;
     let is_name = is_text && !name.starts_with('-') && name.chars().count() <= MAX_DEVICE;
@@ -88,24 +88,58 @@ pub fn run(command: Command, output: &mut impl Write) -> Result<(), String> {
             snippet_lines(&read)
         }
         Command::Wait(name) => return wait::run(&name, output),
+        Command::Delegated(cmd) => return run_delegated(cmd, is_isolated, output),
     };
     let written = lines.iter().try_for_each(|line| writeln!(output, "{line}"));
     written.map_err(|_| crate::OUTPUT_ERROR.to_string())
 }
 
-/// What the local Tailscale lists, read through the program the host on this computer
-/// asks. Where RDX asks none nothing is read, also not through another program: lines made
-/// of what another one says could name another device than that host is.
+fn run_delegated(
+    command: DelegatedCommand,
+    is_isolated: bool,
+    output: &mut impl Write,
+) -> Result<(), String> {
+    use rdx_session::access::delegated::{self, TailscaleDelegatedOptIn};
+    if is_isolated {
+        return match command {
+            DelegatedCommand::Status => writeln!(output, "{}", rdx_words::DELEGATED_ISOLATED_VIEW)
+                .map_err(|_| crate::OUTPUT_ERROR.to_string()),
+            DelegatedCommand::Set(_) => Err(rdx_words::DELEGATED_ISOLATED.to_owned()),
+        };
+    }
+    match command {
+        DelegatedCommand::Status => {
+            let line = match delegated::installed() {
+                TailscaleDelegatedOptIn::On => rdx_words::DELEGATED_STATUS_ON,
+                TailscaleDelegatedOptIn::Off => rdx_words::DELEGATED_STATUS_OFF,
+                TailscaleDelegatedOptIn::Unreadable => rdx_words::DELEGATED_STATUS_UNREADABLE,
+            };
+            writeln!(output, "{line}").map_err(|_| crate::OUTPUT_ERROR.to_string())
+        }
+        DelegatedCommand::Set(allow) => {
+            if delegated::set_installed(allow).is_err() {
+                return Err(rdx_words::DELEGATED_SAVE_FAILED.to_owned());
+            }
+            let saved = if allow {
+                rdx_words::DELEGATED_SAVED_ON
+            } else {
+                rdx_words::DELEGATED_SAVED_OFF
+            };
+            writeln!(output, "{saved}")
+                .and_then(|()| writeln!(output, "{}", rdx_words::DELEGATED_SCOPE))
+                .map_err(|_| crate::OUTPUT_ERROR.to_string())
+        }
+    }
+}
+
 fn read_tailnet() -> Result<Tailnet, Unread> {
     Ok(tailnet::read()?.tailnet)
 }
 
-/// The rule, then the devices. An isolated run shows only what the local Tailscale says.
 fn show(is_isolated: bool) -> Vec<String> {
     let (mut lines, host_lookup) = if is_isolated {
         (vec![ISOLATED_VIEW.to_owned()], None)
     } else {
-        // One read of the host, for the rule and for what its report says of its lookup.
         let running = running_host();
         let (standing, report) = Standing::read_with_report(&running);
         (rule::lines(standing), rule::host_lookup(&running, &report))
@@ -116,15 +150,39 @@ fn show(is_isolated: bool) -> Vec<String> {
     lines
 }
 
-/// The lines that grant access toward this computer to `source`, from one read of the
-/// local Tailscale.
 pub fn read_snippet(source: &Source) -> Result<Snippet, Refusal> {
+    if matches!(source, Source::Everyone) {
+        return Ok(snippet::everyone_snippet());
+    }
     let tailnet = read_tailnet().map_err(|unread| Refusal::Plain(unread.to_string()))?;
     Snippet::of(&tailnet.this, &tailnet.peers, source)
 }
 
-/// The snippet as the command prints it: what the lines are and, where they are for named
-/// devices, which ones, then the lines, and the notes.
+pub fn read_pure_json_snippet(source: &Source) -> Result<Vec<String>, Refusal> {
+    Ok(read_snippet(source)?.pure_json_lines())
+}
+
+pub fn read_pure_json_for_devices(devices: &[String], all: bool) -> Result<Vec<String>, Refusal> {
+    if all {
+        return Ok(snippet::everyone_json_lines());
+    }
+    let tailnet = read_tailnet().map_err(|unread| Refusal::Plain(unread.to_string()))?;
+    if let [single] = devices {
+        if tailnet.peers.iter().any(|peer| peer.node == *single) {
+            return Ok(
+                Snippet::of(&tailnet.this, &tailnet.peers, &Source::Node(single.clone()))?
+                    .pure_json_lines(),
+            );
+        }
+    }
+    Ok(Snippet::of(
+        &tailnet.this,
+        &tailnet.peers,
+        &Source::Devices(devices.to_vec()),
+    )?
+    .pure_json_lines())
+}
+
 fn snippet_lines(read: &Snippet) -> Vec<String> {
     let mut lines = vec![snippet::INTRO.to_owned()];
     lines.extend(read.source_line());
@@ -246,6 +304,24 @@ mod tests {
             (vec!["--wait", "Studio", "Den"], Err(USAGE)),
             (vec!["snippet", "--wait", "Studio"], Err(USAGE)),
             (vec!["--json"], Err(USAGE)),
+            (
+                vec!["delegated"],
+                Ok(Command::Delegated(DelegatedCommand::Status)),
+            ),
+            (
+                vec!["delegated", "status"],
+                Ok(Command::Delegated(DelegatedCommand::Status)),
+            ),
+            (
+                vec!["delegated", "on"],
+                Ok(Command::Delegated(DelegatedCommand::Set(true))),
+            ),
+            (
+                vec!["delegated", "off"],
+                Ok(Command::Delegated(DelegatedCommand::Set(false))),
+            ),
+            (vec!["delegated", "maybe"], Err(USAGE)),
+            (vec!["delegated", "on", "off"], Err(USAGE)),
         ] {
             assert_eq!(parse(&words), expected, "{words:?}");
         }

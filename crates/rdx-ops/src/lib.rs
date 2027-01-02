@@ -172,6 +172,7 @@ pub mod refusal;
 pub mod share_name;
 pub mod state_file;
 pub mod stream_args;
+pub mod tailscale_policy;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub mod this_computer;
 pub mod tracked_devices;

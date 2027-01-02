@@ -362,7 +362,11 @@ impl Shared {
                     delivered: false,
                 }
             };
-            self.run(|engine| engine.on_send_report(now_us(), report), None);
+            let bytes_len = datagram.len();
+            self.run(
+                |engine| engine.on_send_report(now_us(), report, bytes_len),
+                None,
+            );
         }
     }
 
@@ -587,7 +591,11 @@ impl Shared {
             let report =
                 net::send_with_retry(|| net::send_viewer(&socket, datagram), net::pause_us);
             if report != net::SendReport::ok() || self.send_failing.load(Ordering::Acquire) {
-                self.run(|engine| engine.on_send_report(now_us(), report), None);
+                let bytes_len = datagram.len();
+                self.run(
+                    |engine| engine.on_send_report(now_us(), report, bytes_len),
+                    None,
+                );
             }
         }
     }

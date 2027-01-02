@@ -343,6 +343,47 @@ fn list_hosts_and_connect_allow_the_same_rows() {
     }
 }
 
+#[test]
+fn tailscale_allow_mcp_false_refuses_list_and_connect() {
+    let cases = [
+        (
+            json!({"id": "tailscale:n1", "name": "Desk", "join_target": "192.0.2.7",
+                "source": "tailscale", "addresses": ["192.0.2.7"], "allow_mcp": false}),
+            false,
+        ),
+        (
+            json!({"id": "tailscale:n2", "name": "Desk", "join_target": "192.0.2.8",
+                "source": "tailscale", "addresses": ["192.0.2.8"],
+                "granted_policy": {"allow_mcp": false}}),
+            false,
+        ),
+        (
+            json!({"id": "tailscale:n3", "name": "Desk", "join_target": "192.0.2.9",
+                "source": "tailscale", "addresses": ["192.0.2.9"], "allow_mcp": true}),
+            true,
+        ),
+    ];
+    for (row, expected) in cases {
+        let harness = Harness::new(MAC);
+        harness.allow(&["Desk"]);
+        harness.set_hosts(json!({"devices": [row.clone()]}));
+        harness.name(
+            "Desk",
+            Ok(NamedDevice {
+                row,
+                join: "192.0.2.7".into(),
+            }),
+        );
+        let results = harness.call(&[
+            ("list_hosts", json!({})),
+            ("connect", json!({"host": "Desk"})),
+        ]);
+        let listed: Value = serde_json::from_str(&Harness::text(&results[0])).unwrap();
+        assert_eq!(listed["devices"][0]["allowed"], json!(expected));
+        assert_eq!(!Harness::is_error(&results[1]), expected, "{}", results[1]);
+    }
+}
+
 /// `list_hosts` names the allowlist file, so the agent can tell the owner which file to
 /// write before it tries a `connect`. While the file cannot be used it also says why, and
 /// every row is refused; a file that reads fine gives no such reason.

@@ -167,10 +167,29 @@ pub use saved::{asked, host_key, host_peer, report, HostKey};
     feature = "experimental-lan",
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
-pub use saved::{audio, elevation, guest_p2p, media, mic, web, web_password};
+pub use saved::{audio, delegated, elevation, guest_p2p, media, mic, web, web_password};
 #[cfg(feature = "host")]
 pub(crate) use saved::{note_admitted, note_refused};
 pub(crate) mod watch;
+
+pub(crate) fn host_delegated_opt_in_enabled() -> bool {
+    #[cfg(all(
+        feature = "host-config",
+        feature = "experimental-lan",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    {
+        saved::delegated::installed().is_allowed()
+    }
+    #[cfg(not(all(
+        feature = "host-config",
+        feature = "experimental-lan",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    )))]
+    {
+        false
+    }
+}
 
 /// Which end of a session this computer is on a Tailscale connection. The access rule binds
 /// the host, which is the computer that is reached.
@@ -187,83 +206,272 @@ pub enum Role {
 /// The Tailscale application capability that lets a device reach a host.
 pub const CAPABILITY: &str = "getrdx.io/cap/rdx";
 
-/// What a whois answer says of [`CAPABILITY`] for the device it describes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Capability {
-    /// Granted, with nothing that narrows it.
-    Full,
-    /// Not granted.
-    Absent,
-    /// Granted with a value this build cannot read. It admits nobody: a later RDX may put a
-    /// restriction there, and a build that does not know it must not allow more than was meant.
-    NotUnderstood,
+pub enum PeerStanding {
+    SameOwnerUntagged,
+    Delegated,
 }
 
-impl Capability {
-    /// Reads the `CapMap` of a whois answer. Only the exact key counts. Tailscale writes a
-    /// grant that carries no value as `null`, as an empty list or as a list of empty objects,
-    /// and no grant at all as no key or no map.
-    pub(crate) fn of(cap_map: &serde_json::Value) -> Self {
-        use serde_json::Value;
-        let granted = match cap_map {
-            Value::Null => return Self::Absent,
-            Value::Object(capabilities) => capabilities.get(CAPABILITY),
-            _ => return Self::NotUnderstood,
-        };
-        let is_unrestricted = |value: &Value| value.as_object().is_some_and(|map| map.is_empty());
-        match granted {
-            None => Self::Absent,
-            Some(Value::Null) => Self::Full,
-            Some(Value::Array(values)) if values.iter().all(is_unrestricted) => Self::Full,
-            Some(_) => Self::NotUnderstood,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrantedPolicy {
+    pub allow_view: bool,
+    pub allow_control: bool,
+    pub allow_clipboard: bool,
+    pub allow_audio: bool,
+    pub allow_mic: bool,
+    pub allow_mcp: bool,
+    pub delegated: bool,
+}
+
+impl GrantedPolicy {
+    pub const fn legacy_owner_full() -> Self {
+        Self {
+            allow_view: true,
+            allow_control: true,
+            allow_clipboard: true,
+            allow_audio: true,
+            allow_mic: true,
+            allow_mcp: true,
+            delegated: false,
+        }
+    }
+
+    pub const fn empty() -> Self {
+        Self {
+            allow_view: false,
+            allow_control: false,
+            allow_clipboard: false,
+            allow_audio: false,
+            allow_mic: false,
+            allow_mcp: false,
+            delegated: false,
+        }
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        let allow_control = self.allow_control || other.allow_control;
+        Self {
+            allow_view: self.allow_view || other.allow_view || allow_control,
+            allow_control,
+            allow_clipboard: self.allow_clipboard || other.allow_clipboard,
+            allow_audio: self.allow_audio || other.allow_audio,
+            allow_mic: self.allow_mic || other.allow_mic,
+            allow_mcp: self.allow_mcp || other.allow_mcp,
+            delegated: self.delegated || other.delegated,
+        }
+    }
+
+    pub const fn covers(self, required: Self) -> bool {
+        (!required.allow_view || self.allow_view)
+            && (!required.allow_control || self.allow_control)
+            && (!required.allow_clipboard || self.allow_clipboard)
+            && (!required.allow_audio || self.allow_audio)
+            && (!required.allow_mic || self.allow_mic)
+            && (!required.allow_mcp || self.allow_mcp)
+            && (!required.delegated || self.delegated)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedCapability {
+    pub owner: Capability,
+    pub delegated: Capability,
+}
+
+impl ParsedCapability {
+    pub const fn for_standing(self, standing: PeerStanding) -> Capability {
+        match standing {
+            PeerStanding::SameOwnerUntagged => self.owner,
+            PeerStanding::Delegated => self.delegated,
         }
     }
 }
 
-/// Why a host refused a device that is the owner's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capability {
+    LegacyFull,
+    Structured(GrantedPolicy),
+    Absent,
+    NotUnderstood,
+}
+
+impl Capability {
+    pub fn parse(cap_map: &serde_json::Value) -> ParsedCapability {
+        use serde_json::Value;
+        let granted = match cap_map {
+            Value::Null => {
+                return ParsedCapability {
+                    owner: Self::Absent,
+                    delegated: Self::Absent,
+                };
+            }
+            Value::Object(capabilities) => capabilities.get(CAPABILITY),
+            _ => {
+                return ParsedCapability {
+                    owner: Self::NotUnderstood,
+                    delegated: Self::NotUnderstood,
+                };
+            }
+        };
+        match granted {
+            None => ParsedCapability {
+                owner: Self::Absent,
+                delegated: Self::Absent,
+            },
+            Some(Value::Null) => ParsedCapability {
+                owner: Self::LegacyFull,
+                delegated: Self::LegacyFull,
+            },
+            Some(Value::Array(values)) => parse_capability_array(values),
+            Some(_) => ParsedCapability {
+                owner: Self::NotUnderstood,
+                delegated: Self::NotUnderstood,
+            },
+        }
+    }
+
+    pub fn of(cap_map: &serde_json::Value) -> Self {
+        Self::parse(cap_map).owner
+    }
+
+    pub fn of_for_standing(cap_map: &serde_json::Value, standing: PeerStanding) -> Self {
+        Self::parse(cap_map).for_standing(standing)
+    }
+}
+
+fn parse_capability_array(values: &[serde_json::Value]) -> ParsedCapability {
+    if values.is_empty() {
+        return ParsedCapability {
+            owner: Capability::LegacyFull,
+            delegated: Capability::LegacyFull,
+        };
+    }
+    let mut saw_legacy_empty = false;
+    let mut saw_owner_structured = false;
+    let mut saw_non_delegated_structured = false;
+    let mut saw_delegated_structured = false;
+    let mut owner_structured = GrantedPolicy::empty();
+    let mut delegated_structured = GrantedPolicy::empty();
+    for value in values {
+        let Some(map) = value.as_object() else {
+            return ParsedCapability {
+                owner: Capability::NotUnderstood,
+                delegated: Capability::NotUnderstood,
+            };
+        };
+        if map.is_empty() {
+            saw_legacy_empty = true;
+            continue;
+        }
+        let Some(parsed) = parse_structured_object(map) else {
+            return ParsedCapability {
+                owner: Capability::NotUnderstood,
+                delegated: Capability::NotUnderstood,
+            };
+        };
+        if parsed.allow_view {
+            saw_owner_structured = true;
+            owner_structured = owner_structured.union(parsed);
+            if parsed.delegated {
+                saw_delegated_structured = true;
+                delegated_structured = delegated_structured.union(parsed);
+            } else {
+                saw_non_delegated_structured = true;
+            }
+        }
+    }
+    let owner = if saw_owner_structured {
+        let mut policy = if saw_legacy_empty {
+            GrantedPolicy::legacy_owner_full().union(owner_structured)
+        } else {
+            owner_structured
+        };
+        if saw_legacy_empty || saw_non_delegated_structured {
+            policy.delegated = false;
+        }
+        Capability::Structured(policy)
+    } else if saw_legacy_empty {
+        Capability::LegacyFull
+    } else {
+        Capability::Absent
+    };
+    let delegated = if saw_delegated_structured {
+        Capability::Structured(delegated_structured)
+    } else if saw_legacy_empty {
+        Capability::LegacyFull
+    } else {
+        Capability::Absent
+    };
+    ParsedCapability { owner, delegated }
+}
+
+fn parse_structured_object(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Option<GrantedPolicy> {
+    for key in map.keys() {
+        if !matches!(key.as_str(), "v" | "modes" | "features" | "delegated") {
+            return None;
+        }
+    }
+    if map.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
+        return None;
+    }
+    let mut policy = GrantedPolicy::empty();
+    if let Some(modes_value) = map.get("modes") {
+        let modes = modes_value.as_array()?;
+        for mode in modes {
+            match mode.as_str()? {
+                "view" => policy.allow_view = true,
+                "control" => {
+                    policy.allow_view = true;
+                    policy.allow_control = true;
+                }
+                _ => return None,
+            }
+        }
+    }
+    if let Some(features_value) = map.get("features") {
+        let features = features_value.as_array()?;
+        for feature in features {
+            match feature.as_str()? {
+                "clipboard" => policy.allow_clipboard = true,
+                "audio" => policy.allow_audio = true,
+                "mic" => policy.allow_mic = true,
+                "mcp" => policy.allow_mcp = true,
+                _ => return None,
+            }
+        }
+    }
+    if let Some(delegated_value) = map.get("delegated") {
+        policy.delegated = delegated_value.as_bool()?;
+    }
+    if !policy.allow_view {
+        return Some(GrantedPolicy::empty());
+    }
+    Some(policy)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
-    /// The device does not hold the capability.
     NotGranted,
-    /// See [`Capability::NotUnderstood`].
     GrantNotUnderstood,
 }
 
-/// Why a session was ended for its peer's access: what let the peer use it no longer does,
-/// or nothing says any more that it does. The first five are a host's, about the Tailscale
-/// device it let in. The last four are about the LAN approval that either end rests on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessEnd {
-    /// The capability lets the device in no longer: it was taken away, or it came to hold a
-    /// value this build cannot read.
     NotGranted,
-    /// The local Tailscale no longer shows the device that was let in at the peer's address,
-    /// as one of the owner's that may connect.
     IdentityLost,
-    /// The local Tailscale gave the host nothing to judge the device by for about half a
-    /// minute. Nobody took the device's access away, and nothing of the host's own failed.
     Unverifiable,
-    /// The host's watch over the device stopped without saying that the device may not stay.
     WatchStopped,
-    /// The host's watch over the device was not run for longer than it ever takes to look
-    /// again: the thread that runs it was held up.
     WatchStalled,
-    /// The LAN approval was taken back: the pairing was forgotten or replaced.
     LeaseWithdrawn,
-    /// The store that holds the LAN approval was closed while the session was open, as a
-    /// host does that stops or takes its LAN hosting down. The pairing is kept.
     LanStoreClosed,
-    /// The host stopped hosting on the local network while it ran, and took back the approval
-    /// of the session that had joined there. The pairing is kept.
     LanHostingOff,
-    /// The LAN approval was not kept up: it was not renewed in time, a renewal failed, or
-    /// the store that holds it could not be read.
     LeaseLapsed,
 }
 
 impl AccessEnd {
-    /// One fixed word for a log line. It names no device.
     pub fn word(self) -> &'static str {
         match self {
             Self::NotGranted => "not_granted",
@@ -278,9 +486,6 @@ impl AccessEnd {
         }
     }
 
-    /// Whether something of this computer's own failed: its watch, or the keeping of its LAN
-    /// approval. Nobody took the peer's access away then, so a host reports such an end as a
-    /// failure. Every other end is the access rule being followed.
     pub fn is_fault(self) -> bool {
         matches!(
             self,
@@ -289,64 +494,77 @@ impl AccessEnd {
     }
 }
 
-/// Which computer the device at the other end of a connection is, once both ends passed every
-/// identity check. A host tells the two apart by the node ids its own Tailscale gave them,
-/// never by a name or an address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Origin {
-    /// The host's own computer: the peer's node is the host's own node.
     ThisComputer,
-    /// Another of the owner's devices.
     AnotherDevice,
 }
 
-/// Why a host turned away a connection whose two ends it verified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Denial {
-    /// It came from the host's own computer. Nothing the owner can grant changes that, so
-    /// the computer is not listed among the devices that were refused.
     ThisComputer,
-    /// It came from another of the owner's devices, which the rule does not let in.
     Device(Refusal),
 }
 
-/// Whether a host lets in a device that passed every identity check: by the capability, and
-/// by nothing else. Nothing on the host stands in for a capability that is missing or that
-/// this build cannot read. Its own computer is never let in, whatever it holds: any program
-/// and any user account there can open such a connection, and nothing tells them from the
-/// person at the screen, so a capability whose source covers the host itself would let all
-/// of them watch that person's desktop. RDX connects to other computers.
+#[cfg(test)]
 pub(crate) fn decide(origin: Origin, capability: Capability) -> Result<(), Denial> {
+    decide_policy(origin, PeerStanding::SameOwnerUntagged, capability, false).map(|_| ())
+}
+
+pub(crate) fn decide_policy(
+    origin: Origin,
+    standing: PeerStanding,
+    capability: Capability,
+    host_delegated_opt_in: bool,
+) -> Result<GrantedPolicy, Denial> {
     use Denial::Device;
-    match (origin, capability) {
-        (Origin::ThisComputer, _) => Err(Denial::ThisComputer),
-        (Origin::AnotherDevice, Capability::Full) => Ok(()),
-        (Origin::AnotherDevice, Capability::Absent) => Err(Device(Refusal::NotGranted)),
-        // The value may narrow what this device is allowed in a way this build cannot read.
-        (Origin::AnotherDevice, Capability::NotUnderstood) => {
+    if origin == Origin::ThisComputer {
+        return Err(Denial::ThisComputer);
+    }
+    match (standing, capability) {
+        (PeerStanding::SameOwnerUntagged, Capability::LegacyFull) => {
+            Ok(GrantedPolicy::legacy_owner_full())
+        }
+        (PeerStanding::SameOwnerUntagged, Capability::Structured(policy)) => {
+            if policy.allow_view {
+                Ok(GrantedPolicy {
+                    delegated: false,
+                    ..policy
+                })
+            } else {
+                Err(Device(Refusal::NotGranted))
+            }
+        }
+        (PeerStanding::SameOwnerUntagged, Capability::Absent) => Err(Device(Refusal::NotGranted)),
+        (PeerStanding::SameOwnerUntagged, Capability::NotUnderstood) => {
+            Err(Device(Refusal::GrantNotUnderstood))
+        }
+        (PeerStanding::Delegated, Capability::Structured(policy)) => {
+            if host_delegated_opt_in && policy.delegated && policy.allow_view {
+                Ok(policy)
+            } else {
+                Err(Device(Refusal::NotGranted))
+            }
+        }
+        (PeerStanding::Delegated, Capability::LegacyFull | Capability::Absent) => {
+            Err(Device(Refusal::NotGranted))
+        }
+        (PeerStanding::Delegated, Capability::NotUnderstood) => {
             Err(Device(Refusal::GrantNotUnderstood))
         }
     }
 }
 
-/// What Tailscale says of one of the owner's devices, read the way a host's admission reads
-/// it. The name and the addresses are somebody's own: they are for a person to read on the
-/// host itself, and never go into a log.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PeerView {
     pub node: NodeId,
-    /// What Tailscale calls the device, when that is a name by the rule of [`crate::peer_name`].
     pub name: Option<String>,
-    /// The device's own Tailscale addresses.
     pub addresses: Vec<IpAddr>,
     pub capability: Capability,
-    /// The operating system Tailscale reports for the device, for a person to read. It is
-    /// the device's own word, read from the same whois answer, and decides nothing.
+    pub standing: PeerStanding,
     pub os: Option<DeviceOs>,
 }
 
-/// An operating system that Tailscale reports for a device (`Node.Hostinfo.OS`), among the
-/// ones a person is told by name. Anything else is no word: it is shown as nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceOs {
@@ -358,7 +576,6 @@ pub enum DeviceOs {
 }
 
 impl DeviceOs {
-    /// What Tailscale writes for each, exactly.
     pub(crate) fn of_reported(reported: &str) -> Option<Self> {
         match reported {
             "macOS" => Some(Self::Macos),
@@ -370,7 +587,6 @@ impl DeviceOs {
         }
     }
 
-    /// The name a person reads.
     pub fn word(self) -> &'static str {
         match self {
             Self::Macos => "macOS",
@@ -382,12 +598,17 @@ impl DeviceOs {
     }
 }
 
-/// Reads one `tailscale whois --json` answer about the device at `ip` with admission's own
-/// identity checks, for showing which devices hold the capability. `owner` is the user id of
-/// this computer's own node. An answer about a device that admission would not take for the
-/// owner's is an error whatever it holds.
 pub fn peer_view(whois: &[u8], ip: IpAddr, owner: u64) -> Result<PeerView, Error> {
     crate::tailscale::parse_peer(whois, ip, owner)
+}
+
+pub fn delegated_peer_view(
+    whois: &[u8],
+    ip: IpAddr,
+    owner: u64,
+    local_tagged: bool,
+) -> Result<PeerView, Error> {
+    crate::tailscale::parse_peer_with_standing(whois, ip, owner, local_tagged)
 }
 
 /// One of the owner's devices that tried to reach this host over Tailscale and was refused.
@@ -718,17 +939,435 @@ mod tests {
         let not_granted = Err(Denial::Device(Refusal::NotGranted));
         let not_understood = Err(Denial::Device(Refusal::GrantNotUnderstood));
         let own_computer = Err(Denial::ThisComputer);
+        let owner_view = GrantedPolicy {
+            allow_view: true,
+            ..GrantedPolicy::empty()
+        };
         for (origin, capability, expected) in [
-            (AnotherDevice, Full, Ok(())),
+            (AnotherDevice, LegacyFull, Ok(())),
+            (AnotherDevice, Structured(owner_view), Ok(())),
             (AnotherDevice, Absent, not_granted),
             (AnotherDevice, NotUnderstood, not_understood),
-            // The host's own computer, with each thing another device could hold.
-            (ThisComputer, Full, own_computer),
+            (ThisComputer, LegacyFull, own_computer),
+            (ThisComputer, Structured(owner_view), own_computer),
             (ThisComputer, Absent, own_computer),
             (ThisComputer, NotUnderstood, own_computer),
         ] {
             let case = format!("{origin:?} {capability:?}");
             assert_eq!(decide(origin, capability), expected, "{case}");
         }
+    }
+
+    #[test]
+    fn capability_of_parses_legacy_structured_unions_and_fails_closed() {
+        use serde_json::{json, Value};
+
+        let held = |value: Value| json!({ CAPABILITY: value });
+
+        assert_eq!(Capability::of(&Value::Null), Capability::Absent);
+        assert_eq!(Capability::of(&json!({})), Capability::Absent);
+        assert_eq!(
+            Capability::of(&json!({"getrdx.io/cap/rdx-next": []})),
+            Capability::Absent
+        );
+        assert_eq!(Capability::of(&json!([])), Capability::NotUnderstood);
+
+        assert_eq!(Capability::of(&held(Value::Null)), Capability::LegacyFull);
+        assert_eq!(Capability::of(&held(json!([]))), Capability::LegacyFull);
+        assert_eq!(Capability::of(&held(json!([{}]))), Capability::LegacyFull);
+        assert_eq!(
+            Capability::of(&held(json!([{}, {}]))),
+            Capability::LegacyFull
+        );
+
+        assert_eq!(
+            Capability::of(&held(json!([{"v": 1, "modes": []}]))),
+            Capability::Absent
+        );
+        assert_eq!(Capability::of(&held(json!([{"v": 1}]))), Capability::Absent);
+        assert_eq!(
+            Capability::of(&held(
+                json!([{"v": 1, "modes": [], "delegated": true, "features": ["clipboard"]}])
+            )),
+            Capability::Absent
+        );
+        assert_eq!(
+            Capability::of(&held(json!([{}, {"v": 1, "modes": [], "delegated": true}]))),
+            Capability::LegacyFull
+        );
+
+        let view_only = GrantedPolicy {
+            allow_view: true,
+            ..GrantedPolicy::empty()
+        };
+        assert_eq!(
+            Capability::of(&held(json!([{"v": 1, "modes": ["view"]}]))),
+            Capability::Structured(view_only)
+        );
+
+        let control_implies_view = GrantedPolicy {
+            allow_view: true,
+            allow_control: true,
+            ..GrantedPolicy::empty()
+        };
+        assert_eq!(
+            Capability::of(&held(json!([{"v": 1, "modes": ["control"]}]))),
+            Capability::Structured(control_implies_view)
+        );
+
+        let part_a = json!({"v": 1, "modes": ["view"], "features": ["clipboard", "audio"]});
+        let part_b =
+            json!({"v": 1, "modes": ["control"], "features": ["mic", "mcp"], "delegated": true});
+        let owner_combined = GrantedPolicy {
+            allow_view: true,
+            allow_control: true,
+            allow_clipboard: true,
+            allow_audio: true,
+            allow_mic: true,
+            allow_mcp: true,
+            delegated: false,
+        };
+        let delegated_only_part_b = GrantedPolicy {
+            allow_view: true,
+            allow_control: true,
+            allow_clipboard: false,
+            allow_audio: false,
+            allow_mic: true,
+            allow_mcp: true,
+            delegated: true,
+        };
+        let parsed_ab = Capability::parse(&held(json!([part_a.clone(), part_b.clone()])));
+        let parsed_ba = Capability::parse(&held(json!([part_b, part_a])));
+        assert_eq!(parsed_ab, parsed_ba);
+        assert_eq!(parsed_ab.owner, Capability::Structured(owner_combined));
+        assert_eq!(
+            parsed_ab.delegated,
+            Capability::Structured(delegated_only_part_b)
+        );
+
+        let delegated_view = GrantedPolicy {
+            allow_view: true,
+            delegated: true,
+            ..GrantedPolicy::empty()
+        };
+        let mixed_legacy_a = Capability::parse(&held(
+            json!([{}, {"v": 1, "modes": ["view"], "delegated": true}]),
+        ));
+        let mixed_legacy_b = Capability::parse(&held(
+            json!([{"v": 1, "modes": ["view"], "delegated": true}, {}]),
+        ));
+        assert_eq!(mixed_legacy_a, mixed_legacy_b);
+        assert_eq!(
+            mixed_legacy_a.owner,
+            Capability::Structured(GrantedPolicy::legacy_owner_full())
+        );
+        assert_eq!(
+            mixed_legacy_a.delegated,
+            Capability::Structured(delegated_view)
+        );
+
+        let mixed_owner_ctrl_a = Capability::parse(&held(json!([
+            {"v": 1, "modes": ["control"], "features": ["mcp", "clipboard"]},
+            {"v": 1, "modes": ["view"], "delegated": true}
+        ])));
+        let mixed_owner_ctrl_b = Capability::parse(&held(json!([
+            {"v": 1, "modes": ["view"], "delegated": true},
+            {"v": 1, "modes": ["control"], "features": ["mcp", "clipboard"]}
+        ])));
+        assert_eq!(mixed_owner_ctrl_a, mixed_owner_ctrl_b);
+        assert_eq!(
+            mixed_owner_ctrl_a.owner,
+            Capability::Structured(GrantedPolicy {
+                allow_view: true,
+                allow_control: true,
+                allow_clipboard: true,
+                allow_mcp: true,
+                ..GrantedPolicy::empty()
+            })
+        );
+        assert_eq!(
+            mixed_owner_ctrl_a.delegated,
+            Capability::Structured(delegated_view)
+        );
+
+        let del_part_1 =
+            json!({"v": 1, "modes": ["view"], "features": ["audio"], "delegated": true});
+        let del_part_2 =
+            json!({"v": 1, "modes": ["control"], "features": ["clipboard"], "delegated": true});
+        let del_union = GrantedPolicy {
+            allow_view: true,
+            allow_control: true,
+            allow_clipboard: true,
+            allow_audio: true,
+            allow_mic: false,
+            allow_mcp: false,
+            delegated: true,
+        };
+        assert_eq!(
+            Capability::parse(&held(json!([del_part_1.clone(), del_part_2.clone()]))),
+            ParsedCapability {
+                owner: Capability::Structured(del_union),
+                delegated: Capability::Structured(del_union),
+            }
+        );
+        assert_eq!(
+            Capability::parse(&held(json!([del_part_2, del_part_1]))),
+            ParsedCapability {
+                owner: Capability::Structured(del_union),
+                delegated: Capability::Structured(del_union),
+            }
+        );
+
+        let mixed_non_delegated = Capability::parse(&held(
+            json!([{}, {"v": 1, "modes": ["view"], "delegated": false}]),
+        ));
+        assert_eq!(
+            mixed_non_delegated.owner,
+            Capability::Structured(GrantedPolicy::legacy_owner_full())
+        );
+        assert_eq!(mixed_non_delegated.delegated, Capability::LegacyFull);
+
+        let owner_ctrl_and_empty_del = Capability::parse(&held(json!([
+            {"v": 1, "modes": ["control"]},
+            {"v": 1, "modes": [], "delegated": true}
+        ])));
+        assert_eq!(
+            owner_ctrl_and_empty_del.owner,
+            Capability::Structured(control_implies_view)
+        );
+        assert_eq!(owner_ctrl_and_empty_del.delegated, Capability::Absent);
+
+        for bad in [
+            held(json!({})),
+            held(json!("yes")),
+            held(json!([1])),
+            held(json!([null])),
+            held(json!([{"x": 1}])),
+            held(json!([{}, {"x": 1}])),
+            held(json!([{"v": 2, "modes": ["view"]}])),
+            held(json!([{"v": 0, "modes": ["view"]}])),
+            held(json!([{"v": "1", "modes": ["view"]}])),
+            held(json!([{"v": 1.0, "modes": ["view"]}])),
+            held(json!([{"modes": ["view"]}])),
+            held(json!([{"v": 1, "modes": ["view"], "unknown": true}])),
+            held(json!([{"v": 1, "modes": ["view"], "readOnly": true}])),
+            held(json!([{"v": 1, "modes": ["admin"]}])),
+            held(json!([{"v": 1, "modes": "view"}])),
+            held(json!([{"v": 1, "modes": ["view"], "features": ["files"]}])),
+            held(json!([{"v": 1, "modes": ["view"], "features": "clipboard"}])),
+            held(json!([{"v": 1, "modes": ["view"], "delegated": "true"}])),
+            held(json!([{"v": 1, "modes": [], "features": ["bad"]}])),
+            held(json!([{"v": 1, "modes": ["view"]}, {"v": 2, "modes": ["control"]}])),
+            held(json!([{}, {"v": 1, "modes": ["view"], "delegated": true}, {"x": 1}])),
+        ] {
+            assert_eq!(
+                Capability::parse(&bad),
+                ParsedCapability {
+                    owner: Capability::NotUnderstood,
+                    delegated: Capability::NotUnderstood,
+                },
+                "expected NotUnderstood for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn decide_policy_enforces_dual_gate_for_delegated_and_rejects_legacy_empty() {
+        use {Capability::*, Origin::*, PeerStanding::*};
+
+        let owner_view = GrantedPolicy {
+            allow_view: true,
+            ..GrantedPolicy::empty()
+        };
+        let delegated_view = GrantedPolicy {
+            allow_view: true,
+            delegated: true,
+            ..GrantedPolicy::empty()
+        };
+        let delegated_empty_modes = GrantedPolicy {
+            delegated: true,
+            ..GrantedPolicy::empty()
+        };
+        let not_granted = Err(Denial::Device(Refusal::NotGranted));
+        let not_understood = Err(Denial::Device(Refusal::GrantNotUnderstood));
+        let own = Err(Denial::ThisComputer);
+
+        for opt_in in [false, true] {
+            assert_eq!(
+                decide_policy(AnotherDevice, SameOwnerUntagged, LegacyFull, opt_in),
+                Ok(GrantedPolicy::legacy_owner_full())
+            );
+            assert_eq!(
+                decide_policy(
+                    AnotherDevice,
+                    SameOwnerUntagged,
+                    Structured(owner_view),
+                    opt_in
+                ),
+                Ok(owner_view)
+            );
+            assert_eq!(
+                decide_policy(
+                    AnotherDevice,
+                    SameOwnerUntagged,
+                    Structured(delegated_view),
+                    opt_in
+                ),
+                Ok(owner_view)
+            );
+            assert_eq!(
+                decide_policy(AnotherDevice, SameOwnerUntagged, Absent, opt_in),
+                not_granted
+            );
+            assert_eq!(
+                decide_policy(AnotherDevice, SameOwnerUntagged, NotUnderstood, opt_in),
+                not_understood
+            );
+            assert_eq!(
+                decide_policy(AnotherDevice, Delegated, LegacyFull, opt_in),
+                not_granted
+            );
+            assert_eq!(
+                decide_policy(AnotherDevice, Delegated, Structured(owner_view), opt_in),
+                not_granted
+            );
+            assert_eq!(
+                decide_policy(
+                    AnotherDevice,
+                    Delegated,
+                    Structured(delegated_empty_modes),
+                    opt_in
+                ),
+                not_granted
+            );
+            assert_eq!(
+                decide_policy(AnotherDevice, Delegated, Absent, opt_in),
+                not_granted
+            );
+            assert_eq!(
+                decide_policy(AnotherDevice, Delegated, NotUnderstood, opt_in),
+                not_understood
+            );
+            assert_eq!(
+                decide_policy(ThisComputer, Delegated, Structured(delegated_view), opt_in),
+                own
+            );
+            assert_eq!(
+                decide_policy(ThisComputer, SameOwnerUntagged, LegacyFull, opt_in),
+                own
+            );
+        }
+
+        assert_eq!(
+            decide_policy(AnotherDevice, Delegated, Structured(delegated_view), false),
+            not_granted
+        );
+        assert_eq!(
+            decide_policy(AnotherDevice, Delegated, Structured(delegated_view), true),
+            Ok(delegated_view)
+        );
+
+        let mixed_legacy = serde_json::json!({
+            CAPABILITY: [{}, {"v": 1, "modes": ["view"], "delegated": true}]
+        });
+        assert_eq!(
+            decide_policy(
+                AnotherDevice,
+                Delegated,
+                Capability::of(&mixed_legacy),
+                true
+            ),
+            not_granted
+        );
+        assert_eq!(
+            decide_policy(
+                AnotherDevice,
+                Delegated,
+                Capability::of_for_standing(&mixed_legacy, Delegated),
+                true
+            ),
+            Ok(delegated_view)
+        );
+        assert_eq!(
+            decide_policy(
+                AnotherDevice,
+                SameOwnerUntagged,
+                Capability::of_for_standing(&mixed_legacy, SameOwnerUntagged),
+                false
+            ),
+            Ok(GrantedPolicy::legacy_owner_full())
+        );
+
+        let mixed_owner_control = serde_json::json!({
+            CAPABILITY: [
+                {"v": 1, "modes": ["control"], "features": ["mcp", "clipboard"]},
+                {"v": 1, "modes": ["view"], "delegated": true}
+            ]
+        });
+        assert_eq!(
+            decide_policy(
+                AnotherDevice,
+                Delegated,
+                Capability::of_for_standing(&mixed_owner_control, Delegated),
+                true
+            ),
+            Ok(delegated_view)
+        );
+        assert_eq!(
+            decide_policy(
+                AnotherDevice,
+                Delegated,
+                Capability::of_for_standing(&mixed_owner_control, Delegated),
+                false
+            ),
+            not_granted
+        );
+    }
+
+    #[test]
+    fn granted_policy_covers_detects_any_privilege_narrowing() {
+        let admitted = GrantedPolicy {
+            allow_view: true,
+            allow_control: true,
+            allow_clipboard: true,
+            allow_audio: true,
+            allow_mic: false,
+            allow_mcp: false,
+            delegated: true,
+        };
+        assert!(admitted.covers(admitted));
+
+        let widened = GrantedPolicy {
+            allow_mic: true,
+            allow_mcp: true,
+            ..admitted
+        };
+        assert!(widened.covers(admitted));
+
+        assert!(!GrantedPolicy {
+            allow_view: false,
+            ..admitted
+        }
+        .covers(admitted));
+        assert!(!GrantedPolicy {
+            allow_control: false,
+            ..admitted
+        }
+        .covers(admitted));
+        assert!(!GrantedPolicy {
+            allow_clipboard: false,
+            ..admitted
+        }
+        .covers(admitted));
+        assert!(!GrantedPolicy {
+            allow_audio: false,
+            ..admitted
+        }
+        .covers(admitted));
+        assert!(!GrantedPolicy {
+            delegated: false,
+            ..admitted
+        }
+        .covers(admitted));
     }
 }

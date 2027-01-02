@@ -73,6 +73,7 @@ impl Bench {
             account: me(),
             socket_owner: me(),
             server: me(),
+            app_store_enabled: false,
         }
     }
 
@@ -346,4 +347,115 @@ async fn every_new_connection_is_verified_again_and_a_failure_is_no_answer() {
     // Once the fault is corrected the next connection passes again.
     chmod(&bench.run, 0o755);
     assert_eq!(status(tailscale).await, Ok(STATUS.to_vec()));
+}
+
+#[test]
+fn app_store_proof_name_parsing_validates_port_and_token() {
+    assert_eq!(
+        super::parse_app_store_proof_name("sameuserproof-41234-deadbeef01"),
+        Some((41234, "deadbeef01".to_owned()))
+    );
+    assert_eq!(
+        super::parse_app_store_proof_name("sameuserproof-0-abc"),
+        None
+    );
+    assert_eq!(
+        super::parse_app_store_proof_name("sameuserproof-41234-"),
+        None
+    );
+    assert_eq!(
+        super::parse_app_store_proof_name("sameuserproof-41234-bad\rtoken"),
+        None
+    );
+    assert_eq!(super::parse_app_store_proof_name("other-41234-abc"), None);
+}
+
+#[tokio::test]
+async fn pcblist64_identifies_live_loopback_listener_and_client_uid() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let table = super::read_pcblist64().unwrap();
+    assert_eq!(
+        super::listener_uid_in_pcblist64(&table, port),
+        Ok(Some(me()))
+    );
+
+    let client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (_accepted, _) = listener.accept().await.unwrap();
+    let client_port = client.local_addr().unwrap().port();
+    let after = super::read_pcblist64().unwrap();
+    assert_eq!(
+        super::peer_uid_in_pcblist64(&after, client_port, port),
+        Ok(Some(me()))
+    );
+}
+
+#[tokio::test]
+async fn standalone_ipnport_verifies_pcblist64_and_falls_back_to_ro_proof() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (proof_prefix, expected_auth) in [
+        ("sameuserproof", "Authorization: Basic OnJ3LXRva2Vu\r\n"),
+        ("sameuserproof-ro", "Authorization: Basic OnJvLXRva2Vu\r\n"),
+    ] {
+        let bench = Bench::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        bench.fixture.folder("Library", 0o755);
+        bench.fixture.link("Library/ipnport", &port.to_string());
+        let token_val = if proof_prefix == "sameuserproof" {
+            "rw-token"
+        } else {
+            "ro-token"
+        };
+        let proof_path = bench
+            .fixture
+            .0
+            .join(format!("Library/{proof_prefix}-{port}"));
+        std::fs::write(&proof_path, format!("{token_val}\n")).unwrap();
+        chmod(&proof_path, 0o644);
+
+        let seen_auth = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_auth);
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen_clone);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        req.push(byte[0]);
+                    }
+                    seen.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&req).into_owned());
+                    let _ = stream.write_all(&ok(STATUS)).await;
+                });
+            }
+        });
+
+        let mut rule = bench.rule();
+        rule.app = vec![bench.fixture.program("Tailscale", 0o755)];
+        let found = bench.find(&rule).await.unwrap();
+        assert_eq!(found.source(), TailscaleSource::Api);
+        let local = found.into_local();
+        let answer = local.status(Peers::Omitted).await.unwrap();
+        assert_eq!(answer.as_bytes(), STATUS);
+        let captured = seen_auth.lock().unwrap().clone();
+        assert!(captured.iter().all(|req| req.contains(expected_auth)));
+
+        let mut wrong_uid_rule = rule.clone();
+        wrong_uid_rule.server = ROOT;
+        let refused = bench.find(&wrong_uid_rule).await.err();
+        assert_eq!(
+            refused,
+            Some(NoLocalTailscale::Endpoint(EndpointRefusal::Server))
+        );
+        server_task.abort();
+    }
 }

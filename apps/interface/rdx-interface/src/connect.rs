@@ -203,10 +203,7 @@ mod tests {
     }
 
     fn failed() -> ConnectState {
-        ConnectState::Failed {
-            sentence: interface::JOIN_FAILED.to_owned(),
-            can_retry: true,
-        }
+        ConnectState::failed(interface::JOIN_FAILED, true)
     }
 
     /// A press, and the attempt it sends.
@@ -253,10 +250,7 @@ mod tests {
         let retry = retry.expect("a request");
         assert_eq!(retry.app, Some(app.clone()));
         connects.apply(told(retry.attempt, failed()));
-        let gone = ConnectState::Failed {
-            sentence: interface::ROW_GONE.to_owned(),
-            can_retry: true,
-        };
+        let gone = ConnectState::failed(interface::ROW_GONE, true);
         connects.refuse(ROW, gone, connects.retry_app(ROW));
         assert_eq!(connects.retry_app(ROW), Some(app));
 
@@ -332,10 +326,7 @@ mod tests {
     /// nothing to do.
     #[test]
     fn a_press_joins_only_a_row_the_directory_still_has_as_one_to_connect() {
-        let refused = |sentence: &str, can_retry| ConnectState::Failed {
-            sentence: sentence.to_owned(),
-            can_retry,
-        };
+        let refused = |sentence: &str, can_retry| ConnectState::failed(sentence, can_retry);
         let refusal = "This computer is not allowed.".to_owned();
         let cases = [
             (Some(RowAction::Connect(target())), Ok(target())),
@@ -365,10 +356,7 @@ mod tests {
         let mut connects = Connects::default();
         let first = press(&mut connects);
         connects.apply(told(first, failed()));
-        let gone = ConnectState::Failed {
-            sentence: interface::ROW_GONE.to_owned(),
-            can_retry: true,
-        };
+        let gone = ConnectState::failed(interface::ROW_GONE, true);
         connects.refuse(ROW, gone.clone(), None);
         assert_eq!(connects.state(ROW), &gone);
         connects.apply(told(first, ConnectState::Idle));

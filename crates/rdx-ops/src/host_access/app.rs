@@ -49,7 +49,7 @@ fn device_of(row: &Row) -> AccessDevice {
     AccessDevice {
         name: row.own_name.clone(),
         grant: match row.grant {
-            Grant::Granted => AccessGrant::Granted,
+            Grant::Granted | Grant::Structured(_) => AccessGrant::Granted,
             Grant::NotGranted => AccessGrant::NotGranted,
             Grant::NotUnderstood => AccessGrant::NotUnderstood,
             Grant::Unknown => AccessGrant::Unknown,

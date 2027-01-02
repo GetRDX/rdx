@@ -184,6 +184,19 @@ impl Bitrate {
         }
     }
 
+    pub fn set_datagram_size(&mut self, datagram_size: usize) {
+        self.datagram_size = datagram_size;
+        self.is_local = datagram_size >= DATAGRAM_LAN as usize;
+        let carried = if self.is_local {
+            BITRATE_CEILING_MAX_LAN
+        } else {
+            BITRATE_CEILING_MAX_DEFAULT
+        };
+        self.path_max = self.path_max.min(carried);
+        self.ceiling = self.ceiling.min(self.path_max).max(self.floor);
+        self.target = self.target.min(self.ceiling as f64).max(self.floor as f64);
+    }
+
     /// A `quality` session's bounds ("Controls", "Floors"): the floor, the ceiling the limits give on this path
     /// ([`Limits::ceiling_on`]), and the quantiser caps. The target is held inside the new floor and ceiling at
     /// once.

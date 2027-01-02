@@ -70,7 +70,7 @@ pub(crate) fn failed(reason: FailReason, keeps_media_inside_tailscale: bool) -> 
     let sentence = match reason {
         FailReason::Attempt(reason) => return attempt(reason, keeps_media_inside_tailscale),
         FailReason::NoPresentation => "The host did not show its desktop in time.",
-        FailReason::NotPermitted => "This device is not allowed to connect to that host.",
+        FailReason::NotPermitted => rdx_words::TAILSCALE_NOT_PERMITTED_HINT,
         FailReason::Unauthorized => {
             "The connection was not authorized, or the host is not the selected one."
         }
@@ -107,9 +107,7 @@ pub(crate) fn failed(reason: FailReason, keeps_media_inside_tailscale: bool) -> 
         FailReason::TailscaleNotFound => {
             "RDX finds no Tailscale on this computer where it looks for one."
         }
-        FailReason::TailscaleRefused => {
-            "RDX found a Tailscale on this computer and does not ask it."
-        }
+        FailReason::TailscaleRefused => rdx_words::TAILSCALE_REFUSED_HINT,
         FailReason::DeviceNotOwned => {
             "That device and this one must be untagged, unexpired and owned by the same Tailscale user."
         }
@@ -147,16 +145,32 @@ pub(crate) fn path(
         (true, PathClass::Wired | PathClass::Wifi | PathClass::Other, _) => {
             (PathWord::Local, "Media over the local network".to_owned())
         }
-        (true, PathClass::Tailscale, Some(TailscaleRoute::Direct)) => {
-            (PathWord::Tailscale, rdx_words::path_direct())
-        }
+        (true, PathClass::Tailscale, Some(TailscaleRoute::Direct)) => (
+            PathWord::Tailscale,
+            format!(
+                "{} ({})",
+                rdx_words::path_direct(),
+                rdx_words::PATH_DIRECT_UDP
+            ),
+        ),
         (true, PathClass::Tailscale, Some(TailscaleRoute::Relayed { region })) => {
             let region = region.as_ref().map(|region| region.as_str());
-            (PathWord::Relayed, rdx_words::path_relayed(region))
+            (
+                PathWord::Relayed,
+                format!(
+                    "Relayed via {}: expect higher latency",
+                    rdx_words::path_derp_region(region)
+                ),
+            )
         }
-        (true, PathClass::Tailscale, Some(TailscaleRoute::PeerRelay)) => {
-            (PathWord::Relayed, rdx_words::path_peer_relay())
-        }
+        (true, PathClass::Tailscale, Some(TailscaleRoute::PeerRelay)) => (
+            PathWord::Tailscale,
+            format!(
+                "{} ({} — low-jitter relay)",
+                rdx_words::path_peer_relay(),
+                rdx_words::PATH_PEER_RELAY_UDP
+            ),
+        ),
         (true, PathClass::Tailscale, Some(TailscaleRoute::Unknown) | None) => {
             (PathWord::Tailscale, "Media inside Tailscale".to_owned())
         }
@@ -217,34 +231,46 @@ mod tests {
                 tunnel,
                 Some(&direct),
                 inside,
-                "Connected directly over Tailscale",
+                "Connected directly over Tailscale (Direct UDP)",
             ),
             (
                 true,
                 tunnel,
                 Some(&relayed),
                 amber,
-                "Relayed through Tailscale (fra): expect higher latency",
+                "Relayed via DERP TCP (fra): expect higher latency",
             ),
             (
                 true,
                 tunnel,
                 Some(&unnamed),
                 amber,
-                "Relayed through Tailscale: expect higher latency",
+                "Relayed via DERP TCP: expect higher latency",
             ),
             (
                 true,
                 tunnel,
                 Some(&peer),
-                amber,
-                "Relayed through another of your devices",
+                inside,
+                "Relayed through another of your devices (Peer Relay UDP — low-jitter relay)",
             ),
         ];
         for (is_tailscale_session, class, route, word, sentence) in rows {
             let said = path(is_tailscale_session, class, route);
             assert_eq!((said.word, said.sentence.as_str()), (word, sentence));
         }
+    }
+
+    #[test]
+    fn tailscale_refused_and_not_permitted_include_actionable_hints() {
+        let not_permitted = failed(FailReason::NotPermitted, false).unwrap();
+        assert_eq!(not_permitted, rdx_words::TAILSCALE_NOT_PERMITTED_HINT);
+        assert!(not_permitted.contains("getrdx.io/cap/rdx"));
+        assert!(not_permitted.contains("rdx host access"));
+
+        let refused = failed(FailReason::TailscaleRefused, false).unwrap();
+        assert_eq!(refused, rdx_words::TAILSCALE_REFUSED_HINT);
+        assert!(refused.contains("rdx doctor"));
     }
 
     #[test]

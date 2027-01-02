@@ -130,24 +130,75 @@ fn isolated_quick_if_overridden() -> Option<QuickStatus> {
     ))
 }
 
-/// Full status snapshot for Host, Account, and onboarding screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailscaleRefusalKind {
+    NotFound,
+    ProgramRefused,
+    EndpointRefused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailscaleHealth {
+    pub found: bool,
+    pub running: bool,
+    pub refusal: Option<TailscaleRefusalKind>,
+    pub causes: Vec<crate::local_facts::Cause>,
+    pub shields_up: Option<bool>,
+    pub route_all: Option<bool>,
+    pub exit_node_active: bool,
+    pub peer_count: Option<usize>,
+    pub granted_peer_count: Option<usize>,
+    pub delegated_opt_in: bool,
+    pub lines: Vec<String>,
+}
+
+impl TailscaleHealth {
+    pub fn to_tailscale_state(&self) -> TailscaleState {
+        TailscaleState {
+            found: self.found,
+            running: self.running,
+            lines: self.lines.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpsStatus {
+    pub status: Status,
+    pub tailscale_health: TailscaleHealth,
+}
+
 pub fn read() -> Status {
+    read_detailed().status
+}
+
+pub fn read_detailed() -> OpsStatus {
     if let Some(quick) = isolated_quick_if_overridden() {
-        let (tailscale, account) = std::thread::scope(|scope| {
+        let (tailscale_health, account) = std::thread::scope(|scope| {
             let account = scope.spawn(account_state);
-            let tailscale = tailscale_state();
+            let tailscale_health = tailscale_health();
             let account = account.join().unwrap_or_else(|_| account_state());
-            (tailscale, account)
+            (tailscale_health, account)
         });
-        return build_status(quick, SignInStartup::NotRead, tailscale, account, None);
+        let status = build_status(
+            quick,
+            SignInStartup::NotRead,
+            tailscale_health.to_tailscale_state(),
+            account,
+            None,
+        );
+        return OpsStatus {
+            status,
+            tailscale_health,
+        };
     }
 
-    let (sign_in_raw, virtual_mic, tailscale, account, snapshot, firewall) =
+    let (sign_in_raw, virtual_mic, tailscale_health, account, snapshot, firewall) =
         std::thread::scope(|scope| {
             let sign_in = scope.spawn(own_host::sign_in);
             let virtual_mic = crate::host_mic::IS_SUPPORTED
                 .then(|| scope.spawn(crate::host_mic::probe_virtual_mic_status));
-            let tailscale = scope.spawn(tailscale_state);
+            let tailscale_health = scope.spawn(tailscale_health);
             let account = scope.spawn(account_state);
 
             let snapshot = HostSnapshot::read();
@@ -160,7 +211,9 @@ pub fn read() -> Status {
                         .join()
                         .unwrap_or_else(|_| crate::host_mic::probe_virtual_mic_status())
                 }),
-                tailscale.join().unwrap_or_else(|_| tailscale_state()),
+                tailscale_health
+                    .join()
+                    .unwrap_or_else(|_| self::tailscale_health()),
                 account.join().unwrap_or_else(|_| account_state()),
                 snapshot,
                 firewall,
@@ -168,7 +221,17 @@ pub fn read() -> Status {
         });
 
     let quick = snapshot.into_quick(sign_in_raw, virtual_mic);
-    build_status(quick, sign_in(sign_in_raw), tailscale, account, firewall)
+    let status = build_status(
+        quick,
+        sign_in(sign_in_raw),
+        tailscale_health.to_tailscale_state(),
+        account,
+        firewall,
+    );
+    OpsStatus {
+        status,
+        tailscale_health,
+    }
 }
 
 /// Cheap host + settings snapshot with sign-in startup carried from the last full read.
@@ -206,26 +269,57 @@ pub fn account_state() -> AccountState {
     AccountState { email, lines }
 }
 
-/// Local Tailscale state in `rdx doctor`'s words.
-pub fn tailscale_state() -> TailscaleState {
-    use rdx_devices::discovery::TailscaleState as Read;
+pub fn tailscale_health() -> TailscaleHealth {
+    use rdx_devices::discovery::{NoProgram, TailscaleState as Read};
     let report = crate::discovery::tailscale_state();
+    let refusal = match &report.no_program {
+        Some(NoProgram::NotFound) => Some(TailscaleRefusalKind::NotFound),
+        Some(NoProgram::Refused(_)) => Some(TailscaleRefusalKind::ProgramRefused),
+        Some(NoProgram::Endpoint(_)) => Some(TailscaleRefusalKind::EndpointRefused),
+        None => None,
+    };
     let mut lines: Vec<String> = report
         .no_program
         .as_ref()
         .map(|none| none.lines().into_iter().map(str::to_owned).collect())
         .unwrap_or_default();
-    if let Some(facts) = &report.facts {
-        lines.extend(facts.causes.iter().map(|cause| cause.line().to_owned()));
+    let causes = report
+        .facts
+        .as_ref()
+        .map(|facts| facts.causes.clone())
+        .unwrap_or_default();
+    lines.extend(causes.iter().map(|cause| cause.line().to_owned()));
+    if let Some(prefs) = &report.prefs {
+        lines.extend(prefs.warnings.iter().cloned());
     }
-    TailscaleState {
+    let delegated_opt_in = if crate::discovery::state_dir_override().is_some() {
+        false
+    } else {
+        rdx_session::access::delegated::installed().is_allowed()
+    };
+    TailscaleHealth {
         found: !matches!(
             report.state,
             Read::NotFound | Read::Refused | Read::EndpointRefused
         ),
         running: report.state == Read::Running,
+        refusal,
+        causes,
+        shields_up: report.prefs.as_ref().map(|prefs| prefs.shields_up),
+        route_all: report.prefs.as_ref().map(|prefs| prefs.route_all),
+        exit_node_active: report
+            .prefs
+            .as_ref()
+            .is_some_and(|prefs| prefs.exit_node_active),
+        peer_count: report.grants.as_ref().map(|grants| grants.total_peers),
+        granted_peer_count: report.grants.as_ref().map(|grants| grants.granted_peers),
+        delegated_opt_in,
         lines,
     }
+}
+
+pub fn tailscale_state() -> TailscaleState {
+    tailscale_health().to_tailscale_state()
 }
 
 fn settings_from_snapshot(
@@ -378,7 +472,7 @@ fn audio(_running: &Running, _report: &Report) -> Option<SettingState> {
     None
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn media(running: &Running, report: &Report) -> Option<SettingState> {
     use rdx_session::access::media::{self, MediaRoute};
     let installed = media::installed();
@@ -395,7 +489,7 @@ fn media(running: &Running, report: &Report) -> Option<SettingState> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn media(_running: &Running, _report: &Report) -> Option<SettingState> {
     None
 }

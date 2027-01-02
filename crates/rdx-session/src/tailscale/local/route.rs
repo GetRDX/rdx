@@ -40,13 +40,18 @@ pub fn peer_paths(status: &[u8]) -> HashMap<NodeId, PeerPath> {
     read(status, SystemTime::now(), |_| true)
 }
 
-/// How this computer reaches `node` alone, from the same answer. Every entry is read into
-/// the small typed form below and none into a generic value, and only `node`'s is kept; the
-/// whole answer is still read through, which is up to [`super::MAX_ANSWER`] bytes of work
-/// for the caller to put off its own thread.
-pub(super) fn peer_path(status: &[u8], node: &NodeId) -> PeerPath {
+pub(in crate::tailscale) fn peer_path_found(status: &[u8], node: &NodeId) -> Option<PeerPath> {
     let mut paths = read(status, SystemTime::now(), |listed| listed == node);
-    paths.remove(node).unwrap_or_else(unlisted)
+    paths.remove(node)
+}
+
+pub(in crate::tailscale) fn peer_path_entry(bytes: &[u8], node: &NodeId) -> Option<PeerPath> {
+    let entry: Entry = serde_json::from_slice(bytes).ok()?;
+    let listed = entry.node()?;
+    if &listed != node {
+        return None;
+    }
+    Some(path_of(&entry, SystemTime::now()))
 }
 
 /// The path of a peer that the status does not list, or lists in a way that cannot be read:

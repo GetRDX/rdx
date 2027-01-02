@@ -47,10 +47,7 @@ pub fn spoken_code(shown: &str, is_complete: bool) -> String {
 /// a row to pair, or why it no longer is one, said on the row's line as a refused Connect is.
 /// None of these lines offers Retry: the row's button is what the person presses again.
 pub fn to_pair(action: Option<&RowAction>) -> Result<(), ConnectState> {
-    let refused = |sentence: &str| ConnectState::Failed {
-        sentence: sentence.to_owned(),
-        can_retry: false,
-    };
+    let refused = |sentence: &str| ConnectState::failed(sentence, false);
     match action {
         Some(RowAction::Pair) => Ok(()),
         None => Err(refused(interface::ROW_GONE)),

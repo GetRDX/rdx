@@ -253,6 +253,10 @@ impl HubRunner {
         }
     }
 
+    pub fn refresh_tailscale_health(&self) {
+        self.pages.refresh_tailscale_health();
+    }
+
     /// Whether the pairing code sheet is open over the window: closing it withdraws any
     /// in-flight or shown pairing code even when This PC remains the active page.
     pub fn set_code_sheet_open(&mut self, open: bool, cx: &mut Context<Self>) {

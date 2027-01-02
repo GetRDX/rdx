@@ -165,9 +165,10 @@ pub(crate) use app_window::{answer_apps, lists_apps};
 /// for it (§4.10): a `direct` session that settled `audio`, which only a host built with
 /// `direct-audio` answers. One that carries none holds the host's word on sound back from nothing.
 pub(crate) fn carries_sound(session: &Session) -> bool {
+    let policy = rdx_host::tailscale_policy::SessionPolicy::for_session(session);
     cfg!(feature = "direct-audio")
         && session.transport() == Transport::Direct
-        && session.features().contains(rdx_session::FEATURE_AUDIO)
+        && policy.should_enable_audio(session.features().contains(rdx_session::FEATURE_AUDIO))
 }
 
 /// Whether this host can capture the computer's sound, asked once as it starts (§4.1): only
@@ -264,7 +265,14 @@ pub(crate) async fn serve(
     // Nothing is copied for a WebRTC peer that is not there.
     feed.set_pixels_wanted(false);
     let direct_capture = Arc::new(DirectCapture::default());
-    let shared = Shared::new(feed, session.features(), &direct_capture, mic_active);
+    let policy = rdx_host::tailscale_policy::SessionPolicy::for_session(&session);
+    let shared = Shared::new(
+        feed,
+        session.features(),
+        &direct_capture,
+        mic_active,
+        policy.allows_input(),
+    );
     let host: Arc<dyn EncoderHost> = shared.clone();
     direct_capture.set_encoder_host(Arc::downgrade(&host));
     let pump = Pump::spawn(&shared);
@@ -537,12 +545,12 @@ impl Shared {
         features: &Features,
         direct: &Arc<DirectCapture>,
         mic_active: Arc<AtomicBool>,
+        allow_control: bool,
     ) -> Arc<Self> {
         let bell = Arc::new(Bell::default());
         let ring = Arc::clone(&bell);
         feed.on_change(Arc::new(move || ring.ring()));
-        let input = features
-            .contains(FEATURE_INPUT)
+        let input = (features.contains(FEATURE_INPUT) && allow_control)
             .then(|| Arc::new(Input::new(&bell)));
         let app = features
             .contains(FEATURE_APP_WINDOW)

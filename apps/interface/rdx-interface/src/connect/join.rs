@@ -23,7 +23,7 @@ use crate::slot;
 use gpui::{App, AsyncApp};
 use rdx_app_chrome::connect::ConnectState;
 use rdx_control::app_bridge::{AppId, Fault, JoinEvent as Step, JoinFailure, JoinTarget};
-use rdx_ops::ops_client::{JoinStop, JoinStream, OpsClient};
+use rdx_ops::ops_client::{DetailedJoinEvent, JoinFailureDetail, JoinStop, JoinStream, OpsClient};
 use rdx_viewer_core::facade::{PlatformServices, SavedLanHost, SavedLanHostsError, Target};
 use rdx_words::interface as words;
 use std::collections::BTreeMap;
@@ -54,6 +54,17 @@ pub trait Bridge {
 pub trait Stream {
     type Stop: Stop;
     fn next_event(&mut self) -> Result<Step, Fault>;
+    fn next_detailed_event(&mut self) -> Result<DetailedJoinEvent, Fault> {
+        Ok(match self.next_event()? {
+            Step::Preparing => DetailedJoinEvent::Preparing,
+            Step::Launching => DetailedJoinEvent::Launching,
+            Step::HandedOver => DetailedJoinEvent::HandedOver,
+            Step::Failed { kind } => DetailedJoinEvent::Failed(JoinFailureDetail {
+                kind,
+                tailscale: None,
+            }),
+        })
+    }
     /// What cancels the join from another thread. It holds the bridge's input, so dropping it
     /// unused cancels too: it is taken only to be kept for the interface's Quit.
     fn stopper(&mut self) -> Option<Self::Stop>;
@@ -110,6 +121,13 @@ impl Stream for LiveJoinStream {
     fn next_event(&mut self) -> Result<Step, Fault> {
         match self {
             Self::Ops(stream) => JoinStream::next_event(stream).ok_or(Fault::Failed),
+            #[cfg(feature = "development")]
+            Self::Unsaid => Err(Fault::Failed),
+        }
+    }
+    fn next_detailed_event(&mut self) -> Result<DetailedJoinEvent, Fault> {
+        match self {
+            Self::Ops(stream) => JoinStream::next_detailed_event(stream).ok_or(Fault::Failed),
             #[cfg(feature = "development")]
             Self::Unsaid => Err(Fault::Failed),
         }
@@ -242,7 +260,7 @@ impl<B: Bridge> Workers<B> {
         // begins as it does.
         if self.cancels.is_quitting() {
             timeline.end("Quitting");
-            return failure(&End::Failed(JoinFailure::Canceled));
+            return failure(&End::failed(JoinFailure::Canceled));
         }
         let mut stream = match bridge.join(target, None, app) {
             Ok(stream) => stream,
@@ -282,23 +300,26 @@ fn follow<S: Stream>(
 ) -> Result<(), End> {
     let mut has_launched = false;
     loop {
-        match stream.next_event() {
-            Ok(Step::Preparing) => {
+        match stream.next_detailed_event() {
+            Ok(DetailedJoinEvent::Preparing) => {
                 timeline.step("preparing");
                 on_stage(ConnectState::Preparing);
             }
-            Ok(Step::Launching) => {
+            Ok(DetailedJoinEvent::Launching) => {
                 has_launched = true;
                 timeline.step(LAUNCHING);
                 on_stage(ConnectState::Launching);
             }
-            Ok(Step::HandedOver) => {
+            Ok(DetailedJoinEvent::HandedOver) => {
                 timeline.end("HandedOver");
                 return Ok(());
             }
-            Ok(Step::Failed { kind }) => {
-                timeline.end(&format!("Failed({kind:?})"));
-                return Err(End::Failed(kind));
+            Ok(DetailedJoinEvent::Failed(detail)) => {
+                match detail.tailscale {
+                    Some(ts) => timeline.end(&format!("Failed({:?}/{ts:?})", detail.kind)),
+                    None => timeline.end(&format!("Failed({:?})", detail.kind)),
+                }
+                return Err(End::Failed(detail));
             }
             // The bridge ended unsaid, said something unreadable, or is another version.
             Err(fault) => {

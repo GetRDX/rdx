@@ -20,6 +20,7 @@ const THIS_COMPUTER: &str = "rdx-host";
 const OTHER_DEVICE: &str = "rdx-device";
 /// Every signed-in device of the tailnet's users, none of the tagged ones.
 const EVERY_MEMBER: &str = "autogroup:member";
+const SELF_GROUP: &str = "autogroup:self";
 /// The words every form of the command begins with.
 const COMMAND: &str = "rdx host access snippet";
 
@@ -29,17 +30,20 @@ pub const INTRO: &str =
 /// What the lines do not say for themselves: the first note, then the ones about aliases
 /// and about who a grant admits.
 const MERGE: &str = "Merge them into the \"hosts\" and \"grants\" sections your policy already has, and keep your \"acls\": the grant gives no network access by itself.";
+const MERGE_GRANTS: &str = "Merge this into the \"grants\" section your policy already has, and keep your \"acls\": the grant gives no network access by itself.";
+const OF_OWNERS: &str =
+    "A device with the grant is admitted only if it is also one of your own, untagged devices.";
 const OF_ALIASES_AND_OWNERS: [&str; 3] = [
     "An alias names one address. A device that is removed from Tailscale and added again gets a new address, and its alias has to be updated.",
     "If your policy already has one of these aliases for another address, give it another name in these lines, in \"hosts\" and in the grant.",
-    "A device with the grant is admitted only if it is also one of your own, untagged devices.",
+    OF_OWNERS,
 ];
 
 /// What lines for every device have to say between those: how far their source reaches,
 /// and that the one source that is wider still changes nothing for RDX.
 const OF_EVERY_DEVICE: [&str; 2] = [
-    "\"autogroup:member\" is every device that a user of your tailnet is signed in on, also one that is added later. rdx host access snippet <device> names single devices instead.",
-    "\"src\": [\"*\"] also works and is wider: tagged and shared devices get the grant too, and RDX still refuses them.",
+    "\"autogroup:member\" to \"autogroup:self\" covers every device signed in as you, including devices added later, without hardcoded IP aliases. rdx host access snippet <device> names single devices instead.",
+    "\"src\": [\"*\"] also works and is wider: tagged and shared devices get the grant too, and RDX still refuses them unless delegated access is enabled.",
 ];
 
 /// Whose access the lines grant.
@@ -120,18 +124,59 @@ pub struct Snippet {
     pub command: Option<String>,
 }
 
+pub fn everyone_json_lines() -> Vec<String> {
+    vec![
+        "{".to_owned(),
+        "  \"grants\": [".to_owned(),
+        "    {".to_owned(),
+        format!("      \"src\": {},", list(std::iter::once(EVERY_MEMBER))),
+        format!("      \"dst\": {},", list(std::iter::once(SELF_GROUP))),
+        format!("      \"app\": {{{}: [{{}}]}}", quoted(CAPABILITY)),
+        "    }".to_owned(),
+        "  ]".to_owned(),
+        "}".to_owned(),
+    ]
+}
+
+pub fn everyone_snippet() -> Snippet {
+    Snippet {
+        json: everyone_json_lines(),
+        source: Source::Everyone,
+        command: Some(format!("{COMMAND} --all")),
+    }
+}
+
+pub fn pure_json_snippet(
+    this: &OwnDevice,
+    peers: &[OwnDevice],
+    source: &Source,
+) -> Result<String, Refusal> {
+    Ok(Snippet::of(this, peers, source)?.pure_json())
+}
+
 impl Snippet {
     /// The lines for the computer `this`, with `source` as the source of their grant.
     /// `peers` are the owner's other devices, which the names of `source` stand for. Both
     /// come from the Tailscale that the host on this computer asks, so the lines name the
     /// device that host is.
     pub fn of(this: &OwnDevice, peers: &[OwnDevice], source: &Source) -> Result<Self, Refusal> {
+        if matches!(source, Source::Everyone) {
+            return Ok(everyone_snippet());
+        }
         let made = made(this, peers, source)?;
         Ok(Self {
             json: lines(&made.this, &made.src),
             source: made.source,
             command: made.command,
         })
+    }
+
+    pub fn pure_json(&self) -> String {
+        self.json.join("\n")
+    }
+
+    pub fn pure_json_lines(&self) -> Vec<String> {
+        self.json.clone()
     }
 
     /// What stands above lines that grant access to named devices: which devices those
@@ -154,11 +199,10 @@ impl Snippet {
     /// their sources too, and that needs no note: a host lets its own computer in by
     /// nothing.
     pub fn notes(&self) -> Vec<&str> {
-        let of_source: &[&str] = match self.source {
-            Source::Everyone => &OF_EVERY_DEVICE,
-            Source::Devices(_) | Source::Node(_) => &[],
-        };
-        [&[MERGE][..], of_source, &OF_ALIASES_AND_OWNERS].concat()
+        match self.source {
+            Source::Everyone => [&[MERGE_GRANTS][..], &OF_EVERY_DEVICE, &[OF_OWNERS]].concat(),
+            Source::Devices(_) | Source::Node(_) => [&[MERGE][..], &OF_ALIASES_AND_OWNERS].concat(),
+        }
     }
 }
 
@@ -634,49 +678,49 @@ fn list<'a>(items: impl Iterator<Item = &'a str>) -> String {
     format!("[{}]", items.join(", "))
 }
 
-/// The two sections, as they stand inside the braces of a policy file.
 fn lines(this: &[(String, IpAddr)], src: &Src) -> Vec<String> {
     let from: &[(String, IpAddr)] = match src {
-        Src::Everyone => &[],
+        Src::Everyone => return everyone_json_lines(),
         Src::Aliases(from) => from,
     };
-    let mut lines = hosts(this.iter().chain(from));
-    lines.extend(grant(this, src));
-    lines
+    let mut out = vec!["{".to_owned()];
+    out.extend(hosts(this.iter().chain(from)));
+    out.extend(grant(this, src));
+    out.push("}".to_owned());
+    out
 }
 
-/// The `hosts` section: an alias and its address to a line.
 fn hosts<'a>(aliases: impl Iterator<Item = &'a (String, IpAddr)>) -> Vec<String> {
     let entry = |(alias, address): &(String, IpAddr)| {
-        format!("  {}: {}", quoted(alias), quoted(&address.to_string()))
+        format!("    {}: {}", quoted(alias), quoted(&address.to_string()))
     };
     let mut entries: Vec<String> = aliases.map(entry).collect();
     let last = entries.len().saturating_sub(1);
     entries[..last].iter_mut().for_each(|entry| entry.push(','));
-    let mut lines = vec!["\"hosts\": {".to_owned()];
+    let mut lines = vec!["  \"hosts\": {".to_owned()];
     lines.append(&mut entries);
-    lines.push("},".to_owned());
+    lines.push("  },".to_owned());
     lines
 }
 
-/// The `grants` section: the capability toward this computer, for the devices `src` names.
-/// Every member device is the source only where `src` says so: aliases that are none grant
-/// nobody.
 fn grant(this: &[(String, IpAddr)], src: &Src) -> Vec<String> {
     let names =
         |aliases: &[(String, IpAddr)]| list(aliases.iter().map(|(alias, _)| alias.as_str()));
-    let src = match src {
-        Src::Everyone => list(std::iter::once(EVERY_MEMBER)),
-        Src::Aliases(from) => names(from),
+    let (src_list, dst_list) = match src {
+        Src::Everyone => (
+            list(std::iter::once(EVERY_MEMBER)),
+            list(std::iter::once(SELF_GROUP)),
+        ),
+        Src::Aliases(from) => (names(from), names(this)),
     };
     vec![
-        "\"grants\": [".to_owned(),
-        "  {".to_owned(),
-        format!("    \"src\": {src},"),
-        format!("    \"dst\": {},", names(this)),
-        format!("    \"app\": {{{}: []}}", quoted(CAPABILITY)),
-        "  }".to_owned(),
-        "]".to_owned(),
+        "  \"grants\": [".to_owned(),
+        "    {".to_owned(),
+        format!("      \"src\": {src_list},"),
+        format!("      \"dst\": {dst_list},"),
+        format!("      \"app\": {{{}: [{{}}]}}", quoted(CAPABILITY)),
+        "    }".to_owned(),
+        "  ]".to_owned(),
     ]
 }
 
@@ -927,26 +971,33 @@ mod tests {
     fn an_alias_made_from_a_name_is_never_the_name_tailscale_gives_another_device() {
         let den = listed("a", "Den", "den", 1);
         let den_v6 = listed("b", "Den v6", "den-v6", 2);
-        let every = Source::Everyone;
-        let on_den = made(&den, std::slice::from_ref(&den_v6), &every).unwrap();
-        assert_eq!(names(&on_den.this), ["den", "den-v6-2"]);
-        assert_eq!(on_den.src, Src::Everyone);
-        let on_den_v6 = made(&den_v6, std::slice::from_ref(&den), &every).unwrap();
-        assert_eq!(names(&on_den_v6.this), ["den-v6", "den-v6-v6"]);
-
-        // Named as the source on the first computer, the second keeps its name there too.
         let peers = std::slice::from_ref(&den_v6);
         let for_one = made(&den, peers, &typed(&["den-v6"])).unwrap();
         assert_eq!(names(&for_one.this), ["den", "den-v6-2"]);
         assert_eq!(names(from(&for_one)), ["den-v6", "den-v6-v6"]);
         assert_eq!(for_one.source, typed(&["den-v6 (Den v6)"]));
 
-        // The form that stands in front of a name which begins with no letter.
+        let on_den_v6 = made(&den_v6, std::slice::from_ref(&den), &typed(&["den"])).unwrap();
+        assert_eq!(names(&on_den_v6.this), ["den-v6", "den-v6-v6"]);
+
         let nine = listed("c", "9 lives", "9-lives", 3);
         let prefixed = listed("d", "Prefixed", "rdx-host-9-lives", 4);
-        let on_nine = made(&nine, &[prefixed], &every).unwrap();
+        let on_nine = made(&nine, &[prefixed], &typed(&["prefixed"])).unwrap();
         let expected = ["rdx-host-9-lives-2", "rdx-host-9-lives-2-v6"];
         assert_eq!(names(&on_nine.this), expected);
+
+        let everyone = pure_json_snippet(&den, peers, &Source::Everyone).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&everyone).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "grants": [{
+                    "src": ["autogroup:member"],
+                    "dst": ["autogroup:self"],
+                    "app": { CAPABILITY: [{}] }
+                }]
+            })
+        );
     }
 
     fn typed(names: &[&str]) -> Source {

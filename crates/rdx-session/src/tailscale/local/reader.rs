@@ -60,6 +60,8 @@ struct Read {
     /// Since when the path may be settling: the reader's first question, or the last answer
     /// that was not direct after one that was. None before the first question.
     settling_since: Option<Instant>,
+    dirty: bool,
+    last_polled: Option<Instant>,
 }
 
 pub(crate) struct PathReader {
@@ -67,17 +69,63 @@ pub(crate) struct PathReader {
     node: NodeId,
     runtime: Handle,
     read: Arc<Mutex<Read>>,
+    watch_task: tokio::task::AbortHandle,
+}
+
+impl Drop for PathReader {
+    fn drop(&mut self) {
+        self.watch_task.abort();
+    }
 }
 
 impl PathReader {
     /// A reader of `node`'s path, asking on the runtime the caller is on. None where the
     /// caller is on none, since nothing could ask.
     pub(crate) fn new(authority: Authority, node: NodeId) -> Option<Self> {
+        let runtime = Handle::try_current().ok()?;
+        let read: Arc<Mutex<Read>> = Arc::default();
+        let mut changes = authority.changes();
+        let watch_authority = authority.clone();
+        let watch_node = node.clone();
+        let watch_read = Arc::clone(&read);
+        let watch_runtime = runtime.clone();
+        let watch_task = runtime
+            .spawn(async move {
+                loop {
+                    changes.changed().await;
+                    let now = Instant::now();
+                    let should_ask = {
+                        let mut state = watch_read.lock().unwrap_or_else(PoisonError::into_inner);
+                        let is_active = state
+                            .last_polled
+                            .is_some_and(|polled| now.duration_since(polled) < FRESH);
+                        if is_active && !state.is_asking {
+                            state.is_asking = true;
+                            state.dirty = false;
+                            state.settling_since.get_or_insert(now);
+                            true
+                        } else {
+                            state.dirty = true;
+                            false
+                        }
+                    };
+                    if should_ask {
+                        spawn_ask(
+                            &watch_runtime,
+                            watch_authority.clone(),
+                            watch_node.clone(),
+                            Arc::clone(&watch_read),
+                        );
+                    }
+                }
+            })
+            .abort_handle();
         Some(Self {
             authority,
             node,
-            runtime: Handle::try_current().ok()?,
-            read: Arc::default(),
+            runtime,
+            read,
+            watch_task,
         })
     }
 
@@ -91,9 +139,11 @@ impl PathReader {
         let now = Instant::now();
         let (shown, is_due) = {
             let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
-            let is_due = !read.is_asking && read.is_due(now);
+            read.last_polled = Some(now);
+            let is_due = !read.is_asking && (read.dirty || read.is_due(now));
             read.is_asking |= is_due;
             if is_due {
+                read.dirty = false;
                 read.settling_since.get_or_insert(now);
             }
             let shown = read
@@ -112,16 +162,21 @@ impl PathReader {
     }
 
     fn ask(&self) {
-        let (authority, node) = (self.authority.clone(), self.node.clone());
-        let asking = Asking {
-            read: Arc::clone(&self.read),
-            found: None,
-        };
-        self.runtime.spawn(async move {
-            let found = timeout(DEADLINE, authority.path(&node)).await;
-            asking.end(found.ok().and_then(Result::ok));
-        });
+        spawn_ask(
+            &self.runtime,
+            self.authority.clone(),
+            self.node.clone(),
+            Arc::clone(&self.read),
+        );
     }
+}
+
+fn spawn_ask(runtime: &Handle, authority: Authority, node: NodeId, read: Arc<Mutex<Read>>) {
+    let asking = Asking { read, found: None };
+    runtime.spawn(async move {
+        let found = timeout(DEADLINE, authority.path(&node)).await;
+        asking.end(found.ok().and_then(Result::ok));
+    });
 }
 
 impl Read {
@@ -420,5 +475,140 @@ mod tests {
         let shown = hears.recv_timeout(Duration::from_secs(5));
         assert_eq!(shown, Ok((None, None)), "latest() did not return");
         assert_eq!(asked(&stand_in), 0);
+    }
+
+    struct Ticking {
+        asked: AtomicUsize,
+        answers: Mutex<VecDeque<Result<PeerPath, NoAnswer>>>,
+        ticks: Mutex<Option<tokio::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl LocalTailscale for Ticking {
+        fn status(&self, _: Peers) -> Asked<'_, Answer> {
+            Box::pin(async { Err(NoAnswer::DaemonUnavailable) })
+        }
+        fn whois(&self, _: Proto, _: Subject) -> Asked<'_, Answer> {
+            Box::pin(async { Err(NoAnswer::DaemonUnavailable) })
+        }
+        fn path<'a>(&'a self, _: &'a NodeId) -> Asked<'a, PeerPath> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let next = self.answers.lock().unwrap().pop_front();
+            Box::pin(async move {
+                match next {
+                    Some(answer) => answer,
+                    None => std::future::pending().await,
+                }
+            })
+        }
+        fn changes(&self) -> Changes {
+            match self.ticks.lock().unwrap().take() {
+                Some(rx) => Changes::new(rx),
+                None => Changes::none(),
+            }
+        }
+    }
+
+    fn peer_relay() -> PeerPath {
+        PeerPath {
+            route: Route::PeerRelay,
+            last_handshake: None,
+            online: true,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bus_ticks_trigger_instant_direct_peer_relay_derp_updates_before_backstop() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let stand_in = Arc::new(Ticking {
+            asked: AtomicUsize::new(0),
+            answers: Mutex::new(
+                vec![Ok(direct()), Ok(peer_relay()), Ok(relayed()), Ok(direct())].into(),
+            ),
+            ticks: Mutex::new(Some(rx)),
+        });
+        let node = NodeId::try_from("peer-bus".to_owned()).unwrap();
+        let reader = PathReader::new(Authority::asking(stand_in.clone()), node).unwrap();
+
+        assert_eq!(reader.latest(), None);
+        settle().await;
+        assert_eq!(reader.latest(), Some(direct()));
+        assert_eq!(stand_in.asked.load(Ordering::SeqCst), 1);
+
+        sleep(Duration::from_secs(2)).await;
+        tx.try_send(()).unwrap();
+        settle().await;
+        assert_eq!(reader.latest(), Some(peer_relay()));
+        assert_eq!(stand_in.asked.load(Ordering::SeqCst), 2);
+
+        sleep(Duration::from_secs(2)).await;
+        tx.try_send(()).unwrap();
+        settle().await;
+        assert_eq!(reader.latest(), Some(relayed()));
+        assert_eq!(stand_in.asked.load(Ordering::SeqCst), 3);
+
+        sleep(Duration::from_secs(2)).await;
+        tx.try_send(()).unwrap();
+        settle().await;
+        assert_eq!(reader.latest(), Some(direct()));
+        assert_eq!(stand_in.asked.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn path_reader_with_api_tailscale_prefers_peer_by_id_on_bus_tick() {
+        use crate::tailscale::api::{
+            stand_in::{ok, StandIn, Step},
+            ApiTailscale,
+        };
+
+        let is_direct_now = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&is_direct_now);
+        let server = StandIn::start(move |question| {
+            if question.target.starts_with("/localapi/v0/watch-ipn-bus") {
+                let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let body = b"{\"PeerState\":{}}\n";
+                let chunk = [format!("{:x}\r\n", body.len()).as_bytes(), body, b"\r\n"].concat();
+                return vec![
+                    Step::Send(head.to_vec()),
+                    Step::Hold,
+                    Step::Send(chunk),
+                    Step::Hold,
+                ];
+            }
+            if question.target == "/localapi/v0/peer-by-id?id=peer-o1" {
+                let json = if flag.load(Ordering::SeqCst) {
+                    r#"{"ID":"peer-o1","Online":true,"Active":true,"CurAddr":"192.0.2.8:41641"}"#
+                } else {
+                    r#"{"ID":"peer-o1","Online":true,"Active":true,"PeerRelay":"192.0.2.9:40000:1"}"#
+                };
+                return vec![Step::Send(ok(json.as_bytes()))];
+            }
+            panic!("unexpected request: {}", question.target);
+        });
+
+        let api = Arc::new(ApiTailscale::new(server.connector(None)));
+        let node = NodeId::try_from("peer-o1".to_owned()).unwrap();
+        let reader = PathReader::new(Authority::asking(api), node).unwrap();
+
+        server.asked(1).await;
+        assert_eq!(reader.latest(), None);
+        server.served(1).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while reader.latest() != Some(peer_relay()) {
+            assert!(tokio::time::Instant::now() < deadline);
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        is_direct_now.store(true, Ordering::SeqCst);
+        server.release(1);
+        server.served(2).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while reader.latest() != Some(direct()) {
+            assert!(tokio::time::Instant::now() < deadline);
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(server
+            .questions()
+            .iter()
+            .all(|q| !q.target.starts_with("/localapi/v0/status")));
     }
 }

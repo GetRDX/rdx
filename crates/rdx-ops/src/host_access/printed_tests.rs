@@ -49,6 +49,7 @@ fn printed(words: &[&str]) -> String {
         Command::Show => unreachable!("the view is not made of a list alone"),
         Command::SnippetDevices => snippet::offer(&peers),
         Command::Wait(_) => unreachable!("a wait waits for the host, and is not a printed list"),
+        Command::Delegated(_) => unreachable!("delegated is not a snippet"),
         Command::Snippet(source) => {
             let read = Snippet::of(&this, &peers, &source);
             snippet_lines(&read.expect("the names stand for devices"))
@@ -57,23 +58,24 @@ fn printed(words: &[&str]) -> String {
     lines.join("\n")
 }
 
-/// The names the printed `hosts` section gives its entries, one to a line.
 fn host_aliases(lines: &str) -> Vec<&str> {
     fn name(line: &str) -> Option<&str> {
         line.trim_start().strip_prefix('"')?.split('"').next()
     }
     let section = lines.split("\"grants\"").next().unwrap_or_default();
-    section.lines().skip(1).filter_map(name).collect()
+    section
+        .lines()
+        .skip_while(|line| !line.contains("\"hosts\""))
+        .skip(1)
+        .filter_map(name)
+        .collect()
 }
 
-/// What only the lines for every device say, and the lines for named devices never do.
 const OF_EVERY_DEVICE: [&str; 2] = [
-    "\"autogroup:member\" is every device",
+    "\"autogroup:member\" to \"autogroup:self\"",
     "\"src\": [\"*\"] also works and is wider",
 ];
 
-/// The lines between the blank ones, as they would stand inside a policy file's braces.
-/// With `is_for_every_device` they are the ones `--all` prints, and say what that means.
 fn policy(printed: &str, is_for_every_device: bool) -> Value {
     let mut parts = printed.split("\n\n");
     let intro = parts.next().unwrap();
@@ -83,12 +85,17 @@ fn policy(printed: &str, is_for_every_device: bool) -> Value {
     let notes = parts.next().expect("the notes");
     for said in [
         "keep your \"acls\"",
-        "alias has to be updated",
-        "for another address",
         "no network access by itself",
         "one of your own, untagged devices",
     ] {
         assert!(notes.contains(said), "{said:?} missing:\n{notes}");
+    }
+    for said in ["alias has to be updated", "for another address"] {
+        assert_eq!(
+            notes.contains(said),
+            !is_for_every_device,
+            "{said:?}:\n{notes}"
+        );
     }
     for said in OF_EVERY_DEVICE {
         let is_said = notes.contains(said);
@@ -96,13 +103,12 @@ fn policy(printed: &str, is_for_every_device: bool) -> Value {
     }
     let has_every_device = printed.contains("autogroup");
     assert_eq!(has_every_device, is_for_every_device, "{printed}");
-    // The parser keeps the last of two entries with one name and says nothing, so the
-    // names are counted as they are printed.
-    let aliases = host_aliases(lines);
-    let distinct: std::collections::BTreeSet<&str> = aliases.iter().copied().collect();
-    assert_eq!(distinct.len(), aliases.len(), "{lines}");
-    serde_json::from_str(&format!("{{{lines}}}"))
-        .unwrap_or_else(|error| panic!("{error}:\n{lines}"))
+    if !is_for_every_device {
+        let aliases = host_aliases(lines);
+        let distinct: std::collections::BTreeSet<&str> = aliases.iter().copied().collect();
+        assert_eq!(distinct.len(), aliases.len(), "{lines}");
+    }
+    serde_json::from_str(lines).unwrap_or_else(|error| panic!("{error}:\n{lines}"))
 }
 
 fn is_alias(name: &str) -> bool {
@@ -110,23 +116,20 @@ fn is_alias(name: &str) -> bool {
     name.as_bytes().first().is_some_and(u8::is_ascii_lowercase) && name.bytes().all(is_plain)
 }
 
-/// The lines for every device of the tailnet's users are printed for `--all` and for
-/// nothing else, and say what their source covers.
 #[test]
 fn the_snippet_for_every_device_is_printed_only_when_all_is_asked_for() {
     let general = printed(&["snippet", "--all"]);
     assert_eq!(
         policy(&general, true),
         json!({
-            "hosts": {"synthetic-host": "192.0.2.1", "synthetic-host-v6": "2001:db8::1"},
             "grants": [{
                 "src": ["autogroup:member"],
-                "dst": ["synthetic-host", "synthetic-host-v6"],
-                "app": { CAPABILITY: [] },
+                "dst": ["autogroup:self"],
+                "app": { CAPABILITY: [{}] },
             }],
         })
     );
-    // Lines for every device name none.
+    assert!(!general.contains("\"hosts\""));
     assert_eq!(general.lines().nth(1), Some(""));
 }
 

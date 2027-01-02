@@ -717,6 +717,7 @@ impl ViewerEngine {
             return;
         };
         session.datagram_size = candidate.size;
+        session.negotiated_datagram_size = candidate.size;
         session.target = Some(SocketAddr::new(candidate.address, probing.port));
         session.local = Some(candidate.local);
         session.bound = candidate.bound;

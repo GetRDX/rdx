@@ -1909,12 +1909,14 @@ mod tests {
     fn typing_filters_and_orders_the_commands() {
         let names =
             |input: &str| -> Vec<&str> { matches(input).iter().map(|entry| entry.name).collect() };
+        let has_app = crate::component::has_app();
         assert_eq!(
             names(""),
             CATALOG
                 .iter()
                 .map(|entry| entry.name)
                 .filter(|name| !UNLISTED.contains(name))
+                .filter(|name| has_app || !matches!(*name, "viewer" | "quality"))
                 .collect::<Vec<_>>()
         );
         assert_eq!(names("ref")[0], "refresh");

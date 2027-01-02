@@ -80,6 +80,7 @@ pub(crate) struct WireOptions {
     pub takes_mic: bool,
     pub compact_ping: bool,
     pub unpadded_video: bool,
+    pub allow_stepped_mtu: bool,
 }
 
 /// Packet size rule of §5.4 step 5, plus negotiated compact PING/PONG and unpadded VIDEO shards.
@@ -89,6 +90,8 @@ fn size_ok(packet_type: u8, length: usize, datagram_size: usize, options: WireOp
         PING | PONG => {
             if options.compact_ping {
                 (COMPACT_PING_LEN..=datagram_size).contains(&length)
+            } else if options.allow_stepped_mtu {
+                length == datagram_size || is_stepped_datagram_rung(length, datagram_size)
             } else {
                 length == datagram_size
             }
@@ -96,6 +99,8 @@ fn size_ok(packet_type: u8, length: usize, datagram_size: usize, options: WireOp
         VIDEO | VIDEO_RETX => {
             if options.unpadded_video {
                 (OVERHEAD + SHARD_HEADER_LEN + 1..=datagram_size).contains(&length)
+            } else if options.allow_stepped_mtu {
+                length == datagram_size || is_stepped_datagram_rung(length, datagram_size)
             } else {
                 length == datagram_size
             }

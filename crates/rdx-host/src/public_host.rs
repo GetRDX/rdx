@@ -1523,6 +1523,10 @@ async fn listen(shared: &Shared, admitted: mpsc::SyncSender<AdmittedDesktop>) ->
                     say_tailscale_source(&mut source_said, listener.tailscale_source());
                     say_held_addresses(&mut listener);
                     tailnet_changes = Some(listener.changes());
+                    refresh_at = Instant::now()
+                        + rdx_host::tailscale_policy::tailnet_refresh_interval(
+                            listener.has_live_changes(),
+                        );
                     tailnet = Some(*listener);
                     tailnet_bind_failures = 0;
                     tailnet_io_errors = 0;
@@ -1580,16 +1584,19 @@ async fn listen(shared: &Shared, admitted: mpsc::SyncSender<AdmittedDesktop>) ->
                     let request = listener.refresh_request();
                     tokio::spawn(async move {
                         TailnetUpdate::Refreshed(
-                            tokio::time::timeout(Duration::from_secs(2), request)
-                                .await
-                                .unwrap_or(Err(rdx_session::Error::HandshakeTimeout)),
+                            tokio::time::timeout(
+                                rdx_host::tailscale_policy::TAILNET_REFRESH_TIMEOUT,
+                                request,
+                            )
+                            .await
+                            .unwrap_or(Err(rdx_session::Error::HandshakeTimeout)),
                         )
                     })
                 }
                 None => tokio::spawn(async {
                     TailnetUpdate::Bound(
                         tokio::time::timeout(
-                            Duration::from_secs(2),
+                            rdx_host::tailscale_policy::TAILNET_REFRESH_TIMEOUT,
                             TailnetListener::bind(PUBLIC_PORT),
                         )
                         .await
@@ -1602,10 +1609,11 @@ async fn listen(shared: &Shared, admitted: mpsc::SyncSender<AdmittedDesktop>) ->
             // A refresh that a tick asked for does not move the timed pass.
             if is_timed_refresh {
                 refresh_at = Instant::now()
-                    + if tailnet.is_some() {
-                        Duration::from_secs(3)
-                    } else {
-                        TailnetListener::bind_retry_delay(tailnet_bind_failures)
+                    + match &tailnet {
+                        Some(listener) => rdx_host::tailscale_policy::tailnet_refresh_interval(
+                            listener.has_live_changes(),
+                        ),
+                        None => TailnetListener::bind_retry_delay(tailnet_bind_failures),
                     };
             }
         }

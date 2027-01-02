@@ -251,6 +251,7 @@ pub(crate) struct JumpTooLarge;
 
 struct FrameAsm {
     first: ShardHeader,
+    shard_size: usize,
     slab: PooledSlab,
     /// Bitset of shard indices `0..k+m` stored in `slab.buf`.
     present: Vec<u64>,
@@ -293,6 +294,7 @@ impl FrameAsm {
         let expected_bytes = (header.k as usize).saturating_mul(shard_size);
         Self {
             first: header,
+            shard_size,
             slab: PooledSlab::acquire(pool, expected_bytes, max_slab_bytes),
             present: bitset(total),
             shard_indices: Vec::new(),
@@ -727,7 +729,11 @@ impl Reassembly {
         self.rtt_var = rtt_var.map(|v| v.max(0));
     }
 
-    /// One VIDEO_RETX shard whose header passed §5.9 (§7.6), completing any lossy RS-FEC inline.
+    pub fn set_shard_size(&mut self, shard_size: usize) {
+        self.shard_size = shard_size;
+    }
+
+    #[cfg(any(test, feature = "sim"))]
     pub fn on_retx_shard(
         &mut self,
         now: i64,
@@ -735,19 +741,31 @@ impl Reassembly {
         shard: &[u8],
         output: &mut Output,
     ) {
-        if let Some(mut pending) = self.on_retx_shard_async(now, header, shard, output) {
+        self.on_retx_shard_sized(now, header, shard, self.shard_size, output);
+    }
+
+    pub fn on_retx_shard_sized(
+        &mut self,
+        now: i64,
+        header: ShardHeader,
+        shard: &[u8],
+        shard_size: usize,
+        output: &mut Output,
+    ) {
+        if let Some(mut pending) =
+            self.on_retx_shard_async_sized(now, header, shard, shard_size, output)
+        {
             let ok = pending.reconstruct(&mut self.sync_decoder);
             self.finish_reconstruct_into(now, pending, ok, output);
         }
     }
 
-    /// Two-phase `on_retx_shard`: returns `Some(PendingFec)` when `have >= k && missing_data` so the caller
-    /// can run RS-FEC reconstruction off-lock before calling [`Self::finish_reconstruct`].
-    pub fn on_retx_shard_async(
+    pub fn on_retx_shard_async_sized(
         &mut self,
         now: i64,
         header: ShardHeader,
         shard: &[u8],
+        shard_size: usize,
         output: &mut Output,
     ) -> Option<PendingFec> {
         let id = header.frame_id;
@@ -757,22 +775,22 @@ impl Reassembly {
         self.mark_discarded(&header);
         // Making room can lose this frame too, or deliver past it.
         if matches!(self.slots.get(&id), Some(Slot::Unseen { .. }))
-            && self.make_room(now, true, self.shard_size, output)
+            && self.make_room(now, true, shard_size, output)
             && self.nacked.contains_key(&id)
             && self.is_open(id)
         {
-            let max_slab = self.max_slab_for_new_frame(header.k as usize);
+            let max_slab = self.max_slab_for_new_frame(header.k as usize, shard_size);
             let asm = FrameAsm::new(
                 header,
                 now,
                 self.newer_at_for(id),
-                self.shard_size,
+                shard_size,
                 max_slab,
                 &self.pool,
             );
             self.slots.insert(id, Slot::Tracking(Box::new(asm)));
         }
-        let pending = self.add_copy(now, header, shard, output);
+        let pending = self.add_copy(now, header, shard, shard_size, output);
         self.advance(now, output);
         self.sync_pool_budget();
         pending
@@ -785,6 +803,7 @@ impl Reassembly {
         now: i64,
         header: ShardHeader,
         shard: &[u8],
+        shard_size: usize,
         output: &mut Output,
     ) -> Option<PendingFec> {
         let id = header.frame_id;
@@ -792,14 +811,14 @@ impl Reassembly {
         let Some(Slot::Tracking(asm)) = self.slots.get(&id) else {
             return None;
         };
-        if !asm.first.same_frame(&header) {
+        if !asm.first.same_frame(&header) || asm.shard_size != shard_size {
             self.lose(id, now, output);
             return None;
         }
         if asm.has_shard(index) {
             return None;
         }
-        let needed = asm.min_growth_for_next_shard(self.shard_size);
+        let needed = asm.min_growth_for_next_shard(asm.shard_size);
         if needed > 0 && !self.make_room(now, false, needed, output) {
             return None;
         }
@@ -807,11 +826,11 @@ impl Reassembly {
         if needed > 0 {
             self.sync_pool_budget();
         }
-        let shard_size = self.shard_size;
         let Some(Slot::Tracking(asm)) = self.slots.get_mut(&id) else {
             return None;
         };
-        asm.write_shard(index, shard_size, shard, headroom);
+        let frame_shard_size = asm.shard_size;
+        asm.write_shard(index, frame_shard_size, shard, headroom);
         asm.retransmitted += 1;
         if asm.from_retx.is_empty() {
             asm.from_retx = bitset(asm.total_shards());
@@ -1056,8 +1075,8 @@ impl Reassembly {
         (frames, bytes)
     }
 
-    fn max_slab_for_new_frame(&self, k: usize) -> usize {
-        let expected = k.saturating_mul(self.shard_size);
+    fn max_slab_for_new_frame(&self, k: usize, shard_size: usize) -> usize {
+        let expected = k.saturating_mul(shard_size);
         let headroom = REASSEMBLY_BYTES.saturating_sub(self.tracked().1);
         headroom.min(expected.saturating_mul(2).max(64 * 1024))
     }
@@ -1105,7 +1124,7 @@ impl Reassembly {
         }
     }
 
-    /// One VIDEO shard whose header passed §5.9, completing any lossy RS-FEC inline.
+    #[cfg(any(test, feature = "sim"))]
     pub fn on_shard(
         &mut self,
         now: i64,
@@ -1113,20 +1132,43 @@ impl Reassembly {
         shard: &[u8],
         output: &mut Output,
     ) -> Result<(), JumpTooLarge> {
-        if let Some(mut pending) = self.on_shard_async(now, header, shard, output)? {
+        self.on_shard_sized(now, header, shard, self.shard_size, output)
+    }
+
+    pub fn on_shard_sized(
+        &mut self,
+        now: i64,
+        header: ShardHeader,
+        shard: &[u8],
+        shard_size: usize,
+        output: &mut Output,
+    ) -> Result<(), JumpTooLarge> {
+        if let Some(mut pending) =
+            self.on_shard_async_sized(now, header, shard, shard_size, output)?
+        {
             let ok = pending.reconstruct(&mut self.sync_decoder);
             self.finish_reconstruct_into(now, pending, ok, output);
         }
         Ok(())
     }
 
-    /// Two-phase `on_shard`: returns `Ok(Some(PendingFec))` when `have >= k && missing_data` so the caller
-    /// can run RS-FEC reconstruction off-lock before calling [`Self::finish_reconstruct`].
+    #[cfg(test)]
     pub fn on_shard_async(
         &mut self,
         now: i64,
         header: ShardHeader,
         shard: &[u8],
+        output: &mut Output,
+    ) -> Result<Option<PendingFec>, JumpTooLarge> {
+        self.on_shard_async_sized(now, header, shard, self.shard_size, output)
+    }
+
+    pub fn on_shard_async_sized(
+        &mut self,
+        now: i64,
+        header: ShardHeader,
+        shard: &[u8],
+        shard_size: usize,
         output: &mut Output,
     ) -> Result<Option<PendingFec>, JumpTooLarge> {
         let id = header.frame_id;
@@ -1177,24 +1219,24 @@ impl Reassembly {
             Some(Slot::Tracking(_)) => {}
             Some(Slot::Unseen { .. }) | None => {
                 // Making room can lose this frame too, or deliver past it.
-                if !self.make_room(now, true, self.shard_size, output) || !self.is_open(id) {
+                if !self.make_room(now, true, shard_size, output) || !self.is_open(id) {
                     self.sync_pool_budget();
                     return Ok(None);
                 }
                 self.recent_k = header.k as usize;
-                let max_slab = self.max_slab_for_new_frame(header.k as usize);
+                let max_slab = self.max_slab_for_new_frame(header.k as usize, shard_size);
                 let asm = FrameAsm::new(
                     header,
                     now,
                     self.newer_at_for(id),
-                    self.shard_size,
+                    shard_size,
                     max_slab,
                     &self.pool,
                 );
                 self.slots.insert(id, Slot::Tracking(Box::new(asm)));
             }
         }
-        let pending = self.add_shard(now, header, shard, output);
+        let pending = self.add_shard(now, header, shard, shard_size, output);
         self.advance(now, output);
         self.sync_pool_budget();
         Ok(pending)
@@ -1269,13 +1311,14 @@ impl Reassembly {
         now: i64,
         header: ShardHeader,
         shard: &[u8],
+        shard_size: usize,
         output: &mut Output,
     ) -> Option<PendingFec> {
         let id = header.frame_id;
         let Some(Slot::Tracking(asm)) = self.slots.get_mut(&id) else {
             return None;
         };
-        if !asm.first.same_frame(&header) {
+        if !asm.first.same_frame(&header) || asm.shard_size != shard_size {
             self.lose(id, now, output);
             return None;
         }
@@ -1288,7 +1331,7 @@ impl Reassembly {
         } else if asm.has_shard(index) {
             return None;
         } else {
-            asm.min_growth_for_next_shard(self.shard_size)
+            asm.min_growth_for_next_shard(asm.shard_size)
         };
         if needed > 0 && !self.make_room(now, false, needed, output) {
             return None;
@@ -1297,10 +1340,10 @@ impl Reassembly {
         if needed > 0 {
             self.sync_pool_budget();
         }
-        let shard_size = self.shard_size;
         let Some(Slot::Tracking(asm)) = self.slots.get_mut(&id) else {
             return None;
         };
+        let frame_shard_size = asm.shard_size;
         if index < asm.highest_index {
             self.last_reorder_at = now;
         }
@@ -1322,7 +1365,7 @@ impl Reassembly {
         if index == 0 {
             asm.index0_send_us = Some(header.send_us);
         }
-        asm.write_shard(index, shard_size, shard, headroom);
+        asm.write_shard(index, frame_shard_size, shard, headroom);
         asm.received += 1;
         let (k, m) = (asm.first.k as usize, asm.first.m as usize);
         let have = asm.received + asm.retransmitted;
@@ -1358,9 +1401,10 @@ impl Reassembly {
         let Some(Slot::Tracking(mut asm)) = self.slots.remove(&id) else {
             return None;
         };
+        let frame_shard_size = asm.shard_size;
         if asm.has_all_data_shards() {
             if !asm.in_order_data {
-                asm.reorder_data_in_place(self.shard_size);
+                asm.reorder_data_in_place(frame_shard_size);
             }
             self.finalize_complete(now, now, id, asm, last, by_copy, false, true, output);
             return None;
@@ -1380,7 +1424,7 @@ impl Reassembly {
             arrival: now,
             last,
             by_copy,
-            shard_size: self.shard_size,
+            shard_size: frame_shard_size,
             asm,
         })
     }

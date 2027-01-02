@@ -1008,6 +1008,21 @@ fn run_internal(state: &mut State, internal: Internal) -> Vec<Effect> {
             state.notify(host_access::WAIT_IN_CARD, Tone::Warn);
             return Vec::new();
         }
+        Internal::HostAccess(AccessCommand::Delegated(cmd)) => {
+            let mut out = Vec::new();
+            match crate::host_access::run(AccessCommand::Delegated(cmd), &mut out) {
+                Ok(()) => {
+                    let line = String::from_utf8_lossy(&out)
+                        .lines()
+                        .next()
+                        .unwrap_or(rdx_words::DELEGATED_SCOPE)
+                        .to_owned();
+                    state.notify(line, Tone::Good);
+                }
+                Err(error) => state.notify(error, Tone::Warn),
+            }
+            return Vec::new();
+        }
         Internal::Quit => return quit::request(state),
         Internal::Disconnect => return join::disconnect(state),
         Internal::Detach => return join::detach(state),

@@ -29,6 +29,9 @@ const ROW_GAPS: usize = 3;
 fn grant_words(grant: Grant) -> (&'static str, Option<Tone>) {
     match grant {
         Grant::Granted => ("granted", Some(Tone::Good)),
+        Grant::Structured(policy) if !policy.allow_control => ("view-only", Some(Tone::Good)),
+        Grant::Structured(policy) if policy.delegated => ("delegated", Some(Tone::Good)),
+        Grant::Structured(_) => ("granted", Some(Tone::Good)),
         Grant::NotGranted => ("not granted", None),
         Grant::NotUnderstood => ("not understood", Some(Tone::Warn)),
         Grant::Unknown => ("unknown", Some(Tone::Muted)),

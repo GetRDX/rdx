@@ -55,11 +55,10 @@ pub fn controls_of(block: &Block) -> &[Control] {
     }
 }
 
-/// Every stop of `blocks`, in screen order.
 pub fn stops(blocks: &[Block]) -> Vec<Stop> {
     let mut stops = Vec::new();
     for (block, shown) in blocks.iter().enumerate() {
-        for (control, item) in controls_of(shown).iter().enumerate() {
+        let mut push_control = |control: usize, item: &Control| {
             let place = |option| Place {
                 block,
                 control,
@@ -72,7 +71,6 @@ pub fn stops(blocks: &[Block]) -> Vec<Stop> {
                         is_tab_stop: *enabled,
                     })
                 }
-                // A radio group: Tab reaches only its choice, the arrows the others.
                 Control::Menu {
                     act,
                     items,
@@ -82,6 +80,19 @@ pub fn stops(blocks: &[Block]) -> Vec<Stop> {
                     key: ControlKey::of(place(option), act),
                     is_tab_stop: *enabled && option == *selected,
                 })),
+            }
+        };
+        if let Block::List { rows, .. } = shown {
+            let mut control = 0;
+            for row in rows {
+                for item in &row.controls {
+                    push_control(control, item);
+                    control += 1;
+                }
+            }
+        } else {
+            for (control, item) in controls_of(shown).iter().enumerate() {
+                push_control(control, item);
             }
         }
     }

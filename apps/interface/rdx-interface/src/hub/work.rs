@@ -8,11 +8,41 @@
 //! closes its input.
 
 use crate::faults::Faults;
-use rdx_app_chrome::hub::Outcome;
+use rdx_app_chrome::hub::{Outcome, TailscaleCause, TailscaleHealthInfo};
 use rdx_control::app_bridge::{Answer, Fault, GuestEvent, QuickStatus, Request, SignInStartup};
-use rdx_ops::ops_client::{CodeOffer, GuestLink, GuestStop, OpsClient, StatusWatch, WatchStop};
+use rdx_ops::local_facts::Cause;
+use rdx_ops::ops_client::{
+    CodeOffer, GuestLink, GuestStop, OpsClient, StatusWatch, TailscaleHealth, WatchStop,
+};
 use std::sync::Arc;
 use std::time::Duration;
+
+fn tailscale_health_info(health: TailscaleHealth) -> TailscaleHealthInfo {
+    let causes = health
+        .causes
+        .into_iter()
+        .map(|cause| match cause {
+            Cause::Stopped => TailscaleCause::Stopped,
+            Cause::SignedOut => TailscaleCause::SignedOut,
+            Cause::WaitingForApproval => TailscaleCause::WaitingForApproval,
+            Cause::KeyExpired => TailscaleCause::KeyExpired,
+            Cause::Tagged => TailscaleCause::Tagged,
+            Cause::Shared => TailscaleCause::Shared,
+        })
+        .collect();
+    TailscaleHealthInfo {
+        found: health.found,
+        running: health.running,
+        causes,
+        shields_up: health.shields_up,
+        route_all: health.route_all,
+        exit_node_active: health.exit_node_active,
+        peer_count: health.peer_count,
+        granted_peer_count: health.granted_peer_count,
+        delegated_opt_in: health.delegated_opt_in,
+        lines: health.lines,
+    }
+}
 
 /// What the jobs ask (`rdx_ops::ops_client::OpsClient`).
 pub(super) trait Bridge: Send + 'static {
@@ -21,6 +51,12 @@ pub(super) trait Bridge: Send + 'static {
     type Guest: Guest;
     /// One request answered once; blocks while the command runs.
     fn ask(&self, request: &Request) -> Result<Answer, Fault>;
+    fn ask_status_detailed(&self) -> Result<(Answer, Option<TailscaleHealthInfo>), Fault> {
+        self.ask(&Request::Status).map(|answer| (answer, None))
+    }
+    fn tailscale_health(&self) -> Option<TailscaleHealthInfo> {
+        None
+    }
     /// One request answered once within `limit`, else [`Fault::Failed`]: for a quick question
     /// whose answer only widens what the app offers.
     fn ask_within(&self, request: &Request, limit: Duration) -> Result<Answer, Fault>;
@@ -74,6 +110,16 @@ impl Bridge for OpsClient {
     type Guest = GuestLink;
     fn ask(&self, request: &Request) -> Result<Answer, Fault> {
         Ok(OpsClient::call(self, request))
+    }
+    fn ask_status_detailed(&self) -> Result<(Answer, Option<TailscaleHealthInfo>), Fault> {
+        let detailed = OpsClient::status_detailed(self);
+        Ok((
+            Answer::Status(Box::new(detailed.status)),
+            Some(tailscale_health_info(detailed.tailscale_health)),
+        ))
+    }
+    fn tailscale_health(&self) -> Option<TailscaleHealthInfo> {
+        Some(tailscale_health_info(OpsClient::tailscale_health(self)))
     }
     fn ask_within(&self, request: &Request, limit: Duration) -> Result<Answer, Fault> {
         OpsClient::call_within(self, request, limit).ok_or(Fault::Failed)
@@ -145,6 +191,7 @@ pub(super) type GuestStopOf<B> = <<B as Bridge>::Guest as Guest>::Stop;
 /// What a job's thread tells the runner.
 pub(super) enum Heard<B: Bridge> {
     Outcome(Outcome),
+    TailscaleHealth(TailscaleHealthInfo),
     /// A pairing code's offer, held until the code is drawn.
     Offer(B::Offer),
     /// What ends the watch that has just started.
@@ -157,7 +204,7 @@ pub(super) enum Heard<B: Bridge> {
 /// a watch and a guest link are stopped.
 pub(super) fn let_go<B: Bridge>(heard: Heard<B>) {
     match heard {
-        Heard::Outcome(_) => {}
+        Heard::Outcome(_) | Heard::TailscaleHealth(_) => {}
         Heard::Offer(offer) => drop_off_thread(offer),
         Heard::WatchStop(stop) => stop.stop(),
         Heard::GuestStop(stop) => stop.stop(),
@@ -210,8 +257,41 @@ impl<B: Bridge> Workers<B> {
     pub(super) fn ask(self: &Arc<Self>, request: Request, round: Option<u64>) -> bool {
         let workers = Arc::clone(self);
         spawn("rdx-interface-hub-ask", move || {
-            let answer = (workers.find)().and_then(|bridge| bridge.ask(&request));
-            workers.tell(Heard::Outcome(Outcome::from_ask(round, request, answer)));
+            if matches!(request, Request::Status) {
+                match (workers.find)().and_then(|bridge| bridge.ask_status_detailed()) {
+                    Ok((answer, health)) => {
+                        if let Some(health) = health {
+                            workers.tell(Heard::TailscaleHealth(health));
+                        }
+                        workers.tell(Heard::Outcome(Outcome::from_ask(
+                            round,
+                            request,
+                            Ok(answer),
+                        )));
+                    }
+                    Err(fault) => {
+                        workers.tell(Heard::Outcome(Outcome::from_ask(
+                            round,
+                            request,
+                            Err(fault),
+                        )));
+                    }
+                }
+            } else {
+                let answer = (workers.find)().and_then(|bridge| bridge.ask(&request));
+                workers.tell(Heard::Outcome(Outcome::from_ask(round, request, answer)));
+            }
+        })
+    }
+
+    pub(super) fn refresh_tailscale_health(self: &Arc<Self>) -> bool {
+        let workers = Arc::clone(self);
+        spawn("rdx-interface-tailscale-health", move || {
+            if let Ok(bridge) = (workers.find)()
+                && let Some(health) = bridge.tailscale_health()
+            {
+                workers.tell(Heard::TailscaleHealth(health));
+            }
         })
     }
 

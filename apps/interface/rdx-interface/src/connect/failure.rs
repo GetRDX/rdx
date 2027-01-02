@@ -10,66 +10,121 @@
 //! the computer was paired, a session was closed), and a line that says so should offer the
 //! way to do it.
 
-use rdx_app_chrome::connect::ConnectState;
+use rdx_app_chrome::connect::{ConnectState, FailureAction};
 use rdx_control::app_bridge::{Fault, JoinFailure};
+use rdx_ops::ops_client::{JoinFailureDetail, TailscaleFailureKind};
 use rdx_words::interface as words;
 
-/// How a join that did not hand its session over ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum End {
-    /// No `rdx` to ask was found (`Client::find`).
     NotFound(Fault),
-    /// The bridge could not be started (`Client::join`).
     NotStarted(Fault),
-    /// The bridge started, then ended without its last step or said something this build does
-    /// not read. `has_launched` once it had said `Launching`: the app may hold the session.
     Unsaid { fault: Fault, has_launched: bool },
-    /// The bridge's last step said the join failed.
-    Failed(JoinFailure),
+    Failed(JoinFailureDetail),
 }
 
-/// The row's state for a join that ended as `end`.
+impl End {
+    pub fn failed(kind: JoinFailure) -> Self {
+        Self::Failed(JoinFailureDetail {
+            kind,
+            tailscale: None,
+        })
+    }
+}
+
 pub fn failure(end: &End) -> ConnectState {
-    let (sentence, can_retry) = match end {
-        End::NotFound(_) | End::NotStarted(_) => (words::HELPER_FAILED, true),
-        // The app may hold the session already, whatever the join then said.
+    match end {
+        End::NotFound(_) | End::NotStarted(_) => failed(words::HELPER_FAILED, true),
         End::Unsaid {
             has_launched: true, ..
-        } => (words::JOIN_UNCONFIRMED, false),
-        End::Unsaid { .. } => (words::HELPER_STOPPED, true),
-        End::Failed(kind) => joined(*kind),
-    };
-    failed(sentence, can_retry)
+        } => failed(words::JOIN_UNCONFIRMED, false),
+        End::Unsaid { .. } => failed(words::HELPER_STOPPED, true),
+        End::Failed(detail) => match detail.tailscale {
+            Some(kind) => tailscale_failure(kind),
+            None => {
+                let (sentence, can_retry) = joined(detail.kind);
+                failed(sentence, can_retry)
+            }
+        },
+    }
 }
 
-/// A join the bridge says failed as `kind`.
+pub fn tailscale_failure(kind: TailscaleFailureKind) -> ConnectState {
+    let (sentence, can_retry, actions) = match kind {
+        TailscaleFailureKind::NotInstalled => (words::JOIN_TAILSCALE_NOT_INSTALLED, true, vec![]),
+        TailscaleFailureKind::NotRunning => (words::JOIN_TAILSCALE_NOT_RUNNING, true, vec![]),
+        TailscaleFailureKind::SignedOut => (words::JOIN_TAILSCALE_SIGNED_OUT, true, vec![]),
+        TailscaleFailureKind::WaitingForApproval => (
+            words::JOIN_TAILSCALE_WAITING_APPROVAL,
+            true,
+            vec![FailureAction::OpenTailscaleAcls],
+        ),
+        TailscaleFailureKind::KeyExpired => (words::JOIN_TAILSCALE_KEY_EXPIRED, true, vec![]),
+        TailscaleFailureKind::Tagged => (
+            words::JOIN_TAILSCALE_TAGGED,
+            true,
+            vec![FailureAction::OpenTailscaleAcls],
+        ),
+        TailscaleFailureKind::Shared => (words::JOIN_TAILSCALE_SHARED, false, vec![]),
+        TailscaleFailureKind::Refused => (words::JOIN_TAILSCALE_REFUSED, true, vec![]),
+        TailscaleFailureKind::NotPermitted => (
+            words::JOIN_TAILSCALE_NOT_PERMITTED,
+            true,
+            vec![
+                FailureAction::CopyJsonGrant,
+                FailureAction::OpenTailscaleAcls,
+            ],
+        ),
+        TailscaleFailureKind::HostKeyMismatch => (
+            words::JOIN_TAILSCALE_HOST_KEY_MISMATCH,
+            true,
+            vec![FailureAction::ClearSavedKey],
+        ),
+        TailscaleFailureKind::WrongTailnet => (words::JOIN_TAILSCALE_WRONG_TAILNET, false, vec![]),
+        TailscaleFailureKind::ThisComputer => (words::JOIN_TAILSCALE_THIS_COMPUTER, false, vec![]),
+        TailscaleFailureKind::Ambiguous => (words::JOIN_TAILSCALE_AMBIGUOUS, false, vec![]),
+        TailscaleFailureKind::RelayedTimeout => {
+            (words::JOIN_TAILSCALE_RELAYED_TIMEOUT, true, vec![])
+        }
+        TailscaleFailureKind::PortBlocked => (
+            words::JOIN_TAILSCALE_PORT_BLOCKED,
+            true,
+            vec![FailureAction::OpenTailscaleAcls],
+        ),
+        TailscaleFailureKind::NotFound | TailscaleFailureKind::Unavailable => {
+            (words::JOIN_UNREACHABLE, true, vec![])
+        }
+        TailscaleFailureKind::OtherVersion => (words::JOIN_FAILED, true, vec![]),
+        TailscaleFailureKind::Unauthorized => (
+            words::JOIN_NOT_ALLOWED,
+            true,
+            vec![
+                FailureAction::CopyJsonGrant,
+                FailureAction::OpenTailscaleAcls,
+            ],
+        ),
+    };
+    ConnectState::failed_with_actions(sentence, can_retry, actions)
+}
+
 fn joined(kind: JoinFailure) -> (&'static str, bool) {
     match kind {
-        // An app this `rdx` does not pin is as good as none: updating RDX brings the right one.
         JoinFailure::AppMissing | JoinFailure::PinMismatch => (words::JOIN_APP_MISSING, true),
         JoinFailure::NotAllowed => (words::JOIN_NOT_ALLOWED, true),
         JoinFailure::Unreachable => (words::JOIN_UNREACHABLE, true),
         JoinFailure::NeedsPairing => (words::NEEDS_PAIRING, true),
         JoinFailure::TimedOut => (words::JOIN_TIMED_OUT, true),
         JoinFailure::Busy => (words::JOIN_BUSY, true),
-        // A Retry would ask the host for a second session.
         JoinFailure::Unconfirmed => (words::JOIN_UNCONFIRMED, false),
-        // The interface's only cancel is its Quit, whose window shows nothing after.
         JoinFailure::Canceled | JoinFailure::Other => (words::JOIN_FAILED, true),
-        // Signing in or picking a plan on the Account page lifts it.
         JoinFailure::AppStreamLocked => (words::JOIN_APP_STREAM_LOCKED, true),
-        // The plan could not be checked: a working connection may let the next ask through.
         JoinFailure::AppStreamUnchecked => (words::JOIN_APP_STREAM_UNCHECKED, true),
-        // This computer stays what it is: a Retry meets the same refusal.
         JoinFailure::AppStreamUnavailable => (words::JOIN_APP_STREAM_UNAVAILABLE, false),
     }
 }
 
 pub(super) fn failed(sentence: &str, can_retry: bool) -> ConnectState {
-    ConnectState::Failed {
-        sentence: sentence.to_owned(),
-        can_retry,
-    }
+    ConnectState::failed(sentence, can_retry)
 }
 
 #[cfg(test)]
@@ -86,65 +141,200 @@ mod tests {
             (End::NotFound(Fault::Failed), words::HELPER_FAILED, true),
             (End::NotStarted(Fault::Failed), words::HELPER_FAILED, true),
             (unsaid(Fault::Failed, false), words::HELPER_STOPPED, true),
-            // Once the app was launched it may hold the session: a Retry would ask for another.
             (unsaid(Fault::Failed, true), words::JOIN_UNCONFIRMED, false),
             (
-                End::Failed(JoinFailure::AppMissing),
+                End::failed(JoinFailure::AppMissing),
                 words::JOIN_APP_MISSING,
                 true,
             ),
             (
-                End::Failed(JoinFailure::PinMismatch),
+                End::failed(JoinFailure::PinMismatch),
                 words::JOIN_APP_MISSING,
                 true,
             ),
             (
-                End::Failed(JoinFailure::NotAllowed),
+                End::failed(JoinFailure::NotAllowed),
                 words::JOIN_NOT_ALLOWED,
                 true,
             ),
             (
-                End::Failed(JoinFailure::Unreachable),
+                End::failed(JoinFailure::Unreachable),
                 words::JOIN_UNREACHABLE,
                 true,
             ),
             (
-                End::Failed(JoinFailure::NeedsPairing),
+                End::failed(JoinFailure::NeedsPairing),
                 words::NEEDS_PAIRING,
                 true,
             ),
             (
-                End::Failed(JoinFailure::TimedOut),
+                End::failed(JoinFailure::TimedOut),
                 words::JOIN_TIMED_OUT,
                 true,
             ),
-            (End::Failed(JoinFailure::Busy), words::JOIN_BUSY, true),
+            (End::failed(JoinFailure::Busy), words::JOIN_BUSY, true),
             (
-                End::Failed(JoinFailure::Unconfirmed),
+                End::failed(JoinFailure::Unconfirmed),
                 words::JOIN_UNCONFIRMED,
                 false,
             ),
-            (End::Failed(JoinFailure::Canceled), words::JOIN_FAILED, true),
-            (End::Failed(JoinFailure::Other), words::JOIN_FAILED, true),
+            (End::failed(JoinFailure::Canceled), words::JOIN_FAILED, true),
+            (End::failed(JoinFailure::Other), words::JOIN_FAILED, true),
             (
-                End::Failed(JoinFailure::AppStreamLocked),
+                End::failed(JoinFailure::AppStreamLocked),
                 words::JOIN_APP_STREAM_LOCKED,
                 true,
             ),
             (
-                End::Failed(JoinFailure::AppStreamUnchecked),
+                End::failed(JoinFailure::AppStreamUnchecked),
                 words::JOIN_APP_STREAM_UNCHECKED,
                 true,
             ),
-            // This computer stays what it is: a Retry meets the same refusal.
             (
-                End::Failed(JoinFailure::AppStreamUnavailable),
+                End::failed(JoinFailure::AppStreamUnavailable),
                 words::JOIN_APP_STREAM_UNAVAILABLE,
                 false,
             ),
         ];
         for (end, sentence, can_retry) in cases {
             assert_eq!(failure(&end), failed(sentence, can_retry), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn every_tailscale_failure_kind_maps_to_actionable_words_and_quick_actions() {
+        let cases = [
+            (
+                TailscaleFailureKind::NotInstalled,
+                words::JOIN_TAILSCALE_NOT_INSTALLED,
+                true,
+                vec![],
+            ),
+            (
+                TailscaleFailureKind::NotRunning,
+                words::JOIN_TAILSCALE_NOT_RUNNING,
+                true,
+                vec![],
+            ),
+            (
+                TailscaleFailureKind::SignedOut,
+                words::JOIN_TAILSCALE_SIGNED_OUT,
+                true,
+                vec![],
+            ),
+            (
+                TailscaleFailureKind::WaitingForApproval,
+                words::JOIN_TAILSCALE_WAITING_APPROVAL,
+                true,
+                vec![FailureAction::OpenTailscaleAcls],
+            ),
+            (
+                TailscaleFailureKind::KeyExpired,
+                words::JOIN_TAILSCALE_KEY_EXPIRED,
+                true,
+                vec![],
+            ),
+            (
+                TailscaleFailureKind::Tagged,
+                words::JOIN_TAILSCALE_TAGGED,
+                true,
+                vec![FailureAction::OpenTailscaleAcls],
+            ),
+            (
+                TailscaleFailureKind::Shared,
+                words::JOIN_TAILSCALE_SHARED,
+                false,
+                vec![],
+            ),
+            (
+                TailscaleFailureKind::Refused,
+                words::JOIN_TAILSCALE_REFUSED,
+                true,
+                vec![],
+            ),
+            (
+                TailscaleFailureKind::NotPermitted,
+                words::JOIN_TAILSCALE_NOT_PERMITTED,
+                true,
+                vec![
+                    FailureAction::CopyJsonGrant,
+                    FailureAction::OpenTailscaleAcls,
+                ],
+            ),
+            (
+                TailscaleFailureKind::HostKeyMismatch,
+                words::JOIN_TAILSCALE_HOST_KEY_MISMATCH,
+                true,
+                vec![FailureAction::ClearSavedKey],
+            ),
+            (
+                TailscaleFailureKind::WrongTailnet,
+                words::JOIN_TAILSCALE_WRONG_TAILNET,
+                false,
+                vec![],
+            ),
+            (
+                TailscaleFailureKind::ThisComputer,
+                words::JOIN_TAILSCALE_THIS_COMPUTER,
+                false,
+                vec![],
+            ),
+            (
+                TailscaleFailureKind::Ambiguous,
+                words::JOIN_TAILSCALE_AMBIGUOUS,
+                false,
+                vec![],
+            ),
+            (
+                TailscaleFailureKind::RelayedTimeout,
+                words::JOIN_TAILSCALE_RELAYED_TIMEOUT,
+                true,
+                vec![],
+            ),
+            (
+                TailscaleFailureKind::PortBlocked,
+                words::JOIN_TAILSCALE_PORT_BLOCKED,
+                true,
+                vec![FailureAction::OpenTailscaleAcls],
+            ),
+            (
+                TailscaleFailureKind::NotFound,
+                words::JOIN_UNREACHABLE,
+                true,
+                vec![],
+            ),
+            (
+                TailscaleFailureKind::OtherVersion,
+                words::JOIN_FAILED,
+                true,
+                vec![],
+            ),
+            (
+                TailscaleFailureKind::Unauthorized,
+                words::JOIN_NOT_ALLOWED,
+                true,
+                vec![
+                    FailureAction::CopyJsonGrant,
+                    FailureAction::OpenTailscaleAcls,
+                ],
+            ),
+            (
+                TailscaleFailureKind::Unavailable,
+                words::JOIN_UNREACHABLE,
+                true,
+                vec![],
+            ),
+        ];
+        for (kind, sentence, can_retry, actions) in cases {
+            let detail = JoinFailureDetail {
+                kind: JoinFailure::Other,
+                tailscale: Some(kind),
+            };
+            assert_eq!(
+                failure(&End::Failed(detail)),
+                ConnectState::failed_with_actions(sentence, can_retry, actions),
+                "{kind:?}"
+            );
         }
     }
 }

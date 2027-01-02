@@ -381,6 +381,7 @@ struct Session {
     replay: ReplayWindow,
     /// Version 2, until an address is chosen: the cap the answer gave. Then the chosen address's size.
     datagram_size: usize,
+    negotiated_datagram_size: usize,
     /// Where the attempt's socket is connected. Version 2: none until an address is chosen.
     target: Option<SocketAddr>,
     /// Version 2: the local address the attempt's socket must report, also when it is opened again.
@@ -865,6 +866,7 @@ impl ViewerEngine {
             keys,
             replay: ReplayWindow::default(),
             datagram_size,
+            negotiated_datagram_size: datagram_size,
             target: target.map(|target| SocketAddr::new(target, answer.udp_port)),
             local: None,
             bound: None,
@@ -1320,7 +1322,7 @@ impl ViewerEngine {
     }
 
     /// §5.16 for the viewer's sends.
-    pub fn on_send_report(&mut self, now: i64, report: SendReport) {
+    pub fn on_send_report(&mut self, now: i64, report: SendReport, bytes: usize) {
         if self.state.is_terminal() {
             return;
         }
@@ -1334,7 +1336,13 @@ impl ViewerEngine {
             .flatten()
             .any(|class| *class == SendErrorClass::Unreachable);
         match report.final_error() {
-            Some(SendErrorClass::TooLarge) => return self.fail(now, Reason::PathMtu, true),
+            Some(SendErrorClass::TooLarge) => {
+                if self.maybe_step_down_on_too_large(now, bytes) {
+                    self.failing_since = None;
+                    return;
+                }
+                return self.fail(now, Reason::PathMtu, true);
+            }
             Some(SendErrorClass::Other) => return self.fail(now, Reason::SocketError, true),
             Some(SendErrorClass::AddressGone) => {
                 self.failing_since.get_or_insert(now);
@@ -1357,6 +1365,29 @@ impl ViewerEngine {
         } else if report.delivered {
             self.unreachable_since = None;
         }
+    }
+
+    fn maybe_step_down_on_too_large(&mut self, now: i64, bytes: usize) -> bool {
+        if !matches!(self.state, State::Active | State::Presenting)
+            || bytes <= usize::from(DATAGRAM_TAILSCALE_MIN)
+        {
+            return false;
+        }
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        if bytes > session.datagram_size {
+            return true;
+        }
+        let Some(next) = next_datagram_rung(session.datagram_size) else {
+            return false;
+        };
+        session.datagram_size = next;
+        if let Some(reassembly) = self.reassembly.as_mut() {
+            reassembly.set_shard_size(next - OVERHEAD - SHARD_HEADER_LEN);
+        }
+        self.send_ping(now, false);
+        true
     }
 
     // ---- receiving ------------------------------------------------------------------------------------------------
@@ -1433,12 +1464,13 @@ impl ViewerEngine {
             takes_mic: false,
             compact_ping: self.compact_ping,
             unpadded_video: self.unpadded_shards,
+            allow_stepped_mtu: self.state >= State::Active,
         };
         let opened = open_packet_with(
             bytes,
             Direction::HostToViewer,
             viewer_conn_id,
-            session.datagram_size,
+            session.negotiated_datagram_size,
             &session.keys.receive,
             &mut session.replay,
             options,
@@ -1550,12 +1582,18 @@ impl ViewerEngine {
             return;
         }
         self.last_host_at = arrival;
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|session| length >= session.datagram_size)
-        {
-            self.last_fullsize_at = arrival;
+        if let Some(session) = self.session.as_mut() {
+            if length < session.datagram_size
+                && is_stepped_datagram_rung(length, session.negotiated_datagram_size)
+            {
+                session.datagram_size = length;
+                if let Some(reassembly) = self.reassembly.as_mut() {
+                    reassembly.set_shard_size(length - OVERHEAD - SHARD_HEADER_LEN);
+                }
+            }
+            if length >= session.datagram_size {
+                self.last_fullsize_at = arrival;
+            }
         }
         if self.compact_ping && length == COMPACT_PING_LEN {
             self.handshake.compact_pong_seen = true;
@@ -1631,6 +1669,63 @@ impl ViewerEngine {
         self.maybe_present(now);
     }
 
+    fn decode_video_shard(&self, body: &[u8]) -> Option<(ShardHeader, usize)> {
+        let session = self.session.as_ref()?;
+        let current = session.datagram_size;
+        let current_shard = current - OVERHEAD - SHARD_HEADER_LEN;
+        if let Some(header) = ShardHeader::decode_with_options(
+            body,
+            current_shard,
+            MAX_BLOB,
+            self.adaptive_fec,
+            self.unpadded_shards,
+        ) {
+            return Some((header, current));
+        }
+        for &rung in &DATAGRAM_MTU_RUNGS {
+            let datagram = usize::from(rung);
+            if datagram == current || datagram > session.negotiated_datagram_size {
+                continue;
+            }
+            let shard_size = datagram - OVERHEAD - SHARD_HEADER_LEN;
+            if let Some(header) = ShardHeader::decode_with_options(
+                body,
+                shard_size,
+                MAX_BLOB,
+                self.adaptive_fec,
+                self.unpadded_shards,
+            ) {
+                return Some((header, datagram));
+            }
+        }
+        if session.negotiated_datagram_size != current {
+            let shard_size = session.negotiated_datagram_size - OVERHEAD - SHARD_HEADER_LEN;
+            if let Some(header) = ShardHeader::decode_with_options(
+                body,
+                shard_size,
+                MAX_BLOB,
+                self.adaptive_fec,
+                self.unpadded_shards,
+            ) {
+                return Some((header, session.negotiated_datagram_size));
+            }
+        }
+        None
+    }
+
+    fn adopt_video_datagram_size(&mut self, datagram_size: usize) {
+        if let Some(session) = self.session.as_mut() {
+            if datagram_size < session.datagram_size
+                && is_stepped_datagram_rung(datagram_size, session.negotiated_datagram_size)
+            {
+                session.datagram_size = datagram_size;
+                if let Some(reassembly) = self.reassembly.as_mut() {
+                    reassembly.set_shard_size(datagram_size - OVERHEAD - SHARD_HEADER_LEN);
+                }
+            }
+        }
+    }
+
     fn on_video(
         &mut self,
         now: i64,
@@ -1640,18 +1735,13 @@ impl ViewerEngine {
         async_fec: bool,
     ) -> Option<Option<PendingFec>> {
         self.last_host_at = arrival;
+        let (header, datagram_size) = self.decode_video_shard(body)?;
+        self.adopt_video_datagram_size(datagram_size);
         let session = self.session.as_ref()?;
         if length >= session.datagram_size {
             self.last_fullsize_at = arrival;
         }
-        let shard_size = session.datagram_size - OVERHEAD - SHARD_HEADER_LEN;
-        let header = ShardHeader::decode_with_options(
-            body,
-            shard_size,
-            MAX_BLOB,
-            self.adaptive_fec,
-            self.unpadded_shards,
-        )?;
+        let shard_size = datagram_size - OVERHEAD - SHARD_HEADER_LEN;
         #[cfg(test)]
         if self.drops(&header) {
             return Some(None);
@@ -1668,11 +1758,23 @@ impl ViewerEngine {
         reassembly.set_rtt_var(rtt_var);
         let pending = if async_fec {
             reassembly
-                .on_shard_async(arrival, header, &body[SHARD_HEADER_LEN..], &mut output)
+                .on_shard_async_sized(
+                    arrival,
+                    header,
+                    &body[SHARD_HEADER_LEN..],
+                    shard_size,
+                    &mut output,
+                )
                 .ok()?
         } else {
             reassembly
-                .on_shard(arrival, header, &body[SHARD_HEADER_LEN..], &mut output)
+                .on_shard_sized(
+                    arrival,
+                    header,
+                    &body[SHARD_HEADER_LEN..],
+                    shard_size,
+                    &mut output,
+                )
                 .ok()?;
             None
         };
@@ -1690,18 +1792,13 @@ impl ViewerEngine {
         async_fec: bool,
     ) -> Option<Option<PendingFec>> {
         self.last_host_at = arrival;
+        let (header, datagram_size) = self.decode_video_shard(body)?;
+        self.adopt_video_datagram_size(datagram_size);
         let session = self.session.as_ref()?;
         if length >= session.datagram_size {
             self.last_fullsize_at = arrival;
         }
-        let shard_size = session.datagram_size - OVERHEAD - SHARD_HEADER_LEN;
-        let header = ShardHeader::decode_with_options(
-            body,
-            shard_size,
-            MAX_BLOB,
-            self.adaptive_fec,
-            self.unpadded_shards,
-        )?;
+        let shard_size = datagram_size - OVERHEAD - SHARD_HEADER_LEN;
         #[cfg(test)]
         if self.drops(&header) {
             return Some(None);
@@ -1709,9 +1806,21 @@ impl ViewerEngine {
         let mut output = Output::default();
         let reassembly = self.reassembly.as_mut()?;
         let pending = if async_fec {
-            reassembly.on_retx_shard_async(arrival, header, &body[SHARD_HEADER_LEN..], &mut output)
+            reassembly.on_retx_shard_async_sized(
+                arrival,
+                header,
+                &body[SHARD_HEADER_LEN..],
+                shard_size,
+                &mut output,
+            )
         } else {
-            reassembly.on_retx_shard(arrival, header, &body[SHARD_HEADER_LEN..], &mut output);
+            reassembly.on_retx_shard_sized(
+                arrival,
+                header,
+                &body[SHARD_HEADER_LEN..],
+                shard_size,
+                &mut output,
+            );
             None
         };
         self.apply(now, output);

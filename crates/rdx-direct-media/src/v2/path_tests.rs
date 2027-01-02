@@ -1063,3 +1063,273 @@ fn world_presenting_on_wired() -> World {
     assert_eq!(world.viewer.selected_path(), Some(PathClass::Wired));
     world
 }
+
+#[test]
+fn dm_offer_and_answer_remain_strictly_1400_and_1200_only() {
+    let entries = [entry(PathClass::Tailscale, tailnet())];
+    let mut w = world(&entries);
+    for invalid in [
+        DATAGRAM_TAILSCALE_STEP_1,
+        DATAGRAM_TAILSCALE_MIN,
+        1150,
+        1500,
+    ] {
+        assert_eq!(
+            w.viewer.offer_standalone(w.now, BINDING, invalid),
+            Err(ApiError::InvalidArgument),
+            "viewer offer cap {invalid}"
+        );
+    }
+
+    let offer = w
+        .viewer
+        .offer_standalone(w.now, BINDING, DATAGRAM_DEFAULT)
+        .expect("1200 offer");
+    let mut tampered_offer = offer;
+    tampered_offer[50..52].copy_from_slice(&DATAGRAM_TAILSCALE_STEP_1.to_be_bytes());
+    let interfaces = crate::sim::world::FakeInterfaces(vec![tailnet()]);
+    let _ = w.host.control(w.now, &tampered_offer, &interfaces);
+    let mut refused = None;
+    while let Some(item) = w.host.pop() {
+        if let crate::host::engine::Queued::Action(crate::host::HostAction::SendControl(bytes)) =
+            item
+        {
+            if bytes.get(5) == Some(&KIND_DM_ANSWER) {
+                refused = Some(bytes);
+            }
+        }
+    }
+    let answer_bytes = refused.expect("refused answer");
+    assert_eq!(
+        answer_bytes[7],
+        crate::control::AnswerStatus::InvalidOffer as u8
+    );
+
+    let mut w2 = world(&entries);
+    let offer2 = w2
+        .viewer
+        .offer_standalone(w2.now, BINDING, DATAGRAM_DEFAULT)
+        .expect("1200 offer");
+    let mut answer = crate::control::DmAnswer {
+        offer_id: u32::from_be_bytes(offer2[8..12].try_into().expect("offer_id")),
+        status: crate::control::AnswerStatus::Accepted,
+        host_conn_id: 7,
+        public_key: [3u8; 32],
+        udp_port: PUBLIC_PORT,
+        datagram_size: DATAGRAM_TAILSCALE_STEP_1,
+        input_accepted: false,
+        codec: crate::VideoCodec::H264.id(),
+    }
+    .encode();
+    answer[6] = crate::v2::DM_VERSION_2;
+    w2.viewer.control(w2.now, &answer).expect("control");
+    assert_eq!(w2.state(), State::Failed);
+    assert_eq!(w2.viewer.reason, Reason::InvalidAnswer);
+}
+
+#[test]
+fn tailscale_emsgsize_steps_down_1200_to_1100_and_1024_without_killing_session() {
+    for (mtu_cap, expected_datagram, expected_steps, use_v2_opts) in [
+        (1120usize, u32::from(DATAGRAM_TAILSCALE_STEP_1), 1u64, false),
+        (1060usize, u32::from(DATAGRAM_TAILSCALE_MIN), 2u64, false),
+        (1060usize, u32::from(DATAGRAM_TAILSCALE_MIN), 2u64, true),
+    ] {
+        let entries = [entry(PathClass::Tailscale, tailnet())];
+        let mut w = world(&entries);
+        if use_v2_opts {
+            w.host.enable_compact_ping();
+            w.host.enable_unpadded_shards();
+            w.host.enable_adaptive_fec();
+            w.viewer.enable_compact_ping();
+            w.viewer.enable_unpadded_shards();
+            w.viewer.enable_adaptive_fec();
+        }
+        w.offer_standalone(BINDING, DATAGRAM_LAN);
+        presents(&mut w);
+        assert_eq!(w.viewer.selected_path(), Some(PathClass::Tailscale));
+        assert_eq!(
+            w.host.stats(w.now).datagram_size,
+            u32::from(DATAGRAM_DEFAULT)
+        );
+        assert_eq!(w.viewer.datagram_size(), u32::from(DATAGRAM_DEFAULT));
+
+        let delivered_before = w.delivered.len();
+        w.send_errors = Some(Box::new(move |_, side, length| {
+            (side == Side::Host && length > mtu_cap).then_some(SendErrorClass::TooLarge)
+        }));
+        w.run_for(2 * SECOND);
+
+        assert_eq!(
+            w.state(),
+            State::Presenting,
+            "mtu={mtu_cap} opts={use_v2_opts}: reason={:?}",
+            w.viewer.reason
+        );
+        let stats = w.host.stats(w.now);
+        assert_eq!(stats.datagram_size, expected_datagram, "mtu={mtu_cap}");
+        assert_eq!(stats.mtu_step_downs, expected_steps, "mtu={mtu_cap}");
+        assert_eq!(w.viewer.datagram_size(), expected_datagram, "mtu={mtu_cap}");
+        assert!(
+            w.delivered.len() > delivered_before + 30,
+            "mtu={mtu_cap}: delivered={} before={delivered_before}",
+            w.delivered.len()
+        );
+    }
+}
+
+#[test]
+fn tailscale_emsgsize_below_1024_still_fails_with_path_mtu() {
+    let entries = [entry(PathClass::Tailscale, tailnet())];
+    let mut w = world(&entries);
+    w.offer_standalone(BINDING, DATAGRAM_LAN);
+    presents(&mut w);
+    w.send_errors = Some(Box::new(|_, side, length| {
+        (side == Side::Host && length > 1000).then_some(SendErrorClass::TooLarge)
+    }));
+    w.run_for(SECOND);
+    let stats = w.host.stats(w.now);
+    assert_eq!(stats.datagram_size, u32::from(DATAGRAM_TAILSCALE_MIN));
+    assert_eq!(stats.mtu_step_downs, 2);
+    assert_eq!(stats.last_reason, Reason::PathMtu.code());
+}
+
+#[test]
+fn viewer_emsgsize_steps_down_and_converges_host_or_fails_below_1024() {
+    let entries = [entry(PathClass::Tailscale, tailnet())];
+    let mut w = world(&entries);
+    w.offer_standalone(BINDING, DATAGRAM_LAN);
+    presents(&mut w);
+    let delivered_before = w.delivered.len();
+    w.send_errors = Some(Box::new(|_, side, length| {
+        (side == Side::Viewer && length > 1120).then_some(SendErrorClass::TooLarge)
+    }));
+    w.run_for(2 * SECOND);
+    assert_eq!(w.state(), State::Presenting, "reason={:?}", w.viewer.reason);
+    assert_eq!(
+        w.viewer.datagram_size(),
+        u32::from(DATAGRAM_TAILSCALE_STEP_1)
+    );
+    assert_eq!(
+        w.host.stats(w.now).datagram_size,
+        u32::from(DATAGRAM_TAILSCALE_STEP_1)
+    );
+    assert!(w.delivered.len() > delivered_before + 30);
+
+    let mut w_fail = world(&entries);
+    w_fail.offer_standalone(BINDING, DATAGRAM_LAN);
+    presents(&mut w_fail);
+    w_fail.send_errors = Some(Box::new(|_, side, length| {
+        (side == Side::Viewer && length > 1000).then_some(SendErrorClass::TooLarge)
+    }));
+    w_fail.run_for(SECOND);
+    assert_eq!(w_fail.state(), State::Failed);
+    assert_eq!(w_fail.viewer.reason, Reason::PathMtu);
+}
+
+#[test]
+fn tailscale_silent_large_datagram_blackhole_steps_down_and_recovers() {
+    for (ceiling, expected_datagram, expected_steps) in [
+        (1120usize, u32::from(DATAGRAM_TAILSCALE_STEP_1), 1u64),
+        (1060usize, u32::from(DATAGRAM_TAILSCALE_MIN), 2u64),
+    ] {
+        let entries = [entry(PathClass::Tailscale, tailnet())];
+        let mut w = world(&entries);
+        w.host.enable_compact_ping();
+        w.viewer.enable_compact_ping();
+        w.offer_standalone(BINDING, DATAGRAM_LAN);
+        presents(&mut w);
+        w.run_for(300 * MS);
+        let delivered_before = w.delivered.len();
+        w.h2v.impairment.ceiling = Some(ceiling);
+        w.run_for(3 * SECOND);
+
+        assert_eq!(
+            w.state(),
+            State::Presenting,
+            "ceiling={ceiling}: reason={:?}",
+            w.viewer.reason
+        );
+        let stats = w.host.stats(w.now);
+        assert_eq!(stats.datagram_size, expected_datagram, "ceiling={ceiling}");
+        assert_eq!(stats.mtu_step_downs, expected_steps, "ceiling={ceiling}");
+        assert_eq!(
+            w.viewer.datagram_size(),
+            expected_datagram,
+            "ceiling={ceiling}"
+        );
+        assert!(
+            w.delivered.len() > delivered_before + 30,
+            "ceiling={ceiling}: delivered={} before={delivered_before}",
+            w.delivered.len()
+        );
+    }
+}
+
+#[test]
+fn host_observed_tailscale_derp_engages_relayed_profile_for_pinned_viewer_without_reports() {
+    let entries = [entry(PathClass::Tailscale, tailnet())];
+    let mut w = world(&entries);
+    w.host.enable_quality(w.now);
+    w.host.set_capture(
+        w.now,
+        crate::host::Capture {
+            native_width: 2560,
+            native_height: 1600,
+            fit_width: 2560,
+            fit_height: 1600,
+            width: 2560,
+            height: 1600,
+            rate_hz: 120,
+        },
+    );
+    w.host.set_quality(
+        w.now,
+        rdx_input::quality::Request {
+            manual: false,
+            network_expensive: false,
+            network_constrained: false,
+            sound_may_reduce: false,
+            serial: 1,
+            scale_permille: 1000,
+            priority: 2,
+            max_fps: 0,
+            max_bitrate_kbps: 0,
+            report: None,
+        },
+    );
+    w.host
+        .set_host_tailscale_route(w.now, Some(crate::host::TailscaleRoute::Relayed));
+    w.offer_standalone(BINDING, DATAGRAM_LAN);
+    presents(&mut w);
+    w.run_for(2 * SECOND);
+
+    let last_quality_state = |w: &World| {
+        w.actions
+            .iter()
+            .rev()
+            .find_map(|(_, action)| match action {
+                crate::host::HostAction::QualityState(state) => Some(*state),
+                _ => None,
+            })
+            .expect("quality state")
+    };
+
+    let relayed_state = last_quality_state(&w);
+    assert_eq!(
+        relayed_state.condition,
+        rdx_input::quality::Condition::Relayed
+    );
+    assert!(relayed_state.ceiling_kbps <= QUALITY_RELAYED_CEILING / 1000);
+    assert!(relayed_state.fps_cap <= QUALITY_RELAYED_FPS);
+
+    w.host
+        .set_host_tailscale_route(w.now, Some(crate::host::TailscaleRoute::PeerRelay));
+    w.run_for(2 * SECOND);
+    let peer_relay_state = last_quality_state(&w);
+    assert_ne!(
+        peer_relay_state.condition,
+        rdx_input::quality::Condition::Relayed
+    );
+    assert!(peer_relay_state.ceiling_kbps > QUALITY_RELAYED_CEILING / 1000);
+    assert_eq!(peer_relay_state.fps_cap, 120);
+}

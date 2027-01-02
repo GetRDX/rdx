@@ -757,6 +757,17 @@ impl Shared {
         self: &Arc<Self>,
         features: &rdx_session::Features,
     ) -> Option<Arc<dyn rdx_direct_media::host::HostInputSink>> {
+        self.settle_direct_features_with_policy(
+            features,
+            rdx_host::tailscale_policy::SessionPolicy::unrestricted(),
+        )
+    }
+
+    pub(crate) fn settle_direct_features_with_policy(
+        self: &Arc<Self>,
+        features: &rdx_session::Features,
+        policy: rdx_host::tailscale_policy::SessionPolicy,
+    ) -> Option<Arc<dyn rdx_direct_media::host::HostInputSink>> {
         let mut viewport = self.viewport();
         viewport.negotiated = features.contains(rdx_session::FEATURE_VIEWPORT);
         viewport.quality = features.contains(rdx_session::FEATURE_QUALITY);
@@ -765,8 +776,10 @@ impl Shared {
         self.follows_displays
             .store(follows_displays, Ordering::Release);
         self.settle_app_window(features.contains(rdx_session::FEATURE_APP_WINDOW));
-        self.settle_stills(features.contains(rdx_session::FEATURE_STILLS));
-        if !features.contains(rdx_session::FEATURE_INPUT) {
+        self.settle_stills(
+            policy.should_enable_stills(features.contains(rdx_session::FEATURE_STILLS)),
+        );
+        if !features.contains(rdx_session::FEATURE_INPUT) || !policy.allows_input() {
             self.close_input();
         }
         (!self.input_closed.load(Ordering::Acquire)).then(|| {
@@ -1507,7 +1520,8 @@ fn start_direct_session(
         return None;
     }
     let binding = session.direct_binding()?;
-    let input = shared.settle_direct_features(session.features());
+    let policy = rdx_host::tailscale_policy::SessionPolicy::for_session(session);
+    let input = shared.settle_direct_features_with_policy(session.features(), policy);
     shared.latency().direct_started_us = Some(rdx_direct_media::now_us());
     let fault = development_fault();
     DirectSession::start_standalone(
@@ -1527,15 +1541,18 @@ fn start_direct_session(
 /// host's.
 #[cfg(feature = "public-session")]
 fn captures_audio(session: &Session, sound: SoundSession) -> Option<SoundSession> {
-    let has_sound = session.features().contains(rdx_session::FEATURE_AUDIO);
+    let policy = rdx_host::tailscale_policy::SessionPolicy::for_session(session);
+    let has_sound =
+        policy.should_enable_audio(session.features().contains(rdx_session::FEATURE_AUDIO));
     (cfg!(feature = "direct-audio") && has_sound).then_some(sound)
 }
 
 /// Whether `session` settled `microphone` so its host setting session stays tracked.
 #[cfg(feature = "public-session")]
 fn takes_mic(session: &Session, mic: MicSession) -> Option<MicSession> {
+    let policy = rdx_host::tailscale_policy::SessionPolicy::for_session(session);
     if cfg!(feature = "direct-audio")
-        && session.features().contains(rdx_session::FEATURE_MICROPHONE)
+        && policy.should_enable_mic(session.features().contains(rdx_session::FEATURE_MICROPHONE))
     {
         Some(mic)
     } else {

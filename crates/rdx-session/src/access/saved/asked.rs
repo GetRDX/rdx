@@ -377,7 +377,7 @@ fn list(devices: &mut Vec<Asked>, peer: PeerView, reason: Refusal, today: u64) {
 mod tests {
     use super::*;
     use crate::{
-        access::{Capability, DeviceOs},
+        access::{Capability, DeviceOs, PeerStanding},
         lan::sibling::PrivateTestDirectory,
     };
     use serde_json::json;
@@ -393,6 +393,7 @@ mod tests {
                 .map(|address| address.parse().unwrap())
                 .to_vec(),
             capability: Capability::Absent,
+            standing: PeerStanding::SameOwnerUntagged,
             os: Some(DeviceOs::Ios),
         }
     }
@@ -469,6 +470,7 @@ mod tests {
                 name: peer_name::shape(&"\u{1d4b3}".repeat(peer_name::MAX_CHARS)),
                 addresses: vec!["2001:db8:1111:2222:3333:4444:5555:6666".parse().unwrap(); 2],
                 capability: Capability::Absent,
+                standing: PeerStanding::SameOwnerUntagged,
                 os: Some(DeviceOs::Android),
             };
             let change = Change::Refused(peer, Refusal::GrantNotUnderstood);

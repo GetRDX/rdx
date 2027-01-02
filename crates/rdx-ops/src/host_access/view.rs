@@ -11,7 +11,8 @@ use crate::discovery::{
     tailnet::{self, OwnDevice},
     Unread,
 };
-use rdx_session::access::{self, Asked, Capability, HostLookup};
+use rdx_session::access::{self, Asked, Capability, GrantedPolicy, HostLookup};
+use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const UNNAMED: &str = "(unnamed)";
@@ -19,35 +20,74 @@ const ASKED_UNREADABLE: &str = "The devices that tried to reach this host could 
 pub(super) const NO_DEVICES: &str = "No other device of yours is in Tailscale.";
 const SNIPPET_HINT: &str = "rdx host access snippet <device> prints the lines that grant that device in the Tailscale admin console.";
 
-/// What the local Tailscale says a device holds toward this computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grant {
     Granted,
+    Structured(GrantedPolicy),
     NotGranted,
-    /// Granted with a value this build cannot read, which lets the device in nowhere.
     NotUnderstood,
-    /// Tailscale gave no answer about the device, or not one that shows it as the owner's.
     Unknown,
 }
 
 impl Grant {
     pub(super) fn of(capability: Option<Capability>) -> Self {
         match capability {
-            Some(Capability::Full) => Self::Granted,
+            Some(Capability::LegacyFull) => Self::Granted,
+            Some(Capability::Structured(policy)) => Self::Structured(policy),
             Some(Capability::Absent) => Self::NotGranted,
             Some(Capability::NotUnderstood) => Self::NotUnderstood,
             None => Self::Unknown,
         }
     }
 
-    pub fn words(self) -> &'static str {
+    pub fn is_granted(self) -> bool {
+        matches!(self, Self::Granted | Self::Structured(_))
+    }
+
+    pub fn words(self) -> Cow<'static, str> {
         match self {
-            Self::Granted => "granted",
-            Self::NotGranted => "not granted",
-            Self::NotUnderstood => "grant not understood by this RDX",
-            Self::Unknown => "unknown",
+            Self::Granted => Cow::Borrowed("granted"),
+            Self::Structured(policy) => Cow::Owned(structured_words(policy)),
+            Self::NotGranted => Cow::Borrowed("not granted"),
+            Self::NotUnderstood => Cow::Borrowed("grant not understood by this RDX"),
+            Self::Unknown => Cow::Borrowed("unknown"),
         }
     }
+}
+
+fn structured_words(policy: GrantedPolicy) -> String {
+    let mut parts: Vec<Cow<'static, str>> = Vec::new();
+    let all_features =
+        policy.allow_clipboard && policy.allow_audio && policy.allow_mic && policy.allow_mcp;
+    if policy.allow_control && all_features {
+        parts.push(Cow::Borrowed("full"));
+    } else if policy.allow_control {
+        parts.push(Cow::Borrowed("control"));
+    } else {
+        parts.push(Cow::Borrowed("view-only"));
+    }
+    if !(policy.allow_control && all_features) {
+        let mut features = Vec::new();
+        if policy.allow_clipboard {
+            features.push("clipboard");
+        }
+        if policy.allow_audio {
+            features.push("audio");
+        }
+        if policy.allow_mic {
+            features.push("mic");
+        }
+        if policy.allow_mcp {
+            features.push("mcp");
+        }
+        if !features.is_empty() {
+            parts.push(Cow::Owned(features.join("+")));
+        }
+    }
+    if policy.delegated {
+        parts.push(Cow::Borrowed("delegated"));
+    }
+    format!("granted ({})", parts.join(", "))
 }
 
 /// One device in the view. The name is cleaned for display.
@@ -230,7 +270,7 @@ fn columns(rows: &[Row]) -> Vec<String> {
     }
     let cells = |row: &Row| {
         let tried = row.tried.map(ago).unwrap_or_default();
-        [row.name.clone(), row.grant.words().to_owned(), tried]
+        [row.name.clone(), row.grant.words().into_owned(), tried]
     };
     let mut table: Vec<[String; 3]> = vec![HEADINGS.map(str::to_owned)];
     table.extend(rows.iter().map(cells));
@@ -323,7 +363,7 @@ mod tests {
         ];
         assert_eq!(nodes, listed);
         assert_eq!(devices[4].addresses, asked[2].addresses);
-        let (granted, absent) = (Some(Capability::Full), Some(Capability::Absent));
+        let (granted, absent) = (Some(Capability::LegacyFull), Some(Capability::Absent));
         let held = [granted, absent, granted, absent, None, None];
         let rows = rows(&devices, &peers, &held, &asked, 10_000);
         let shown: Vec<(&str, Option<&str>, Grant, Option<u64>)> = rows
@@ -342,6 +382,47 @@ mod tests {
                 ("studio (Studio)", Some("node-studio"), Grant::Granted, None),
             ]
         );
+    }
+
+    #[test]
+    fn structured_grants_format_mode_features_and_delegated() {
+        let view_only = GrantedPolicy {
+            allow_view: true,
+            ..GrantedPolicy::empty()
+        };
+        let view_audio_delegated = GrantedPolicy {
+            allow_view: true,
+            allow_audio: true,
+            delegated: true,
+            ..GrantedPolicy::empty()
+        };
+        let full_delegated = GrantedPolicy {
+            delegated: true,
+            ..GrantedPolicy::legacy_owner_full()
+        };
+        let control_clip = GrantedPolicy {
+            allow_view: true,
+            allow_control: true,
+            allow_clipboard: true,
+            ..GrantedPolicy::empty()
+        };
+        assert_eq!(
+            Grant::of(Some(Capability::Structured(view_only))).words(),
+            "granted (view-only)"
+        );
+        assert_eq!(
+            Grant::of(Some(Capability::Structured(view_audio_delegated))).words(),
+            "granted (view-only, audio, delegated)"
+        );
+        assert_eq!(
+            Grant::of(Some(Capability::Structured(full_delegated))).words(),
+            "granted (full, delegated)"
+        );
+        assert_eq!(
+            Grant::of(Some(Capability::Structured(control_clip))).words(),
+            "granted (control, clipboard)"
+        );
+        assert!(Grant::Structured(view_only).is_granted());
     }
 
     /// The app is sent each device's own name, never the command's placeholder for none: a
