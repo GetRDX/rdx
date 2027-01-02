@@ -2900,6 +2900,9 @@ pub(crate) mod tests {
             stills: None,
             origin: Instant::now(),
             idle_since: None,
+            policy: rdx_host::tailscale_policy::SessionPolicy::for_session(session),
+            host_tailscale_route: None,
+            tailscale_path_checked_at: None,
         }
     }
 

@@ -753,6 +753,7 @@ impl Shared {
     /// Takes what admission settled for a session without a WebRTC peer: viewport requests,
     /// the cursor relay and the input lane. A session that shares the desktop for viewing
     /// only has no input lane or lease.
+    #[cfg(test)]
     pub(crate) fn settle_direct_features(
         self: &Arc<Self>,
         features: &rdx_session::Features,
