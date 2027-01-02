@@ -105,7 +105,9 @@ pub fn verify_server_header(
     ) else {
         return false;
     };
-    if path != expected.path || lifetime != expected.lifetime || nonce != expected.nonce {
+    let path_matches =
+        path == expected.path || canonical(path).is_ok_and(|resolved| resolved == expected.path);
+    if !path_matches || lifetime != expected.lifetime || nonce != expected.nonce {
         return false;
     }
     if !is_pid(pid) {
@@ -361,4 +363,64 @@ fn generation(metadata: &Metadata) -> Result<String, HelperError> {
         .or_else(change)
         .map(|nanos| nanos.to_string())
         .ok_or_else(|| unsafe_socket("The tmux socket creation generation is invalid"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+
+    use super::*;
+
+    #[test]
+    fn verify_server_header_accepts_symlinked_parent_alias_and_rejects_other_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "rdx-term-sock-test-{}-{}",
+            std::process::id(),
+            random_identifier().unwrap()
+        ));
+        let real_dir = base.join("real");
+        let alias_dir = base.join("alias");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &alias_dir).unwrap();
+        let real_socket = real_dir.join("default");
+        let _listener = UnixListener::bind(&real_socket).unwrap();
+        let canonical_socket = fs::canonicalize(&real_socket).unwrap();
+        let alias_socket = alias_dir.join("default");
+
+        let identity = ServerIdentity {
+            path: canonical_socket.to_str().unwrap().to_owned(),
+            device: 1,
+            inode: 2,
+            generation: "3".to_owned(),
+            lifetime: "A".repeat(43),
+            nonce: "B".repeat(43),
+        };
+
+        let alias_line = format!(
+            "{SERVER_HEADER_PREFIX}{}\t4242\t{}\t{}",
+            alias_socket.display(),
+            identity.lifetime,
+            identity.nonce
+        );
+        assert!(verify_server_header(
+            alias_line.as_bytes(),
+            &identity,
+            Some("4242")
+        ));
+
+        let wrong_line = format!(
+            "{SERVER_HEADER_PREFIX}{}/other\t4242\t{}\t{}",
+            real_dir.display(),
+            identity.lifetime,
+            identity.nonce
+        );
+        assert!(!verify_server_header(
+            wrong_line.as_bytes(),
+            &identity,
+            Some("4242")
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

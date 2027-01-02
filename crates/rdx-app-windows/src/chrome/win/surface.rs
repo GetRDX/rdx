@@ -208,18 +208,6 @@ impl PartVisual {
     }
 }
 
-pub(super) fn draw(
-    renderer: &Renderer,
-    host: &Host,
-    control: ControlId,
-    dxgi: &IDXGISurface,
-    offset: POINT,
-    origin: (i32, i32),
-) -> Result<()> {
-    let (scale, ops) = host.view(|kit| (kit.scale(), kit.draw_subtree(control)));
-    draw_ops(renderer, scale, &ops, dxgi, offset, origin)
-}
-
 fn draw_ops(
     renderer: &Renderer,
     scale: rdx_app_windows::kit::Scale,
