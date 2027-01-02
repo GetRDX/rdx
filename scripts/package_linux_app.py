@@ -190,7 +190,7 @@ def app_pin(manifest, arch, tree, archive, base_url, component="app", channel="d
         base_url and re.fullmatch(r"https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/releases", base_url)
     )
     archive_url = (
-        f"{base_url}/download/v{manifest['version']}/archive-{digest}.tar.gz"
+        f"{base_url}/download/v{manifest['version']}/update-component-{digest}.tar.gz"
         if is_github_releases
         else f"{base_url}/components/archive-{digest}.tar.gz"
         if base_url

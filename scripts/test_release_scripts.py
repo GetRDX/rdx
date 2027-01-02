@@ -42,7 +42,7 @@ class ReleaseCommonTests(unittest.TestCase):
         sha = "a" * 64
         self.assertEqual(
             common.component_archive_url("https://github.com/GetRDX/rdx/releases", "0.3.0", sha),
-            f"https://github.com/GetRDX/rdx/releases/download/v0.3.0/archive-{sha}.tar.gz",
+            f"https://github.com/GetRDX/rdx/releases/download/v0.3.0/update-component-{sha}.tar.gz",
         )
         self.assertEqual(
             common.component_archive_url("https://dl.example.com", "0.3.0", sha),
@@ -148,7 +148,7 @@ class ReleaseCommonTests(unittest.TestCase):
         self.assertEqual(gh_catalog["schema_version"], 2)
         self.assertEqual(
             gh_catalog["url"],
-            f"https://github.com/GetRDX/rdx/releases/download/v0.3.0/archive-{sha}.tar.gz",
+            f"https://github.com/GetRDX/rdx/releases/download/v0.3.0/update-component-{sha}.tar.gz",
         )
         self.assertEqual(gh_catalog["startup_sha256"], "f" * 64)
 
@@ -231,7 +231,7 @@ class PublishGithubTests(unittest.TestCase):
                 f"download/v{version}/RDX-App-linux-x64.tar.gz",
             )
             self.assertEqual(len(plan["component_uploads"]), 4)
-            self.assertTrue(all(name.startswith("archive-") for name in plan["component_uploads"]))
+            self.assertTrue(all(name.startswith("update-component-") for name in plan["component_uploads"]))
 
             (root / "release-linux-x64" / "rdx-linux-x64.tar.gz").write_bytes(b"tampered")
             with self.assertRaises(common.ReleaseError):
@@ -262,6 +262,8 @@ class PublishGithubTests(unittest.TestCase):
 
             def fake_api(*, method, path, token, payload=None, attempts=4):
                 events.append((method, path, payload))
+                if method == "POST" and path.endswith("/releases/generate-notes"):
+                    return {"body": "## What's Changed\n* Example change"}
                 if method == "GET" and path.endswith("/releases?per_page=100&page=1"):
                     return list(existing_releases)
                 if method == "POST" and path.endswith("/releases"):
@@ -294,11 +296,20 @@ class PublishGithubTests(unittest.TestCase):
                     api_request=fake_api,
                     asset_uploader=fake_uploader,
                 )
-                self.assertEqual(events[0], ("GET", "/repos/GetRDX/rdx/releases?per_page=100&page=1", None))
-                self.assertEqual(events[1][0], "POST")
-                self.assertTrue(events[1][2]["draft"])
-                self.assertEqual(events[1][2]["tag_name"], tag)
+                self.assertEqual(events[0][0], "POST")
+                self.assertTrue(events[0][1].endswith("/releases/generate-notes"))
+                self.assertEqual(events[1], ("GET", "/repos/GetRDX/rdx/releases?per_page=100&page=1", None))
+                self.assertEqual(events[2][0], "POST")
+                self.assertTrue(events[2][2]["draft"])
+                self.assertEqual(events[2][2]["tag_name"], tag)
+                self.assertIn("## Downloads", events[2][2]["body"])
+                self.assertIn("RDX-macos-arm64.zip", events[2][2]["body"])
+                self.assertIn("RDX-App-windows-x64.zip", events[2][2]["body"])
+                self.assertIn("RDX-App-linux-x64.tar.gz", events[2][2]["body"])
+                self.assertIn("update-component-*.tar.gz", events[2][2]["body"])
+                self.assertIn("## What's Changed", events[2][2]["body"])
                 uploaded_names = [e[2] for e in events if e[0] == "UPLOAD"]
+                self.assertTrue(any(name.startswith("update-component-") for name in uploaded_names))
                 self.assertIn("manifest.json", uploaded_names)
                 self.assertIn("manifest.json.sig", uploaded_names)
                 self.assertIn("latest.json", uploaded_names)
@@ -335,7 +346,8 @@ class PublishGithubTests(unittest.TestCase):
                         api_request=fake_api,
                         asset_uploader=fake_uploader,
                     )
-                self.assertFalse(any(e[0] in ("POST", "UPLOAD", "PATCH") for e in events))
+                self.assertFalse(any(e[0] in ("UPLOAD", "PATCH") for e in events))
+                self.assertFalse(any(e[0] == "POST" and e[1].endswith("/releases") for e in events))
 
                 events.clear()
                 existing_releases.clear()

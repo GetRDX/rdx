@@ -287,7 +287,7 @@ test("with a base URL the pin names where its archive is published, by the archi
     assert.deepEqual(JSON.parse(await readFile(join(scratch, "app", "app-catalog.json"), "utf8")).artifacts[0], pin);
     const { pin: ghPin } = await packageApp({ app: source, withInterface, channel: "release", out: join(scratch, "gh-app"),
       version: "0.3.0", baseUrl: "https://github.com/GetRDX/rdx/releases" });
-    assert.equal(ghPin.url, `https://github.com/GetRDX/rdx/releases/download/v0.3.0/archive-${ghPin.archive_sha256}.tar.gz`);
+    assert.equal(ghPin.url, `https://github.com/GetRDX/rdx/releases/download/v0.3.0/update-component-${ghPin.archive_sha256}.tar.gz`);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
