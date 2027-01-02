@@ -18,7 +18,6 @@ test-support = []
 [dependencies]
 base64 = "0.22"
 getrandom = "0.2"
-libc = "0.2"
 rdx-protocol = { path = "../rdx-protocol" }
 # The sentences of a guest link's reports and refusals (`guest`).
 rdx-words = { path = "../rdx-words" }
@@ -29,6 +28,9 @@ sha2 = "0.10"
 subtle = "2"
 
 zeroize = "=1.9.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Shell"] }

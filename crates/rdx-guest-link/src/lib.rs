@@ -85,8 +85,8 @@ pub use web_host::{
 pub use web_password::{no_password, NoPassword, WebPasswordState, WebPasswords, WebTry};
 pub use wire::DialFault;
 
-#[cfg(feature = "x11")]
+#[cfg(all(feature = "x11", target_os = "linux"))]
 pub mod desktop;
 // The X11 desktop's input lane, which its tests drive against a real controller on any computer.
-#[cfg(any(test, feature = "x11"))]
+#[cfg(any(test, all(feature = "x11", target_os = "linux")))]
 mod input_lane;

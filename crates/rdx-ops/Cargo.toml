@@ -81,7 +81,6 @@ rdx-update-sign = { path = "../rdx-update-sign" }
 tokio = { version = "1", features = ["sync", "test-util"] }
 
 [features]
-default = ["guest-x11"]
 guest-x11 = ["rdx-guest-link/x11"]
 distribution-fixture = []
 agent-mcp = ["rdx-control/agent-mcp"]
