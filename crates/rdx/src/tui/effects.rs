@@ -792,8 +792,17 @@ type LanRead = (Option<bool>, crate::host_lan::Answer);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 type MicCache = rdx_ops::doctor_components::VirtualMicCache;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-#[derive(Default)]
-struct MicCache;
+struct MicCache {}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn new_mic_cache() -> MicCache {
+    MicCache::default()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn new_mic_cache() -> MicCache {
+    MicCache {}
+}
 
 /// The saved LAN hosting setting, the saved choice to keep media inside Tailscale, the saved
 /// choice to share this computer's sound, and the saved choice to allow direct peer-to-peer
@@ -1019,7 +1028,7 @@ fn spawn_host_loader(
     poll: impl Fn() -> (host_status::HostStatus, Option<SignIn>) + Send + 'static,
 ) -> Sender<u64> {
     let own_node = host_access::OwnNode::default();
-    let mut mic_cache = MicCache::default();
+    let mut mic_cache = new_mic_cache();
     let sign_in_to = messages.clone();
     let read = move || {
         let (status, sign_in) = poll();
