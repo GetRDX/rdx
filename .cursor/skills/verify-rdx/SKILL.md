@@ -65,14 +65,14 @@ Put the helper on the command path by invoking it with its repo-relative path. A
 Stable handles:
 
 - Help starts with `RDX <version>` and `Usage: rdx <command>`.
-- Invalid arguments print `Invalid arguments. Run rdx --help for supported commands.` and exit `2`.
+- Invalid arguments print `Invalid arguments. Run rdx --help for supported commands.` on stderr and exit `2`.
 - `rdx doctor --json` is schema 1. `rdx list --json` is schema 2. `rdx devices --json` is schema 1 with a `pairings` array.
 - TUI ready markers: `1 Devices`, `3 Doctor`, and `Type / for commands`. Tabs are `Devices`, `Pairings`, `Doctor`, `Host`. Keys `1`-`4` switch tabs. The terminal must be at least 60 columns by 16 rows; the helper starts tmux at 80x24.
 - TUI quit is Ctrl+C twice. `tui stop` sends that sequence, then kills only this run's tmux session `rdx-verify-$RDX_VERIFY_ID` if it is still alive.
 
 `tui keys` passes the argument to `tmux send-keys`. Use `--literal` for text. Use `C-c` for Ctrl+C.
 
-Do not start `rdx host`, `rdx join`, or `rdx host guest` against a host this run did not start. A source `-p rdx` build without a catalog refuses foreground hosting with `Could not verify the installed host: unavailable: component acquisition is unavailable in this CLI build`. Record that refusal; do not treat it as a hosted desktop.
+Do not start `rdx host`, `rdx join`, or `rdx host guest` against a host this run did not start. A source `-p rdx` build without a catalog refuses foreground hosting with `Could not verify the installed host: unavailable: component acquisition is unavailable in this CLI build`. Record that refusal; do not treat it as a hosted desktop. When a recipe uses `script`, read `COMMAND_EXIT_CODE` in the typescript; `script` itself can exit 0 after an inner failure.
 
 ## Evidence
 

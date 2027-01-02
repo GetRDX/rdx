@@ -31,7 +31,7 @@ Preconditions:
 - **Version.** Run `rdx --version`. Run `control-rdx cli -- --version`. Exit code `0`. Stdout starts with `rdx ` and the workspace version.
 - **Doctor text.** Run `rdx doctor`. Run `control-rdx cli -- doctor`. Exit code `0`. Stdout contains `RDX `, `linux` or the current OS, `Remote readiness has not been checked.`, and `No permissions requested or settings changed.`
 - **Doctor JSON.** Run `rdx doctor --json`. Run `control-rdx cli -- doctor --json`. Exit code `0`, empty stderr. JSON `schema_version` is `1`, `capabilities.diagnostics` is `available`, `capabilities.device_listing` is `available`, and `capabilities.authenticated_readiness` is `unknown`.
-- **Invalid arguments.** Run `rdx doctor extra`. Run `control-rdx cli -- doctor extra`. Exit code `2`. Stderr or stdout contains `Invalid arguments. Run rdx --help for supported commands.`
+- **Invalid arguments.** Run `rdx doctor extra`. Run `control-rdx cli -- doctor extra`. Exit code `2`. Stderr is `Invalid arguments. Run rdx --help for supported commands.` Stdout is empty.
 - **Proof.** Keep `$RDX_VERIFY_EVIDENCE/cli/` results for `--help`, `--version`, `doctor`, and `doctor --json`, plus `$RDX_VERIFY_EVIDENCE/doctor.json`. The isolated state directory listing is unchanged from before these commands.
 
 ## Gotchas

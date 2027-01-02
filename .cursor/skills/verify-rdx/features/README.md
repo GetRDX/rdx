@@ -46,4 +46,4 @@ Keep implementation details out of the map. Name only user paths, stable handles
 - [Device listing](./listing.md) covers `rdx list`, `rdx devices`, empty isolated state, and list warnings.
 - [Terminal interface](./tui.md) covers opening `rdx tui`, switching tabs, and quitting.
 - [Hosting](./hosting.md) covers `rdx host`, isolated `host status`, and catalog or session refusals.
-- [Joining](./joining.md) covers `rdx join` argument checks and refusals that do not start a viewer.
+- [Joining](./joining.md) covers `rdx join` argument checks, this-computer and listen refusals, and the missing app pin that does not start a viewer.
