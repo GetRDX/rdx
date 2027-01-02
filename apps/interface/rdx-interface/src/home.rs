@@ -52,6 +52,7 @@ use crate::pairing::state::Pairings;
 use crate::reveal::{Span, shift_to_show_row};
 use crate::settings::SettingsPage;
 use crate::sheet::Modal;
+use crate::text_input::{InputAccessibility, InputEditorStyle, InputEvent, InputState};
 use crate::told::{self, paint::Place};
 use crate::updates::CardVoice;
 use crate::updates::paint::CardFocus;
@@ -61,7 +62,6 @@ use gpui::{
     App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, IntoElement, Pixels, Render,
     Role, ScrollEvent, ScrollHandle, SharedString, Subscription, Task, Window, px,
 };
-use gpui_base::input::{InputAccessibility, InputEditorStyle, InputEvent, InputState};
 use rdx_app_chrome::connect::ConnectState;
 use rdx_app_chrome::home::action_for;
 use rdx_app_chrome::hub::Page;
@@ -753,14 +753,11 @@ impl Home {
         let style = InputEditorStyle {
             foreground: colour("fg/primary"),
             muted_foreground: colour("fg/muted"),
-            background: colour("bg/raised"),
-            border: colour("border/strong"),
             selection: colour("bg/selected"),
             caret: colour("fg/primary"),
-            ..InputEditorStyle::default()
         };
         self.search.update(cx, |search, cx| {
-            search.set_editor_style(style.clone());
+            search.set_editor_style(style);
             cx.notify();
         });
         self.fields.restyle(&resolved, cx);

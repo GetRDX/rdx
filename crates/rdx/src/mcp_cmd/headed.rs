@@ -315,6 +315,12 @@ impl Driver for HeadedDriver {
             Button::Primary => AgentButton::Primary,
             Button::Secondary => AgentButton::Secondary,
             Button::Middle => AgentButton::Middle,
+            Button::Back | Button::Forward => {
+                return Err(DriverError::new(
+                    DriverErrorKind::Invalid,
+                    "headed agent supports primary, secondary, and middle buttons only",
+                ));
+            }
         };
         let down = is_down;
         self.input(AgentInput::Button { button, down, x, y })

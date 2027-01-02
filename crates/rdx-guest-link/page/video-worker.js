@@ -5,6 +5,8 @@ import { createVideo, JPEG } from "./video.js";
 
 let renderer = null;
 let video = null;
+let transportPort = null;
+let sessionUsesTransportPort = false;
 let activeSessionId = null;
 let currentCodec = null;
 let filter = "auto";
@@ -26,14 +28,26 @@ function stopVideo() {
   video = null;
   activeSessionId = null;
   currentCodec = null;
+  sessionUsesTransportPort = false;
   decodeMsByFrame.clear();
 }
 
-function startVideo(sessionId, codecs, h264Hardware = true) {
+function closeTransportPort() {
+  if (!transportPort) return;
+  try {
+    transportPort.onmessage = null;
+    transportPort.close?.();
+  } catch (_error) {
+  }
+  transportPort = null;
+}
+
+function startVideo(sessionId, codecs, h264Hardware = true, viaTransportPort = false) {
   stopVideo();
   if (!Array.isArray(codecs) || codecs.length === 0) return;
   activeSessionId = sessionId;
   currentCodec = codecs[0];
+  sessionUsesTransportPort = Boolean(viaTransportPort && transportPort);
   video = createVideo({
     Decoder: globalThis.VideoDecoder,
     Chunk: globalThis.EncodedVideoChunk,
@@ -42,7 +56,11 @@ function startVideo(sessionId, codecs, h264Hardware = true) {
     ledger: {
       done(...frames) {
         if (frames.length > 0 && activeSessionId === sessionId) {
-          self.postMessage({ type: "done", sessionId, frames });
+          if (sessionUsesTransportPort && transportPort) {
+            transportPort.postMessage({ type: "done", sessionId, frames });
+          } else {
+            self.postMessage({ type: "done", sessionId, frames });
+          }
         }
       },
     },
@@ -69,9 +87,19 @@ function startVideo(sessionId, codecs, h264Hardware = true) {
       currentCodec = codec;
       const videoStats = video?.stats?.() ?? null;
       if (codec === JPEG) {
-        self.postMessage({ type: "fallbackJpeg", sessionId, videoStats });
+        if (sessionUsesTransportPort && transportPort) {
+          transportPort.postMessage({ type: "fallbackJpeg", sessionId, videoStats });
+          self.postMessage({ type: "fallbackJpeg", sessionId, videoStats, handledByTransport: true });
+        } else {
+          self.postMessage({ type: "fallbackJpeg", sessionId, videoStats });
+        }
       } else {
-        self.postMessage({ type: "choose", sessionId, codec, videoStats });
+        if (sessionUsesTransportPort && transportPort) {
+          transportPort.postMessage({ type: "choose", sessionId, codec, videoStats });
+          self.postMessage({ type: "choose", sessionId, codec, videoStats, handledByTransport: true });
+        } else {
+          self.postMessage({ type: "choose", sessionId, codec, videoStats });
+        }
       }
     },
     stats: {
@@ -95,13 +123,19 @@ function startVideo(sessionId, codecs, h264Hardware = true) {
     isVisible: () => !hidden,
     decodeFailed(frame) {
       if (activeSessionId !== sessionId) return true;
-      self.postMessage({
+      const payload = {
         type: "decodeFailed",
         sessionId,
         frame,
         codec: currentCodec,
         videoStats: video?.stats?.() ?? null,
-      });
+      };
+      if (sessionUsesTransportPort && transportPort) {
+        transportPort.postMessage(payload);
+        self.postMessage({ ...payload, handledByTransport: true });
+      } else {
+        self.postMessage(payload);
+      }
       return true;
     },
   });
@@ -121,6 +155,25 @@ function handleFrame(data) {
   }
 }
 
+function handleTransportPortMessage(data) {
+  if (!data) return;
+  switch (data.type) {
+    case "start":
+      startVideo(data.sessionId, data.codecs, data.h264Hardware, true);
+      return;
+    case "frame":
+      handleFrame(data);
+      return;
+    case "reset":
+      if (data.sessionId === undefined || data.sessionId === activeSessionId) {
+        stopVideo();
+      }
+      return;
+    default:
+      return;
+  }
+}
+
 self.onmessage = ({ data }) => {
   if (!data) return;
   switch (data.type) {
@@ -130,18 +183,49 @@ self.onmessage = ({ data }) => {
       displayHeight = data.displayHeight;
       hidden = Boolean(data.hidden);
       try {
-        renderer = createPictureRenderer(data.canvas);
+        const created = createPictureRenderer(data.canvas, {
+          onFallback({ supportsSharp }) {
+            if (renderer === created) {
+              self.postMessage({ type: "ready", supportsSharp });
+            }
+          },
+        });
+        renderer = created;
         if (Array.isArray(data.codecs) && data.codecs.length > 0) {
-          startVideo(data.sessionId ?? 1, data.codecs, data.h264Hardware);
+          startVideo(data.sessionId ?? 1, data.codecs, data.h264Hardware, false);
         }
-        self.postMessage({ type: "ready", supportsSharp: renderer.supportsSharp });
+        if (created.backend === "pending") {
+          created.ready.then(
+            () => {
+              if (renderer === created) {
+                self.postMessage({ type: "ready", supportsSharp: created.supportsSharp });
+              }
+            },
+            () => {
+              if (renderer === created) {
+                renderer = null;
+                self.postMessage({ type: "fail", sessionId: activeSessionId });
+              }
+            },
+          );
+        } else {
+          self.postMessage({ type: "ready", supportsSharp: created.supportsSharp });
+        }
       } catch (_error) {
         renderer = null;
         self.postMessage({ type: "fail", sessionId: activeSessionId });
       }
       return;
+    case "setTransportPort":
+      closeTransportPort();
+      transportPort = data.port ?? null;
+      if (transportPort) {
+        transportPort.onmessage = (event) => handleTransportPortMessage(event.data);
+        transportPort.start?.();
+      }
+      return;
     case "start":
-      startVideo(data.sessionId, data.codecs, data.h264Hardware);
+      startVideo(data.sessionId, data.codecs, data.h264Hardware, false);
       return;
     case "frame":
       handleFrame(data);
@@ -205,6 +289,7 @@ self.onmessage = ({ data }) => {
       return;
     case "close":
       stopVideo();
+      closeTransportPort();
       self.close();
       return;
     default:

@@ -5,7 +5,7 @@
 # scripts/interface_vendor.py checks this file offline (`check`, in the release gate) and against crates.io
 # (`verify-upstream`). To refresh it after vendoring or bumping, print each folder's tree hash with
 # `scripts/interface_vendor.py hash vendor/<path>` and see the bump procedure in vendor/README.md.
-must_vendor = ["gpui-pre", "gpui-pre-*", "gpui-base"]
+must_vendor = ["gpui-pre", "gpui-pre-*"]
 
 [[crate]]
 name = "accesskit_atspi_common"
@@ -47,15 +47,6 @@ crate_sha256 = "106c2b961215864d1c2e703ee63269c25c4e80a577ffb2c1017b9c17dcdf83a1
 tree_sha256 = "35ad82fa1192997eb3e957c85462aba35f49d4173df439d4b373366cdb595fb0"
 changed = ["Cargo.toml", "src/adapter.rs", "src/context.rs", "src/node.rs", "src/util.rs"]
 removed = [".cargo_vcs_info.json", "examples/hello_world.rs"]
-
-[[crate]]
-name = "gpui-base"
-version = "0.9.0"
-path = "gpui/gpui-base-0.9.0"
-crate_sha256 = "cff6377e30f0c857681662e7edc7286bf30f5606033390401b0706d7bd930833"
-tree_sha256 = "bc8549dad40fe3c339f795282687ab8a05fa6417b64f7bfacb01675c5b0d429b"
-changed = ["src/input/base/state.rs", "src/input/mod.rs"]
-added = ["src/input/base/a11y_text.rs"]
 
 [[crate]]
 name = "gpui-pre"

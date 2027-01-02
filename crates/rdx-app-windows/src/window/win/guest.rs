@@ -28,7 +28,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Once};
 
 use rdx_app_windows::kit::win::{app_icon, backdrop, Host};
-use rdx_app_windows::kit::{ControlId, Rect, Variant, SHADOW_REACH};
+use rdx_app_windows::kit::{ControlId, KitEvent, Rect, Signal, Variant, SHADOW_REACH};
 use rdx_viewer_core::facade::{
     card_title, guest_reconnecting_sentence, remote_desktop_of, window_title, AudioOutputState,
     GuestError, GuestSession, GuestState, MicInputError, QualityAvailability, QualitySettings,
@@ -39,9 +39,10 @@ use rdx_viewer_core::frame_sink::{
     rdx_viewer_session_release_presenter_port, RdxViewerSession,
 };
 use windows::core::{w, Error, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, InvalidateRect, MonitorFromWindow, ValidateRect, MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, CreateSolidBrush, InvalidateRect, MonitorFromWindow, ValidateRect,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
@@ -69,8 +70,8 @@ use super::composition::Tree;
 use super::mic::MicCapture;
 use super::presenter::Presenter;
 use super::sound::{output_state, ActiveRenderEndpoint, SoundOutput};
-use crate::chrome::model::CardContent;
-use crate::chrome::win::parts::{self, Built, Env, Targets};
+use crate::chrome::model::{CardContent, PillItem, PillKind};
+use crate::chrome::win::parts::{self, Built, Env, PillBuilt, PillPlace, Target, Targets};
 use crate::chrome::win::session::{prefers_reduced_motion, ANIMATING_TICK_MS};
 use crate::chrome::win::surface::{PartVisual, Renderer};
 use crate::chrome::words::{MICROPHONE, MIC_NOISE_SUPPRESSION, MUTE};
@@ -307,15 +308,18 @@ struct Video {
 
 struct GuestWindow {
     hwnd: HWND,
-    tree: Tree,
+    tree: RefCell<Option<Tree>>,
     host: Host,
-    renderer: Renderer,
+    renderer: RefCell<Renderer>,
     /// The kit's group that names the picture for a screen reader.
     picture_group: ControlId,
-    picture: RefCell<PictureVisual>,
-    card: RefCell<PartVisual>,
+    picture: RefCell<Option<PictureVisual>>,
+    card: RefCell<Option<PartVisual>>,
     built_card: RefCell<Option<Built>>,
-    mic_indicator: RefCell<PartVisual>,
+    bar: RefCell<Option<PartVisual>>,
+    built_bar: RefCell<Option<PillBuilt>>,
+    bar_targets: RefCell<Targets>,
+    mic_indicator: RefCell<Option<PartVisual>>,
     built_mic_indicator: RefCell<Option<Built>>,
     /// What the card says: that the session is connecting, or how it ended.
     says: RefCell<Card>,
@@ -351,6 +355,8 @@ struct GuestWindow {
     client: Cell<Size>,
     monitor: RefCell<MonitorTrack>,
     recovery: RefCell<DeviceRecovery>,
+    needs_tree_recreate: Cell<bool>,
+    is_recreating_tree: Cell<bool>,
     timer_period: Cell<Option<u32>>,
     /// A picture could not be drawn, which was logged once.
     has_logged_draw: Cell<bool>,
@@ -404,6 +410,7 @@ impl GuestWindow {
         let picture = PictureVisual::new(tree.surfaces())?;
         let surfaces = tree.surfaces();
         let card = PartVisual::new(surfaces.device, surfaces.parent)?;
+        let bar = PartVisual::new(surfaces.device, surfaces.parent)?;
         let mic_indicator = PartVisual::new(surfaces.device, surfaces.parent)?;
         add_mute_command(hwnd);
         let quality = QualityMenu::new(hwnd)?;
@@ -427,14 +434,17 @@ impl GuestWindow {
             presenter.map(|presenter| Watch::around(presenter.sink(), Arc::clone(&mailbox)));
         Ok(Rc::new(GuestWindow {
             hwnd,
-            tree,
+            tree: RefCell::new(Some(tree)),
             host,
-            renderer,
+            renderer: RefCell::new(renderer),
             picture_group,
-            picture: RefCell::new(picture),
-            card: RefCell::new(card),
+            picture: RefCell::new(Some(picture)),
+            card: RefCell::new(Some(card)),
             built_card: RefCell::default(),
-            mic_indicator: RefCell::new(mic_indicator),
+            bar: RefCell::new(Some(bar)),
+            built_bar: RefCell::default(),
+            bar_targets: RefCell::default(),
+            mic_indicator: RefCell::new(Some(mic_indicator)),
             built_mic_indicator: RefCell::default(),
             says: RefCell::default(),
             host_name: host_name.to_owned(),
@@ -467,6 +477,8 @@ impl GuestWindow {
             }),
             monitor: RefCell::default(),
             recovery: RefCell::default(),
+            needs_tree_recreate: Cell::default(),
+            is_recreating_tree: Cell::default(),
             timer_period: Cell::default(),
             has_logged_draw: Cell::default(),
             is_gone: Cell::default(),
@@ -590,18 +602,22 @@ impl GuestWindow {
             WM_SETTINGCHANGE => {
                 self.is_reduced.set(prefers_reduced_motion());
                 self.refresh_card();
+                self.refresh_bar();
                 self.update_mic_indicator_pulse(now_ms());
                 self.arm();
                 return None;
             }
             WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
                 self.refresh_card();
+                self.refresh_bar();
                 return None;
             }
             WM_GETMINMAXINFO => self.least_size(lparam),
-            WM_MOUSEMOVE => self.pointer_moved(client_point(lparam)),
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => self.pressed(client_point(lparam)),
-            WM_LBUTTONUP => self.released(client_point(lparam)),
+            WM_MOUSEMOVE => self.pointer_moved(client_point(lparam), wparam, lparam),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                self.pressed(client_point(lparam), msg, wparam, lparam)
+            }
+            WM_LBUTTONUP => self.released(client_point(lparam), wparam, lparam),
             WM_INITMENUPOPUP if self.quality.borrow().contains(wparam.0) => {
                 self.refresh_quality();
                 self.quality.borrow_mut().opened();
@@ -646,6 +662,7 @@ impl GuestWindow {
             return None;
         }
         let handled = self.host.handle_message(msg, wparam, lparam);
+        self.handle_kit_events(handled.events);
         handled
             .result
             .filter(|_| matches!(msg, WM_GETOBJECT | WM_KIT_ACTIONS))
@@ -664,11 +681,15 @@ impl GuestWindow {
         for update in taken.updates {
             match update {
                 Update::Picture(picture) => {
-                    let drawn = self.picture.borrow_mut().draw(&picture);
+                    let drawn = self
+                        .picture
+                        .borrow_mut()
+                        .as_mut()
+                        .map(|visual| visual.draw(&picture));
                     match drawn {
-                        Ok(Some(size)) => self.shown.borrow_mut().jpeg(size),
-                        Ok(None) => {}
-                        Err(error) => self.log_draw(&error),
+                        Some(Ok(Some(size))) => self.shown.borrow_mut().jpeg(size),
+                        Some(Ok(None)) | None => {}
+                        Some(Err(error)) => self.log_draw(&error),
                     }
                 }
                 Update::Sound(sound) => self.sound_changed(sound),
@@ -694,6 +715,7 @@ impl GuestWindow {
         {
             debug_line(LOG, &format!("quality menu could not be updated: {error}"));
         }
+        self.refresh_bar();
     }
 
     fn quality_chosen(&self, settings: QualitySettings) {
@@ -718,6 +740,7 @@ impl GuestWindow {
             SoundStep::Start => {
                 self.start_sound();
                 self.refresh_mute_command();
+                self.refresh_bar();
             }
             SoundStep::Stop => self.stop_sound(),
             SoundStep::Nothing => {}
@@ -775,6 +798,7 @@ impl GuestWindow {
         }
         self.render_endpoint.set(None);
         self.refresh_mute_command();
+        self.refresh_bar();
         self.arm();
     }
 
@@ -820,6 +844,7 @@ impl GuestWindow {
             session.set_muted(is_muted);
         }
         self.refresh_mute_command();
+        self.refresh_bar();
     }
 
     /// The Mute command as the sound stands now: offered while the sound stands, checked
@@ -849,6 +874,7 @@ impl GuestWindow {
         }
         self.refresh_mic_command();
         self.refresh_mic_indicator();
+        self.refresh_bar();
         self.arm();
     }
 
@@ -898,6 +924,7 @@ impl GuestWindow {
         }
         self.refresh_mic_command();
         self.refresh_mic_indicator();
+        self.refresh_bar();
         self.arm();
     }
 
@@ -1039,10 +1066,17 @@ impl GuestWindow {
             return;
         }
         let alpha = mic_dot_pulse_alpha(now, self.is_reduced.get());
-        let updated = self.mic_indicator.borrow_mut().show(alpha, 0.0);
-        if matches!(updated, Ok(true)) {
-            // SAFETY: commits this window's composition device, on its thread.
-            let _ = unsafe { self.tree.surfaces().device.Commit() };
+        let updated = self
+            .mic_indicator
+            .borrow_mut()
+            .as_mut()
+            .map(|dot| dot.show(alpha, 0.0));
+        if matches!(updated, Some(Ok(true))) {
+            let committed = self.tree.borrow().as_ref().map(Tree::commit);
+            if matches!(committed, Some(Err(_))) && !self.is_recreating_tree.get() {
+                self.needs_tree_recreate.set(true);
+                self.device_lost();
+            }
         }
     }
 
@@ -1097,6 +1131,7 @@ impl GuestWindow {
                     self.refresh_card();
                     self.host.announce(&guest_reconnecting_sentence());
                 }
+                self.refresh_bar();
                 return;
             }
             GuestState::Connecting => {
@@ -1109,6 +1144,7 @@ impl GuestWindow {
                 if is_changed {
                     self.refresh_card();
                 }
+                self.refresh_bar();
                 return;
             }
             GuestState::Connected { .. } => {
@@ -1116,6 +1152,7 @@ impl GuestWindow {
                 if is_changed {
                     self.refresh_card();
                 }
+                self.refresh_bar();
                 return;
             }
             GuestState::Showing => {
@@ -1123,6 +1160,7 @@ impl GuestWindow {
                 if is_changed {
                     self.refresh_card();
                 }
+                self.refresh_bar();
                 return;
             }
             GuestState::Ended { sentence, .. } => sentence,
@@ -1152,9 +1190,7 @@ impl GuestWindow {
     fn presenter_events(&self) {
         for event in self.inbox.take() {
             if let Event::DeviceLost = event {
-                let (now, presented) = (now_ms(), self.presented());
-                self.recovery.borrow_mut().lost(now, presented);
-                self.recover(now, presented);
+                self.device_lost();
             }
         }
         let events = self
@@ -1204,6 +1240,11 @@ impl GuestWindow {
     /// `rdx_presenter_windows_display_changed`. With `is_moved` it asks for a device, which
     /// can take a while on this thread.
     fn ask_display(&self, is_moved: bool) {
+        let needs_recreate =
+            !self.is_tree_healthy() || (is_moved && self.needs_tree_recreate.get());
+        if needs_recreate && self.recreate_composition() {
+            return;
+        }
         if let Some(presenter) = self.video.presenter.get() {
             presenter.display_changed(is_moved);
         }
@@ -1280,18 +1321,288 @@ impl GuestWindow {
                 shown.is_jpeg_shown(),
             )
         };
-        let picture = self.picture.borrow();
-        // A tree that refuses keeps what it showed; nothing else depends on it.
-        if let Some(placement) = jpeg.and_then(|size| fit(client, size)) {
-            let _ = picture.place(placement);
+        if let Some(picture) = self.picture.borrow().as_ref() {
+            if let Some(placement) = jpeg.and_then(|size| fit(client, size)) {
+                let _ = picture.place(placement);
+            }
+            let _ = picture.set_shown(is_jpeg_shown);
         }
-        let _ = picture.set_shown(is_jpeg_shown);
-        drop(picture);
-        if let Some(placement) = video {
-            let _ = self.tree.place(placement);
+        let commit_result = {
+            let tree = self.tree.borrow();
+            match tree.as_ref() {
+                Some(tree) => {
+                    if let Some(placement) = video {
+                        tree.place(placement)
+                    } else {
+                        tree.commit()
+                    }
+                }
+                None => return,
+            }
+        };
+        if let Err(error) = commit_result {
+            debug_line(LOG, &format!("guest composition commit failed: {error}"));
+            self.needs_tree_recreate.set(true);
+            if !self.is_recreating_tree.get() {
+                self.device_lost();
+            }
         }
-        // SAFETY: commits this window's composition device, on its thread.
-        let _ = unsafe { self.tree.surfaces().device.Commit() };
+    }
+
+    fn is_tree_healthy(&self) -> bool {
+        !self.needs_tree_recreate.get()
+            && self
+                .tree
+                .borrow()
+                .as_ref()
+                .is_some_and(|tree| tree.commit().is_ok())
+    }
+
+    fn device_lost(&self) {
+        self.needs_tree_recreate.set(true);
+        let (now, presented) = (now_ms(), self.presented());
+        self.recovery.borrow_mut().lost(now, presented);
+        self.recover(now, presented);
+    }
+
+    fn recreate_composition(&self) -> bool {
+        if self.is_gone.get()
+            || self.closing.borrow().is_closing()
+            || self.is_recreating_tree.replace(true)
+        {
+            return false;
+        }
+        let port = self.video.port.get();
+        let had_presenter = self.video.presenter.get().is_some();
+        if let Some(old_presenter) = self.video.presenter.take() {
+            old_presenter.display_lost();
+            if !port.is_null() {
+                unsafe { rdx_viewer_session_detach_frame_sink(port) };
+            }
+            old_presenter.close();
+            old_presenter.destroy();
+            let _ = self.video.watch.borrow_mut().take();
+        }
+        self.picture.borrow_mut().take();
+        self.card.borrow_mut().take();
+        self.bar.borrow_mut().take();
+        self.mic_indicator.borrow_mut().take();
+        self.tree.borrow_mut().take();
+
+        let new_tree = match Tree::new(self.hwnd) {
+            Ok(tree) => tree,
+            Err(error) => {
+                debug_line(
+                    LOG,
+                    &format!(
+                        "guest composition recreation failed: {} ({:#010X})",
+                        error.message(),
+                        error.code().0
+                    ),
+                );
+                self.needs_tree_recreate.set(true);
+                self.is_recreating_tree.set(false);
+                return false;
+            }
+        };
+        if let Ok(renderer) = Renderer::new() {
+            self.renderer.replace(renderer);
+        }
+        let surfaces = new_tree.surfaces();
+        self.picture.replace(PictureVisual::new(surfaces).ok());
+        self.card
+            .replace(PartVisual::new(surfaces.device, surfaces.parent).ok());
+        self.bar
+            .replace(PartVisual::new(surfaces.device, surfaces.parent).ok());
+        self.mic_indicator
+            .replace(PartVisual::new(surfaces.device, surfaces.parent).ok());
+
+        if had_presenter || !port.is_null() {
+            match Presenter::open(self.hwnd, &new_tree, &self.inbox) {
+                Ok(fresh) => {
+                    let watch = Watch::around(fresh.sink(), Arc::clone(&self.mailbox));
+                    let sink = watch.sink();
+                    let mut attached = true;
+                    if !port.is_null() {
+                        let status = unsafe { rdx_viewer_session_attach_frame_sink(port, &sink) };
+                        if status != 0 {
+                            debug_line(
+                                LOG,
+                                &format!("guest presenter re-attach refused ({status})"),
+                            );
+                            attached = false;
+                        }
+                    }
+                    if attached {
+                        self.video.watch.replace(Some(watch));
+                        self.video.presenter.set(Some(fresh));
+                    } else {
+                        fresh.close();
+                        fresh.destroy();
+                    }
+                }
+                Err(error) => {
+                    debug_line(
+                        LOG,
+                        &format!(
+                            "guest presenter recreation failed at {} ({})",
+                            error.step, error.status
+                        ),
+                    );
+                }
+            }
+        }
+
+        self.tree.replace(Some(new_tree));
+        self.needs_tree_recreate.set(false);
+        self.place();
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        self.is_recreating_tree.set(false);
+        true
+    }
+
+    fn bar_items(&self) -> Vec<PillItem> {
+        if self.is_over.get() || self.session.borrow().is_none() {
+            return Vec::new();
+        }
+        let mut items = Vec::new();
+        if self.sound_watch.borrow().is_open() {
+            let is_muted = self.mute.borrow().is_muted();
+            items.push(PillItem {
+                kind: PillKind::Sound,
+                glyph: if is_muted { '\u{E74F}' } else { '\u{E767}' },
+                text: None,
+                spoken: MUTE.to_owned(),
+                is_amber: false,
+                is_live: false,
+            });
+        }
+        let mic_state = self.mic_watch.borrow().state();
+        if mic_state.can_toggle() || mic_state.is_active() {
+            let is_live = mic_state.is_active();
+            items.push(PillItem {
+                kind: PillKind::Microphone,
+                glyph: if is_live { '\u{E720}' } else { '\u{EC54}' },
+                text: None,
+                spoken: MICROPHONE.to_owned(),
+                is_amber: matches!(
+                    mic_state,
+                    GuestMicState::DriverMissing
+                        | GuestMicState::DriverError
+                        | GuestMicState::Paused
+                ),
+                is_live,
+            });
+        }
+        if let Some(session) = self.session() {
+            if session.quality().availability == QualityAvailability::Available {
+                items.push(PillItem {
+                    kind: PillKind::Quality,
+                    glyph: '\u{E9D9}',
+                    text: None,
+                    spoken: rdx_words::quality::QUALITY.to_owned(),
+                    is_amber: false,
+                    is_live: false,
+                });
+            }
+        }
+        items
+    }
+
+    fn refresh_bar(&self) {
+        let old = self.built_bar.borrow_mut().take();
+        if let Some(old) = old {
+            self.host.update(|kit| {
+                let _ = kit.remove(old.part.group);
+            });
+        }
+        self.bar_targets.borrow_mut().clear();
+        let items = self.bar_items();
+        if items.is_empty() {
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+            return;
+        }
+        let (metrics, scale) = self.host.view(|kit| (kit.theme().metrics, kit.scale()));
+        let client = self.client.get();
+        let renderer = self.renderer.borrow();
+        let env = Env {
+            painter: &renderer.painter,
+            metrics,
+            view: (
+                scale.dip(i32::try_from(client.width).unwrap_or(0)),
+                scale.dip(i32::try_from(client.height).unwrap_or(0)),
+            ),
+        };
+        let mut targets = Targets::new();
+        let place = PillPlace {
+            fraction: 0.5,
+            anchor_bottom: 10.0,
+        };
+        match parts::build_pill(&env, &self.host, &items, None, place, &mut targets) {
+            Ok(built) => {
+                self.built_bar.replace(Some(built));
+                self.bar_targets.replace(targets);
+            }
+            Err(error) => debug_line(LOG, &format!("guest controls bar failed: {error}")),
+        }
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+
+    fn hit_bar(&self, at: (i32, i32)) -> bool {
+        let scale = self.host.view(|kit| kit.scale());
+        self.built_bar.borrow().as_ref().is_some_and(|built| {
+            let rect = scale.rect(built.part.rect);
+            at.0 >= rect.left && at.0 < rect.right && at.1 >= rect.top && at.1 < rect.bottom
+        })
+    }
+
+    fn handle_kit_events(&self, events: Vec<KitEvent>) {
+        let mut invoked = Vec::new();
+        for event in events {
+            if let KitEvent::Control {
+                id,
+                signal: Signal::Invoked,
+            } = event
+            {
+                if let Some(target) = self.bar_targets.borrow().get(&id).cloned() {
+                    invoked.push(target);
+                }
+            }
+        }
+        for target in invoked {
+            match target {
+                Target::Pill(PillKind::Sound) => self.mute_chosen(),
+                Target::Pill(PillKind::Microphone) => self.mic_chosen(),
+                Target::Pill(PillKind::Quality) => self.open_quality_popup(),
+                _ => {}
+            }
+        }
+    }
+
+    fn open_quality_popup(&self) {
+        self.refresh_quality();
+        let scale = self.host.view(|kit| kit.scale());
+        let anchor_dip = self
+            .built_bar
+            .borrow()
+            .as_ref()
+            .and_then(|built| {
+                built
+                    .buttons
+                    .iter()
+                    .find(|(kind, _, _)| *kind == PillKind::Quality)
+                    .map(|(_, _, rect)| (rect.x, rect.y + rect.h))
+            })
+            .unwrap_or((16.0, 48.0));
+        let mut pt = POINT {
+            x: scale.px(anchor_dip.0),
+            y: scale.px(anchor_dip.1),
+        };
+        let _ = unsafe { ClientToScreen(self.hwnd, &mut pt) };
+        let chosen = self.quality.borrow_mut().show_popup(self.hwnd, pt.x, pt.y);
+        if let Some(settings) = chosen {
+            self.quality_chosen(settings);
+        }
     }
 
     /// Says how the session ended, over the last picture, and to a screen reader.
@@ -1301,6 +1612,7 @@ impl GuestWindow {
         if is_changed {
             self.refresh_card();
         }
+        self.refresh_bar();
     }
 
     /// What the card says now, in the core's words: the session window's "Connecting to …"
@@ -1338,8 +1650,9 @@ impl GuestWindow {
         };
         let (metrics, scale) = self.host.view(|kit| (kit.theme().metrics, kit.scale()));
         let client = self.client.get();
+        let renderer = self.renderer.borrow();
         let env = Env {
-            painter: &self.renderer.painter,
+            painter: &renderer.painter,
             metrics,
             view: (
                 scale.dip(i32::try_from(client.width).unwrap_or(0)),
@@ -1360,69 +1673,99 @@ impl GuestWindow {
     fn paint(&self) {
         let scale = self.host.view(|kit| kit.scale());
         let margin = scale.px(SHADOW_REACH + 2.0);
-        let surfaces = self.tree.surfaces();
-        let mut dirty = false;
-        let mut outcome: windows::core::Result<()> = Ok(());
-        match self.built_card.borrow().clone() {
-            Some(built) => {
-                let mut card = self.card.borrow_mut();
-                outcome = outcome.and_then(|()| {
-                    dirty |= card.paint(
-                        surfaces.device,
-                        &self.renderer,
-                        &self.host,
-                        built.group,
-                        scale.rect(built.rect),
-                        margin,
-                    )?;
-                    dirty |= card.show(1.0, 0.0)?;
-                    Ok(())
-                });
+        let committed = {
+            let tree = self.tree.borrow();
+            let Some(tree) = tree.as_ref() else {
+                return;
+            };
+            let renderer = self.renderer.borrow();
+            let surfaces = tree.surfaces();
+            let mut dirty = false;
+            let mut outcome: windows::core::Result<()> = Ok(());
+            if let Some(card) = self.card.borrow_mut().as_mut() {
+                match self.built_card.borrow().clone() {
+                    Some(built) => {
+                        outcome = outcome.and_then(|()| {
+                            dirty |= card.paint(
+                                surfaces.device,
+                                &renderer,
+                                &self.host,
+                                built.group,
+                                scale.rect(built.rect),
+                                margin,
+                            )?;
+                            dirty |= card.show(1.0, 0.0)?;
+                            Ok(())
+                        });
+                    }
+                    None => {
+                        outcome = outcome.and_then(|()| {
+                            dirty |= card.show(0.0, 0.0)?;
+                            Ok(())
+                        });
+                    }
+                }
             }
-            None => {
-                outcome = outcome.and_then(|()| {
-                    dirty |= self.card.borrow_mut().show(0.0, 0.0)?;
-                    Ok(())
-                });
+            if let Some(bar) = self.bar.borrow_mut().as_mut() {
+                match self.built_bar.borrow().clone() {
+                    Some(built) => {
+                        outcome = outcome.and_then(|()| {
+                            dirty |= bar.paint(
+                                surfaces.device,
+                                &renderer,
+                                &self.host,
+                                built.part.group,
+                                scale.rect(built.part.rect),
+                                margin,
+                            )?;
+                            dirty |= bar.show(1.0, 0.0)?;
+                            Ok(())
+                        });
+                    }
+                    None => {
+                        outcome = outcome.and_then(|()| {
+                            dirty |= bar.show(0.0, 0.0)?;
+                            Ok(())
+                        });
+                    }
+                }
             }
-        }
-        match self.built_mic_indicator.borrow().clone() {
-            Some(built) => {
-                let alpha = mic_dot_pulse_alpha(now_ms(), self.is_reduced.get());
-                let mut dot = self.mic_indicator.borrow_mut();
-                outcome = outcome.and_then(|()| {
-                    dirty |= dot.paint(
-                        surfaces.device,
-                        &self.renderer,
-                        &self.host,
-                        built.group,
-                        scale.rect(built.rect),
-                        margin,
-                    )?;
-                    dirty |= dot.show(alpha, 0.0)?;
-                    Ok(())
-                });
+            if let Some(dot) = self.mic_indicator.borrow_mut().as_mut() {
+                match self.built_mic_indicator.borrow().clone() {
+                    Some(built) => {
+                        let alpha = mic_dot_pulse_alpha(now_ms(), self.is_reduced.get());
+                        outcome = outcome.and_then(|()| {
+                            dirty |= dot.paint(
+                                surfaces.device,
+                                &renderer,
+                                &self.host,
+                                built.group,
+                                scale.rect(built.rect),
+                                margin,
+                            )?;
+                            dirty |= dot.show(alpha, 0.0)?;
+                            Ok(())
+                        });
+                    }
+                    None => {
+                        outcome = outcome.and_then(|()| {
+                            dirty |= dot.show(0.0, 0.0)?;
+                            Ok(())
+                        });
+                    }
+                }
             }
-            None => {
-                outcome = outcome.and_then(|()| {
-                    dirty |= self.mic_indicator.borrow_mut().show(0.0, 0.0)?;
-                    Ok(())
-                });
-            }
-        }
-        let committed = outcome.and_then(|()| {
-            if dirty {
-                // SAFETY: commits this window's composition device, on its thread.
-                unsafe { surfaces.device.Commit() }
-            } else {
-                Ok(())
-            }
-        });
+            outcome.and_then(|()| if dirty { tree.commit() } else { Ok(()) })
+        };
         if let Err(error) = committed {
             debug_line(
                 LOG,
                 &format!("the guest overlay could not be drawn: {error}"),
             );
+            if !self.is_recreating_tree.get() && !self.is_tree_healthy() {
+                self.needs_tree_recreate.set(true);
+                let _ = self.recreate_composition();
+            }
         }
     }
 
@@ -1455,6 +1798,7 @@ impl GuestWindow {
         });
         self.place();
         self.refresh_card();
+        self.refresh_bar();
         self.refresh_mic_indicator();
     }
 
@@ -1505,7 +1849,13 @@ impl GuestWindow {
         session.pointer(sent.pixel.x, sent.pixel.y, sent.is_down);
     }
 
-    fn pointer_moved(&self, at: (i32, i32)) {
+    fn pointer_moved(&self, at: (i32, i32), wparam: WPARAM, lparam: LPARAM) {
+        if !self.gesture.borrow().is_held() && (self.host.is_capturing() || self.hit_bar(at)) {
+            let handled = self.host.handle_message(WM_MOUSEMOVE, wparam, lparam);
+            self.handle_kit_events(handled.events);
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+            return;
+        }
         let Some(layout) = self.pointer_layout() else {
             return;
         };
@@ -1515,7 +1865,13 @@ impl GuestWindow {
         self.send(sent);
     }
 
-    fn pressed(&self, at: (i32, i32)) {
+    fn pressed(&self, at: (i32, i32), msg: u32, wparam: WPARAM, lparam: LPARAM) {
+        if self.hit_bar(at) {
+            let handled = self.host.handle_message(msg, wparam, lparam);
+            self.handle_kit_events(handled.events);
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+            return;
+        }
         let Some(layout) = self.pointer_layout() else {
             return;
         };
@@ -1527,7 +1883,13 @@ impl GuestWindow {
         self.send(sent);
     }
 
-    fn released(&self, at: (i32, i32)) {
+    fn released(&self, at: (i32, i32), wparam: WPARAM, lparam: LPARAM) {
+        if !self.gesture.borrow().is_held() && (self.host.is_capturing() || self.hit_bar(at)) {
+            let handled = self.host.handle_message(WM_LBUTTONUP, wparam, lparam);
+            self.handle_kit_events(handled.events);
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+            return;
+        }
         let layout = self.pointer_layout();
         let sent = self.gesture.borrow_mut().released(at, layout.as_ref());
         if sent.is_none() {
@@ -1540,6 +1902,12 @@ impl GuestWindow {
 
     /// The capture went elsewhere: a button that was held is let go where it was last.
     fn capture_lost(&self) {
+        if self.host.is_capturing() {
+            let handled = self
+                .host
+                .handle_message(WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
+            self.handle_kit_events(handled.events);
+        }
         let sent = self.gesture.borrow_mut().capture_lost();
         self.send(sent);
     }
@@ -1646,7 +2014,11 @@ impl GuestWindow {
             return;
         };
         if self.video.presenter.get().is_none() {
-            let Ok(presenter) = Presenter::open(self.hwnd, &self.tree, &self.inbox) else {
+            let tree = self.tree.borrow();
+            let Some(tree) = tree.as_ref() else {
+                return;
+            };
+            let Ok(presenter) = Presenter::open(self.hwnd, tree, &self.inbox) else {
                 return;
             };
             self.video.watch.replace(Some(Watch::around(

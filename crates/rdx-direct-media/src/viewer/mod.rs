@@ -493,6 +493,7 @@ impl Shared {
                 self.waiter.unwatch(&old);
             }
             if let Some(socket) = &opened {
+                net::enable_viewer_gro(socket);
                 self.waiter.watch_also(socket);
             }
             sockets.main = opened;
@@ -524,6 +525,7 @@ impl Shared {
         let mut sockets = self.sockets_mut();
         for (other, socket) in std::mem::take(&mut sockets.probes) {
             if other == slot {
+                net::enable_viewer_gro(&socket);
                 if let Some(old) = sockets.main.replace(socket) {
                     self.waiter.unwatch(&old);
                 }

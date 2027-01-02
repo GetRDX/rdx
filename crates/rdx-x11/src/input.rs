@@ -129,6 +129,8 @@ impl From<Action> for WireAction {
                     Button::Primary => 0,
                     Button::Secondary => 1,
                     Button::Middle => 2,
+                    Button::Back => 3,
+                    Button::Forward => 4,
                 },
                 down: edge == Edge::Down,
                 x,
@@ -165,6 +167,8 @@ impl WireAction {
                     0 => Button::Primary,
                     1 => Button::Secondary,
                     2 => Button::Middle,
+                    3 => Button::Back,
+                    4 => Button::Forward,
                     _ => return Err(InputError::Protocol),
                 },
                 edge: if down { Edge::Down } else { Edge::Up },
@@ -193,7 +197,7 @@ const MAX_WHEEL: i16 = 4096;
 pub struct ButtonSet(u8);
 impl ButtonSet {
     pub const EMPTY: Self = Self(0);
-    const ALL: u8 = 0b111;
+    const ALL: u8 = 0b1_1111;
 
     pub fn with(self, button: Button) -> Self {
         Self(self.0 | Self::bit(button))
@@ -209,6 +213,8 @@ impl ButtonSet {
             Button::Primary => 1,
             Button::Secondary => 2,
             Button::Middle => 4,
+            Button::Back => 8,
+            Button::Forward => 16,
         }
     }
     /// The set of these bits, or None when a bit names no button.
@@ -1121,7 +1127,7 @@ mod tests {
     }
     #[test]
     fn in_place_message_refuses_unknown_buttons_and_wheels_past_rdxi_bound() {
-        for held in [0b1000, 0x80, 0xff] {
+        for held in [0b10_0000, 0x80, 0xff] {
             assert_eq!(
                 WireInPlace::Buttons { held }.in_place(),
                 Err(InputError::Protocol)
@@ -1130,7 +1136,9 @@ mod tests {
         let all = ButtonSet::EMPTY
             .with(Button::Primary)
             .with(Button::Secondary)
-            .with(Button::Middle);
+            .with(Button::Middle)
+            .with(Button::Back)
+            .with(Button::Forward);
         assert_eq!(
             WireInPlace::from(InPlace::Buttons(all)).in_place(),
             Ok(InPlace::Buttons(all))

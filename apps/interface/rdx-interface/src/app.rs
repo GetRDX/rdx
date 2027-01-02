@@ -34,7 +34,7 @@ pub fn start(cx: &mut App, slot: Slot, faults: Faults, update_failed: Option<Upd
     // The interface instance decides when the app ends, on every platform: GPUI's own
     // last-window rule (the default off macOS) would race it.
     cx.set_quit_mode(QuitMode::Explicit);
-    gpui_base::init(cx);
+    crate::text_input::init(cx);
     let bundled_mono_loaded = fonts::load(cx);
     appearance::init(cx, faults, bundled_mono_loaded);
     bind_keys(cx);
@@ -222,8 +222,8 @@ fn go_menu_items() -> Vec<gpui::MenuItem> {
 #[cfg(target_os = "macos")]
 fn set_menus(cx: &mut App) {
     use crate::home::{CheckForUpdates, PasteGuestLink, ShowWelcome};
+    use crate::text_input as text;
     use gpui::{Menu, MenuItem, OsAction};
-    use gpui_base::input as text;
     use rdx_words::{app, app_shell};
     let app_name = interface::WINDOW_TITLE;
     cx.set_menus([

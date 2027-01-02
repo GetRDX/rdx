@@ -428,6 +428,11 @@ impl App {
             Some(session) => {
                 if opened.adopt(session).is_err() {
                     opened.finish(false);
+                } else {
+                    if let Some(instance) = self.instance.borrow().as_ref() {
+                        instance.watch_agent_changes(window, opened.agent_change_notifier());
+                    }
+                    opened.agent_changed();
                 }
             }
             // The attempt ended, or the window was closed meanwhile.
@@ -563,6 +568,25 @@ impl Hooks for App {
         let _ = self.open_with(&name, display_target, retry.target, retry.options, decoder);
         previous.mark_replaced();
         previous.finish(false);
+    }
+
+    fn agent(&self, owner_window: u64) -> Option<rdx_viewer_core::facade::AgentPill> {
+        self.instance
+            .borrow()
+            .as_ref()
+            .and_then(|instance| instance.agent_status(owner_window))
+    }
+
+    fn agent_control(&self, owner_window: u64, shown: rdx_viewer_core::facade::AgentPill) {
+        if let Some(instance) = self.instance.borrow().as_ref() {
+            instance.agent_control(owner_window, shown);
+        }
+    }
+
+    fn mark_local_input(&self, owner_window: u64) {
+        if let Some(instance) = self.instance.borrow().as_ref() {
+            instance.notify_local_input(owner_window);
+        }
     }
 }
 

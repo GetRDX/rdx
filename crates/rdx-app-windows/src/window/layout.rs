@@ -44,6 +44,46 @@ pub fn fit(client: Size, picture: Size) -> Option<Placement> {
     })
 }
 
+pub fn place_for_mode(
+    client: Size,
+    picture: Size,
+    mode: rdx_app_chrome::model::ScaleMode,
+) -> Option<Placement> {
+    if client.width == 0 || client.height == 0 || picture.width == 0 || picture.height == 0 {
+        return None;
+    }
+    match mode {
+        rdx_app_chrome::model::ScaleMode::Fit => fit(client, picture),
+        rdx_app_chrome::model::ScaleMode::ActualSize => {
+            let width = f64::from(picture.width);
+            let height = f64::from(picture.height);
+            Some(Placement {
+                x: ((f64::from(client.width) - width) / 2.0).round() as f32,
+                y: ((f64::from(client.height) - height) / 2.0).round() as f32,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                width: width as f32,
+                height: height as f32,
+            })
+        }
+        rdx_app_chrome::model::ScaleMode::Fill => {
+            let across = f64::from(client.width) / f64::from(picture.width);
+            let down = f64::from(client.height) / f64::from(picture.height);
+            let scale = across.max(down);
+            let width = f64::from(picture.width) * scale;
+            let height = f64::from(picture.height) * scale;
+            Some(Placement {
+                x: ((f64::from(client.width) - width) / 2.0).round() as f32,
+                y: ((f64::from(client.height) - height) / 2.0).round() as f32,
+                scale_x: scale as f32,
+                scale_y: scale as f32,
+                width: width as f32,
+                height: height as f32,
+            })
+        }
+    }
+}
+
 /// How many pixels, on either axis, a picture may differ from the client area and still be
 /// shown unscaled by [`fill`]. The host forces its capture sizes even and derives the height
 /// from the width, so an application's picture is a pixel or two off the window's client area.

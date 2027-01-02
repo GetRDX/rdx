@@ -159,6 +159,7 @@ protocol SessionActions: AnyObject {
     func selectDisplay(id: UInt8)
     /// The agent's control: Stop while the agent acts, Resume once the owner paused it.
     func agentControl()
+    func setScaleMode(_ mode: ScaleMode)
 }
 
 @MainActor
@@ -174,6 +175,7 @@ final class SessionModel {
     var isSwapOffered = false
     var isSwapOn = false
     var pointerMode: CursorMode = .local
+    var scaleMode: ScaleMode = .fit
     var isMediaInsideTailscale = false
     var isShowingStatistics = false
     var didCopyDiagnostics = false

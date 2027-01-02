@@ -41,6 +41,7 @@ struct DecodedPicture {
   Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
   UINT subresource = 0;
   uint64_t token = 0;  // the decoder's output timestamp; equals Decode's token only for streams that cannot reorder
+  uint64_t stream_epoch = 0;
 };
 
 class VideoDecoder {
@@ -56,6 +57,7 @@ class VideoDecoder {
   HRESULT Open(IMFDXGIDeviceManager* manager, DecoderCodec codec, uint32_t width, uint32_t height,
                const GUID& preferred_output = GUID_NULL);
   void Close();
+  void ClearActivateCache();
   bool IsOpen() const { return decoder_ != nullptr; }
   bool IsAsync() const { return is_async_; }
   // Manual-reset Win32 event signaled whenever an async MFT event is ready to dispatch; null for sync MFTs.
@@ -96,11 +98,20 @@ class VideoDecoder {
     Microsoft::WRL::ComPtr<IMFMediaBuffer> buffer;
     DWORD capacity = 0;
   };
+  struct CachedActivate {
+    DecoderCodec codec = DecoderCodec::kH264;
+    GUID preferred_output = GUID_NULL;
+    LUID adapter_luid{};
+    ID3D11Device* device = nullptr;
+    Microsoft::WRL::ComPtr<IMFActivate> activate;
+  };
   static constexpr size_t kMaxInputPool = 8;
+  static constexpr size_t kMaxActivateCache = 8;
 
   Microsoft::WRL::ComPtr<IMFTransform> decoder_;
   // The activation object an enumerated decoder came from, shut down with it; none for the H.264 decoder.
   Microsoft::WRL::ComPtr<IMFActivate> activate_;
+  std::vector<CachedActivate> activate_cache_;
   std::unique_ptr<AsyncEventPump> async_pump_;
   std::vector<InputSlot> input_pool_;
   DecoderCodec codec_ = DecoderCodec::kH264;

@@ -79,6 +79,8 @@ impl Held {
                     Button::Primary => 0,
                     Button::Secondary => 1,
                     Button::Middle => 2,
+                    Button::Back => 3,
+                    Button::Forward => 4,
                 };
                 Self::emit(unsafe { rdx_button(window, code, i32::from(edge == Edge::Down)) })?;
                 if edge == Edge::Down {
@@ -140,6 +142,8 @@ impl Held {
                 Button::Primary => 0,
                 Button::Secondary => 1,
                 Button::Middle => 2,
+                Button::Back => 3,
+                Button::Forward => 4,
             };
             uncertain |= unsafe { rdx_release_button(window, code) } != 1;
         }

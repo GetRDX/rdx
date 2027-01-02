@@ -617,6 +617,63 @@ mod viewer_instance {
             }
         }
 
+        pub fn agent_status(&self, window: u64) -> Option<rdx_viewer_core::facade::AgentPill> {
+            #[cfg(feature = "agent-mcp")]
+            {
+                self.agent(window)
+            }
+            #[cfg(not(feature = "agent-mcp"))]
+            {
+                let _ = window;
+                None
+            }
+        }
+
+        pub fn agent_control(&self, window: u64, shown: rdx_viewer_core::facade::AgentPill) {
+            #[cfg(feature = "agent-mcp")]
+            {
+                match shown {
+                    rdx_viewer_core::facade::AgentPill::Controlling => self.stop_agent(window),
+                    rdx_viewer_core::facade::AgentPill::Paused => self.resume_agent(window),
+                }
+            }
+            #[cfg(not(feature = "agent-mcp"))]
+            {
+                let _ = (window, shown);
+            }
+        }
+
+        pub fn notify_local_input(&self, window: u64) {
+            #[cfg(feature = "agent-mcp")]
+            {
+                self.mark_local_input(window);
+            }
+            #[cfg(not(feature = "agent-mcp"))]
+            {
+                let _ = window;
+            }
+        }
+
+        pub fn watch_agent_changes(&self, window: u64, on_change: Arc<dyn Fn() + Send + Sync>) {
+            #[cfg(feature = "agent-mcp")]
+            {
+                struct AgentWatcher(Arc<dyn Fn() + Send + Sync>);
+                impl crate::app::AgentWindow for AgentWatcher {
+                    fn grab(&self, _timeout_ms: u32) -> Option<crate::app::AgentFrame> {
+                        None
+                    }
+                    fn agent_changed(&self) {
+                        (self.0)();
+                    }
+                }
+                self.agent_window(window, Arc::new(AgentWatcher(on_change)));
+            }
+            #[cfg(not(feature = "agent-mcp"))]
+            {
+                let _ = (window, on_change);
+            }
+        }
+
         /// The shell opened a guest link a later launch handed over ([`GuestLinks`]), and has
         /// told [`Self::windows`] what it shows for it: the link keeps the app no more. Called
         /// once for each link [`GuestLinks::open_guest_link`] said it delivered, also where the

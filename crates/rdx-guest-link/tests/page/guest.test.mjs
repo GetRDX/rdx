@@ -4855,3 +4855,159 @@ test("mobile keyboard toolbar button focuses hidden input and compositionend for
   ]);
 });
 
+test("transport-worker offloads GuestTab and WebSocket, wires a direct MessageChannel to video-worker, forwards input, and avoids main-thread WebSocket", async () => {
+  const codecs = webCodecs();
+  const prevMessageChannel = globalThis.MessageChannel;
+  const channels = [];
+  class FakeMessageChannel {
+    constructor() {
+      this.port1 = { id: "port1", postMessage() {}, close() {} };
+      this.port2 = { id: "port2", postMessage() {}, close() {} };
+      channels.push(this);
+    }
+  }
+  const spawned = [];
+  class DualWorker {
+    static supportsTransportWorker = true;
+    constructor(url, options) {
+      this.url = String(url);
+      this.options = options;
+      this.sent = [];
+      this.terminated = false;
+      spawned.push(this);
+    }
+    postMessage(message, transfer = []) {
+      this.sent.push({ message, transfer });
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  globalThis.MessageChannel = FakeMessageChannel;
+  try {
+    const tab = await openTab(nextRun(), {
+      codecs,
+      open: false,
+      worker: { Worker: DualWorker, offscreen: { kind: "offscreen" } },
+    });
+    const videoW = spawned.find((w) => w.url.endsWith("/video-worker.js"));
+    const transportW = spawned.find((w) => w.url.endsWith("/transport-worker.js"));
+    assert.ok(videoW);
+    assert.ok(transportW);
+    assert.equal(channels.length, 1);
+    assert.equal(tab.sockets.length, 0);
+    assert.equal(tab.page().started.length, 0);
+
+    const setVideoPort = transportW.sent.find((e) => e.message.type === "setVideoPort");
+    const setTransportPort = videoW.sent.find((e) => e.message.type === "setTransportPort");
+    assert.equal(setVideoPort.message.port, channels[0].port1);
+    assert.deepEqual(setVideoPort.transfer, [channels[0].port1]);
+    assert.equal(setTransportPort.message.port, channels[0].port2);
+    assert.deepEqual(setTransportPort.transfer, [channels[0].port2]);
+
+    const openMsg = transportW.sent.find((e) => e.message.type === "openSession");
+    const startTabMsg = transportW.sent.find((e) => e.message.type === "startTab");
+    assert.ok(openMsg);
+    assert.ok(startTabMsg);
+    assert.equal(startTabMsg.message.secret, "secret");
+
+    const sid = openMsg.message.sessionId;
+    const vsid = openMsg.message.videoSessionId;
+    transportW.onmessage({ data: { type: "ready" } });
+    transportW.onmessage({ data: { type: "socketOpen", sessionId: sid } });
+    transportW.onmessage({ data: { type: "greeted", sessionId: sid } });
+    transportW.onmessage({ data: { type: "hostSpoke", sessionId: sid } });
+    transportW.onmessage({
+      data: {
+        type: "state",
+        sessionId: sid,
+        state: { readyState: 1, offersPointer: true, hostOffersMic: false },
+      },
+    });
+    transportW.onmessage({ data: { type: "step", sessionId: sid, kind: STEP.Answer, input: true, handshakeRttMs: 12 } });
+    transportW.onmessage({
+      data: {
+        type: "step",
+        sessionId: sid,
+        kind: STEP.Offer,
+        offered: OFFERS.h264 | OFFERS.pointer | OFFERS.keys,
+        offersSound: false,
+        offersKeys: true,
+        codecs: [H264],
+        videoSessionId: vsid,
+        videoStartedOnPort: true,
+      },
+    });
+
+    tab.c.rect = { left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600 };
+    videoW.onmessage({ data: { type: "painted", sessionId: vsid, frame: 1, width: 1600, height: 1200, codec: "H.264", decodeMs: 2 } });
+
+    tab.pointer("pointerdown", 400, 300, { buttons: 1, button: 0 });
+    const ptrMsg = transportW.sent.find((e) => e.message.type === "inputPointerButtons");
+    assert.ok(ptrMsg);
+    assert.equal(ptrMsg.message.x, 800);
+    assert.equal(ptrMsg.message.y, 600);
+    assert.equal(ptrMsg.message.buttons, 1);
+
+    tab.c.focus();
+    tab.c.dispatch("keydown", { code: "KeyZ", key: "z", repeat: false });
+    const keyMsg = transportW.sent.find((e) => e.message.type === "inputKey");
+    assert.ok(keyMsg);
+    assert.equal(keyMsg.message.code, "KeyZ");
+    assert.equal(keyMsg.message.isDown, true);
+  } finally {
+    globalThis.MessageChannel = prevMessageChannel;
+  }
+});
+
+test("transport-worker failure falls back cleanly to main-thread GuestTab and WebSocket on recovery", async () => {
+  const codecs = webCodecs();
+  const prevMessageChannel = globalThis.MessageChannel;
+  class FakeMessageChannel {
+    constructor() {
+      this.port1 = { postMessage() {}, close() {} };
+      this.port2 = { postMessage() {}, close() {} };
+    }
+  }
+  const spawned = [];
+  class FailingTransportWorker {
+    static supportsTransportWorker = true;
+    constructor(url) {
+      this.url = String(url);
+      this.sent = [];
+      this.terminated = false;
+      spawned.push(this);
+    }
+    postMessage(message) {
+      this.sent.push(message);
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  globalThis.MessageChannel = FakeMessageChannel;
+  try {
+    const tab = await openTab(nextRun(), {
+      codecs,
+      open: false,
+      worker: { Worker: FailingTransportWorker, offscreen: { kind: "offscreen" } },
+    });
+    const transportW = spawned.find((w) => w.url.endsWith("/transport-worker.js"));
+    assert.ok(transportW);
+    assert.equal(tab.sockets.length, 0);
+
+    transportW.onmessage({ data: { type: "initFailed" } });
+    assert.equal(transportW.terminated, true);
+
+    tab.advance(250);
+    await flush();
+    assert.equal(tab.sockets.length, 1);
+    assert.equal(tab.page().started.length, 1);
+  } finally {
+    globalThis.MessageChannel = prevMessageChannel;
+  }
+});
+
+

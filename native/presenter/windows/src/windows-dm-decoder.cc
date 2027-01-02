@@ -2,6 +2,7 @@
 #include "windows-dm-decoder.h"
 
 #include <codecapi.h>
+#include <dxgi.h>
 #include <mferror.h>
 #include <wmcodecdsp.h>
 
@@ -200,6 +201,35 @@ ULONG ComRefCount(IUnknown* object) {
   return object->Release();
 }
 
+struct AdapterDeviceKey {
+  ID3D11Device* device = nullptr;
+  LUID adapter_luid{};
+  bool valid = false;
+};
+
+bool SameLuid(LUID a, LUID b) { return a.LowPart == b.LowPart && a.HighPart == b.HighPart; }
+
+AdapterDeviceKey QueryDeviceKey(IMFDXGIDeviceManager* manager) {
+  AdapterDeviceKey key{};
+  if (!manager) return key;
+  HANDLE handle = nullptr;
+  if (FAILED(manager->OpenDeviceHandle(&handle))) return key;
+  ComPtr<ID3D11Device> dev;
+  if (SUCCEEDED(manager->GetVideoService(handle, IID_PPV_ARGS(&dev))) && dev) {
+    key.device = dev.Get();
+    ComPtr<IDXGIDevice> dxgi_dev;
+    ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC desc{};
+    if (SUCCEEDED(dev.As(&dxgi_dev)) && SUCCEEDED(dxgi_dev->GetAdapter(&adapter)) &&
+        SUCCEEDED(adapter->GetDesc(&desc))) {
+      key.adapter_luid = desc.AdapterLuid;
+      key.valid = true;
+    }
+  }
+  manager->CloseDeviceHandle(handle);
+  return key;
+}
+
 }  // namespace
 
 class VideoDecoder::AsyncEventPump {
@@ -258,7 +288,12 @@ class VideoDecoder::AsyncEventPump {
 };
 
 VideoDecoder::VideoDecoder() = default;
-VideoDecoder::~VideoDecoder() { Close(); }
+VideoDecoder::~VideoDecoder() {
+  Close();
+  ClearActivateCache();
+}
+
+void VideoDecoder::ClearActivateCache() { activate_cache_.clear(); }
 
 HANDLE VideoDecoder::AsyncEventHandle() const {
   return (is_async_ && async_pump_) ? async_pump_->Event() : nullptr;
@@ -323,6 +358,26 @@ HRESULT VideoDecoder::Open(IMFDXGIDeviceManager* manager, DecoderCodec codec, ui
     return OpenCandidate(manager, std::move(decoder), nullptr, codec, width, height, wanted_output);
   }
 
+  const AdapterDeviceKey key = QueryDeviceKey(manager);
+  if (key.valid) {
+    for (auto it = activate_cache_.begin(); it != activate_cache_.end(); ++it) {
+      if (it->codec == codec && it->preferred_output == wanted_output && it->device == key.device &&
+          SameLuid(it->adapter_luid, key.adapter_luid) && it->activate) {
+        ComPtr<IMFActivate> cached = it->activate;
+        ComPtr<IMFTransform> made;
+        HRESULT hr = cached->ActivateObject(IID_PPV_ARGS(&made));
+        if (SUCCEEDED(hr)) {
+          hr = OpenCandidate(manager, std::move(made), cached, codec, width, height, wanted_output);
+          if (SUCCEEDED(hr)) return S_OK;
+        } else {
+          cached->ShutdownObject();
+        }
+        activate_cache_.erase(it);
+        break;
+      }
+    }
+  }
+
   HRESULT last_hr = MF_E_TOPO_CODEC_NOT_FOUND;
   const char* last_step = EnumStepName(codec);
   const auto try_list = [&](const std::vector<ComPtr<IMFActivate>>& candidates) -> bool {
@@ -336,7 +391,21 @@ HRESULT VideoDecoder::Open(IMFDXGIDeviceManager* manager, DecoderCodec codec, ui
         continue;
       }
       hr = OpenCandidate(manager, std::move(made), candidate, codec, width, height, wanted_output);
-      if (SUCCEEDED(hr)) return true;
+      if (SUCCEEDED(hr)) {
+        if (key.valid) {
+          for (auto it = activate_cache_.begin(); it != activate_cache_.end();) {
+            if (it->device != key.device || !SameLuid(it->adapter_luid, key.adapter_luid) ||
+                (it->codec == codec && it->preferred_output == wanted_output)) {
+              it = activate_cache_.erase(it);
+            } else {
+              ++it;
+            }
+          }
+          if (activate_cache_.size() >= kMaxActivateCache) activate_cache_.erase(activate_cache_.begin());
+          activate_cache_.push_back(CachedActivate{codec, wanted_output, key.adapter_luid, key.device, candidate});
+        }
+        return true;
+      }
       last_hr = hr;
       last_step = failed_step_ ? failed_step_ : EnumStepName(codec);
     }
@@ -591,6 +660,12 @@ HRESULT VideoDecoder::PullOutput(std::vector<DecodedPicture>& out, bool& need_mo
   if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
     if (output.pSample) output.pSample->Release();
     if (FAILED(hr = SetOutputTypeForCodec())) return hr;
+    MFT_OUTPUT_STREAM_INFO info{};
+    if (SUCCEEDED(decoder_->GetOutputStreamInfo(0, &info))) {
+      provides_samples_ =
+          (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+    }
+    if (!provides_samples_) return MF_E_UNSUPPORTED_D3D_TYPE;
     ++stream_epoch_;
     return S_OK;
   }
@@ -608,6 +683,7 @@ HRESULT VideoDecoder::PullOutput(std::vector<DecodedPicture>& out, bool& need_mo
     return hr;
   picture.sample = sample;
   picture.token = static_cast<uint64_t>(time);
+  picture.stream_epoch = stream_epoch_;
   out.push_back(std::move(picture));
   return S_OK;
 }
@@ -633,11 +709,19 @@ HRESULT VideoDecoder::DispatchAsyncEvent(IMFMediaEvent* event, std::vector<Decod
 
 HRESULT VideoDecoder::Drain(std::vector<DecodedPicture>& out) {
   if (is_async_) return DrainAsync(out, false);
+  int stream_changes = 0;
   for (;;) {
     bool need_more = false;
+    const uint64_t epoch_before = stream_epoch_;
+    const size_t count_before = out.size();
     const HRESULT hr = PullOutput(out, need_more);
     if (FAILED(hr)) return hr;
     if (need_more) return S_OK;
+    if (out.size() == count_before && stream_epoch_ != epoch_before) {
+      if (++stream_changes >= 8) return MF_E_TRANSFORM_STREAM_CHANGE;
+    } else {
+      stream_changes = 0;
+    }
   }
 }
 

@@ -6,13 +6,13 @@ use crate::a11y::{mark_ambient, mark_busy, mark_disabled, mark_told, push_text_r
 use crate::appearance::{colour, rem};
 use crate::blocks::arrow_choice;
 use crate::fonts::Faces;
+use crate::text_input::{Input, InputState};
 use gpui::{
     AccessibleAction, Animation, AnimationExt, AnyElement, App, Context, ElementId, Entity,
     FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, Role,
     SharedString, StatefulInteractiveElement, Styled, Window, div, ease_in_out,
     prelude::FluentBuilder, px, relative, transparent_black,
 };
-use gpui_base::input::{Input, InputState};
 use rdx_app::look::resolve::{Block as Framed, Mode, Resolved};
 use rdx_app::look::{self, Face, Metrics, TypeRole, TypeScale};
 use rdx_app_chrome::hub::Mark;

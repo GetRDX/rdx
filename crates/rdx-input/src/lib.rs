@@ -68,6 +68,8 @@ pub enum Button {
     Primary,
     Secondary,
     Middle,
+    Back,
+    Forward,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -161,6 +163,8 @@ impl Packet {
                     0 => Button::Primary,
                     1 => Button::Secondary,
                     2 => Button::Middle,
+                    3 => Button::Back,
+                    4 => Button::Forward,
                     _ => return Err(ParseError::Field),
                 },
                 edge: match body[1] {

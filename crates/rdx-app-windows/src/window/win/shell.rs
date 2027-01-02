@@ -41,7 +41,7 @@ use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     VK_F4, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MBUTTON, VK_RBUTTON,
-    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
@@ -58,7 +58,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR,
     WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+    WM_WINDOWPOSCHANGED, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CAPTION,
+    WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
 };
 
 #[cfg(feature = "agent-mcp")]
@@ -441,6 +442,18 @@ fn wire_button(button: MouseButton) -> Button {
         MouseButton::Primary => Button::Primary,
         MouseButton::Secondary => Button::Secondary,
         MouseButton::Middle => Button::Middle,
+        MouseButton::Back => Button::Back,
+        MouseButton::Forward => Button::Forward,
+    }
+}
+
+fn xbutton_from_wparam(wparam: WPARAM) -> Option<MouseButton> {
+    const XBUTTON1_ID: u16 = 0x0001;
+    const XBUTTON2_ID: u16 = 0x0002;
+    match ((wparam.0 >> 16) & 0xffff) as u16 {
+        XBUTTON1_ID => Some(MouseButton::Back),
+        XBUTTON2_ID => Some(MouseButton::Forward),
+        _ => None,
     }
 }
 
@@ -580,7 +593,7 @@ fn held_modifiers() -> Vec<u32> {
 
 /// Whether any mouse button is down, whoever holds it.
 fn is_mouse_pressed() -> bool {
-    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
         .into_iter()
         // SAFETY: a plain query of the mouse.
         .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0)
@@ -1153,6 +1166,20 @@ impl Shell {
             WM_LBUTTONUP => self.button_up(MouseButton::Primary, at, msg, wparam, lparam),
             WM_RBUTTONUP => self.button_up(MouseButton::Secondary, at, msg, wparam, lparam),
             WM_MBUTTONUP => self.button_up(MouseButton::Middle, at, msg, wparam, lparam),
+            WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => {
+                if let Some(button) = xbutton_from_wparam(wparam) {
+                    self.button_down(button, at, msg, wparam, lparam);
+                    return Some(LRESULT(1));
+                }
+                return None;
+            }
+            WM_XBUTTONUP => {
+                if let Some(button) = xbutton_from_wparam(wparam) {
+                    self.button_up(button, at, msg, wparam, lparam);
+                    return Some(LRESULT(1));
+                }
+                return None;
+            }
             // A wheel message's position is on the screen.
             WM_MOUSEWHEEL => self.wheel_turned(wheel_delta(wparam), false, at),
             WM_MOUSEHWHEEL => self.wheel_turned(wheel_delta(wparam), true, at),
@@ -2710,6 +2737,10 @@ impl Shell {
                 self.chrome.with_model(|model| model.codec = codec);
                 self.persist(SettingsChange::Codec(codec));
             }
+            RowAction::SetScaleMode(mode) => {
+                self.chrome.with_model(|model| model.scale_mode = mode);
+                self.place();
+            }
         }
     }
 
@@ -2800,8 +2831,14 @@ impl Shell {
         let Some(picture) = self.picture.borrow().placed() else {
             return;
         };
-        let rule = if self.is_app_look() { fill } else { fit };
-        let Some(placement) = rule(self.client.get(), picture) else {
+        let client = self.client.get();
+        let placement = if self.is_app_look() {
+            fill(client, picture)
+        } else {
+            let mode = self.chrome.model_snapshot(|model| model.scale_mode);
+            crate::window::layout::place_for_mode(client, picture, mode)
+        };
+        let Some(placement) = placement else {
             return;
         };
         self.placement.set(Some(placement));
@@ -2826,11 +2863,15 @@ impl Shell {
         }
         // SAFETY: a plain query of this thread's own window.
         let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
+        let vis_x0 = placement.x.max(0.0);
+        let vis_y0 = placement.y.max(0.0);
+        let vis_x1 = (placement.x + placement.width).min(client.width as f32);
+        let vis_y1 = (placement.y + placement.height).min(client.height as f32);
         self.chrome.picture_placed(rdx_app_windows::kit::Rect::new(
-            placement.x / scale,
-            placement.y / scale,
-            placement.width / scale,
-            placement.height / scale,
+            vis_x0 / scale,
+            vis_y0 / scale,
+            (vis_x1 - vis_x0).max(0.0) / scale,
+            (vis_y1 - vis_y0).max(0.0) / scale,
         ));
     }
 

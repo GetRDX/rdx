@@ -29,13 +29,13 @@ use crate::device_sheet::{
 use crate::kit::{Kit, Press, Voice, press, size};
 use crate::live::{self, Keyboard};
 use crate::sheet::{self, Modal, Parts};
+use crate::text_input::{InputAccessibility, InputEditorStyle, InputEvent, InputState};
 use crate::told::PageLine;
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, ParentElement, Role, SharedString, StatefulInteractiveElement,
     Styled, Subscription, Task, Window, div, prelude::FluentBuilder,
 };
-use gpui_base::input::{InputAccessibility, InputEditorStyle, InputEvent, InputState};
 use rdx_app_chrome::device_sheet::{AppLine, AppsSheet, RenameSheet};
 use rdx_app_chrome::hub::{Act, Block, Mark, Page};
 use rdx_control::app_bridge::PremiumFeature;
@@ -140,8 +140,8 @@ impl DeviceSheetUi {
 
     /// The look changed: both fields take their colours from the resolver again.
     pub(super) fn restyle(&self, style: &InputEditorStyle, cx: &mut Context<Home>) {
+        let style = *style;
         for field in [&self.apps_search, &self.name_field] {
-            let style = style.clone();
             field.update(cx, |field, cx| {
                 field.set_editor_style(style);
                 cx.notify();
@@ -1166,7 +1166,7 @@ impl Home {
     ) -> Vec<AnyElement> {
         let is_idle = !rename.is_saving && !self.device_sheet.is_saving_name;
         let is_empty =
-            RenameSheet::name_for(&self.device_sheet.name_field.read(cx).value()).is_none();
+            RenameSheet::name_for(self.device_sheet.name_field.read(cx).value()).is_none();
         let mut buttons = Vec::new();
         if rename.has_given_name {
             let on_reset = is_idle

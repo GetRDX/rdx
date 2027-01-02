@@ -534,6 +534,8 @@ impl Posted {
             Button::Primary => 0,
             Button::Secondary => 1,
             Button::Middle => 2,
+            Button::Back => 3,
+            Button::Forward => 4,
         }
     }
 

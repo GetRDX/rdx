@@ -205,7 +205,7 @@ const STYLESHEET: &str = "text/css; charset=utf-8";
 pub(crate) const PAGE: &str = include_str!("../page/index.html");
 /// The page's scripts, each served at its own path under the version: the entry and the
 /// modules it imports. A path is served only if it is named here.
-pub(crate) const SCRIPTS: [(&str, &str); 21] = [
+pub(crate) const SCRIPTS: [(&str, &str); 22] = [
     ("guest.js", include_str!("../page/guest.js")),
     ("chrome.js", include_str!("../page/chrome.js")),
     ("chooser.js", include_str!("../page/chooser.js")),
@@ -227,6 +227,10 @@ pub(crate) const SCRIPTS: [(&str, &str); 21] = [
     ("sound.js", include_str!("../page/sound.js")),
     ("sound-worklet.js", include_str!("../page/sound-worklet.js")),
     ("toolbar.js", include_str!("../page/toolbar.js")),
+    (
+        "transport-worker.js",
+        include_str!("../page/transport-worker.js"),
+    ),
     ("video.js", include_str!("../page/video.js")),
     ("video-worker.js", include_str!("../page/video-worker.js")),
     ("web.js", include_str!("../page/web.js")),
@@ -2101,6 +2105,7 @@ struct Site {
     /// The Content-Security-Policy of every response: [`POLICY`], with the WebTransport
     /// endpoint's origin in `connect-src` on a splice that has one.
     policy: String,
+    transport_worker_policy: String,
 }
 
 impl Site {
@@ -2154,11 +2159,11 @@ impl Site {
         let version = version_of(&files);
         let mut html = PAGE.replace(VERSION_PLACEHOLDER, &format!("{VERSION_DIR}{version}"));
         let mut policy = POLICY.to_owned();
+        let mut transport_worker_policy = PASSWORD_WORKER_POLICY.to_owned();
         let base_root = if let Some(carriers) = carriers {
-            policy = POLICY.replace(
-                CONNECT_SELF,
-                &format!("{CONNECT_SELF} {}", carriers.origin()),
-            );
+            let connect = format!("{CONNECT_SELF} {}", carriers.origin());
+            policy = POLICY.replace(CONNECT_SELF, &connect);
+            transport_worker_policy = PASSWORD_WORKER_POLICY.replace(CONNECT_SELF, &connect);
             if carriers.is_rig() {
                 RIG_PAGE_ROOT
             } else {
@@ -2166,6 +2171,7 @@ impl Site {
             }
         } else if let Some(handouts) = handouts {
             policy = POLICY.replace(CONNECT_SELF, CONNECT_HANDOUT);
+            transport_worker_policy = PASSWORD_WORKER_POLICY.replace(CONNECT_SELF, CONNECT_HANDOUT);
             if handouts.is_rig() {
                 RIG_HANDOUT_PAGE_ROOT
             } else {
@@ -2197,6 +2203,7 @@ impl Site {
             version,
             files,
             policy,
+            transport_worker_policy,
         })
     }
 }
@@ -2242,6 +2249,7 @@ fn policy_for_asset<'a>(site: &'a Site, path: &str) -> &'a str {
     match path {
         "sound-worklet.js" | "mic-worklet.js" | "video-worker.js" => WORKER_SCRIPT_POLICY,
         "password-worker.js" => PASSWORD_WORKER_POLICY,
+        "transport-worker.js" => &site.transport_worker_policy,
         _ => &site.policy,
     }
 }
@@ -4083,6 +4091,26 @@ mod hardening_tests {
         ));
         assert!(etag_matches("*", "\"abcd1234-gz\""));
         assert!(!etag_matches("\"abcd1234-id\"", "\"abcd1234-gz\""));
+    }
+
+    #[test]
+    fn transport_worker_script_is_registered_gzipped_and_policy_scoped() {
+        let site = Site::load(None, None, None, None).expect("site load");
+        let asset = site
+            .files
+            .get("transport-worker.js")
+            .expect("transport-worker.js registered");
+        assert_eq!(asset.content_type, JAVASCRIPT);
+        assert_eq!(
+            asset.body,
+            include_str!("../page/transport-worker.js").as_bytes()
+        );
+        assert!(asset.gzip.is_some());
+        let policy = policy_for_asset(&site, "transport-worker.js");
+        assert_eq!(policy, PASSWORD_WORKER_POLICY);
+        assert!(policy.contains("'wasm-unsafe-eval'"));
+        assert!(policy.contains("worker-src 'none'"));
+        assert!(policy.contains("connect-src 'self'"));
     }
 }
 

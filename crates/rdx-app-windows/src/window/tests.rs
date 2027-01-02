@@ -833,3 +833,69 @@ fn a_frame_written_now_reaches_the_device_after_what_it_holds_and_its_latency() 
         "20 ms held and 10 ms of latency"
     );
 }
+
+#[test]
+fn scale_modes_place_fit_actual_and_fill_with_exact_pointer_inverse() {
+    use super::layout::place_for_mode;
+    use crate::input::pointer::{wire_point, Rect};
+    use rdx_app_chrome::model::ScaleMode;
+
+    let client = Size {
+        width: 1000,
+        height: 1000,
+    };
+    let picture = Size {
+        width: 1920,
+        height: 1080,
+    };
+
+    let fitted = place_for_mode(client, picture, ScaleMode::Fit).unwrap();
+    assert_eq!(fitted, fit(client, picture).unwrap());
+
+    let actual = place_for_mode(client, picture, ScaleMode::ActualSize).unwrap();
+    assert_eq!(actual.scale_x, 1.0);
+    assert_eq!(actual.scale_y, 1.0);
+    assert_eq!(actual.x, -460.0);
+    assert_eq!(actual.y, -40.0);
+    let actual_rect = Rect {
+        x: f64::from(actual.x),
+        y: f64::from(actual.y),
+        width: f64::from(actual.width),
+        height: f64::from(actual.height),
+    };
+    assert_eq!(
+        wire_point(actual_rect, 500.0, 500.0, false),
+        Some((32768, 32768))
+    );
+
+    let filled = place_for_mode(client, picture, ScaleMode::Fill).unwrap();
+    assert!((filled.height - 1000.0).abs() < 0.01);
+    assert!((filled.width - (1920.0 * 1000.0 / 1080.0)).abs() < 0.1);
+    assert!(filled.x < 0.0);
+    assert_eq!(filled.y, 0.0);
+    let filled_rect = Rect {
+        x: f64::from(filled.x),
+        y: f64::from(filled.y),
+        width: f64::from(filled.width),
+        height: f64::from(filled.height),
+    };
+    let (fx, fy) = wire_point(filled_rect, 500.0, 500.0, false).unwrap();
+    assert!(fx.abs_diff(32768) <= 4);
+    assert_eq!(fy, 32768);
+
+    let exact_client = Size {
+        width: 1080,
+        height: 1080,
+    };
+    let exact_fill = place_for_mode(exact_client, picture, ScaleMode::Fill).unwrap();
+    let exact_rect = Rect {
+        x: f64::from(exact_fill.x),
+        y: f64::from(exact_fill.y),
+        width: f64::from(exact_fill.width),
+        height: f64::from(exact_fill.height),
+    };
+    assert_eq!(
+        wire_point(exact_rect, 540.0, 540.0, false),
+        Some((32768, 32768))
+    );
+}

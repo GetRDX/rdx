@@ -17,6 +17,19 @@ registerHooks({
         source: `
           export default async function init() {}
           export class WebPassword {}
+          export class GuestTab {}
+          export class WebKey {}
+          export const StepKind = {
+            Send: 0, Answer: 1, Jpeg: 2, Pointer: 3, Pending: 4, Refused: 5, Offer: 6, Video: 7, Sound: 8,
+            QualityState: 9, Receiving: 10, LaneAnswered: 11, LaneRefused: 12, LaneKeysFailed: 13,
+            LaneSwitched: 14, LaneEnded: 15, P2pConsent: 16, P2pRtcSignal: 17, OfferExt: 18,
+            CursorKeyword: 19, CursorShape: 20, CursorUse: 21, CursorHidden: 22, PaceStats: 23, MicState: 24,
+          };
+          export function pickCodec(offered, canH264, canHevc, canAv1) {
+            if (offered & 4 && canAv1) return 3;
+            if (offered & 2 && canHevc) return 2;
+            return offered & 1 && canH264 ? 1 : 0;
+          }
         `,
       };
     }
@@ -25,6 +38,7 @@ registerHooks({
 });
 
 const { createPasswordWorkerHandler } = await import("../../page/password-worker.js");
+const { createTransportWorkerHandler } = await import("../../page/transport-worker.js");
 
 test("password-worker runs start/finish off the main thread, returns transferable last+psk, and frees password state on error or cancel", async () => {
   const posted = [];
@@ -332,3 +346,397 @@ test("video-worker decodes frames, posts done/stats to self, and repaints retain
     globalThis.requestAnimationFrame = prevRaf;
   }
 });
+
+function createPairedPorts() {
+  const makePort = (peerRef) => ({
+    onmessage: null,
+    closed: false,
+    postMessage(data) {
+      if (this.closed) return;
+      peerRef.current?.onmessage?.({ data });
+    },
+    start() {},
+    close() {
+      this.closed = true;
+    },
+  });
+  const ref1 = { current: null };
+  const ref2 = { current: null };
+  const port1 = makePort(ref2);
+  const port2 = makePort(ref1);
+  ref1.current = port1;
+  ref2.current = port2;
+  return { port1, port2 };
+}
+
+test("transport-worker hosts GuestTab and WebSocket off main thread, forwards video over MessageChannel with zero main-thread hop, and isolates secret", async () => {
+  const mainMessages = [];
+  const portMessages = [];
+  const sockets = [];
+  const tabCalls = {
+    started: [],
+    shown: [],
+    chosen: [],
+    keys: [],
+    pointers: [],
+    freed: 0,
+  };
+  const SECRET = "fragment-only-secret-never-leaked";
+
+  class FakeWebSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.bufferedAmount = 0;
+      this.sent = [];
+      this.closed = false;
+      sockets.push(this);
+    }
+    send(data) {
+      this.sent.push(data);
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+
+  let nextStep = null;
+  const FakeTab = {
+    start(id, secret, width, height, dpr, rate, codecsMask) {
+      tabCalls.started.push({ id, secret, width, height, dpr, rate, codecsMask });
+      return {
+        hello: () => new Uint8Array([1, 2]),
+        take: () => nextStep,
+        choose(codec) {
+          tabCalls.chosen.push(codec);
+          return new Uint8Array([4, codec]);
+        },
+        shown(frame) {
+          tabCalls.shown.push(frame);
+          return new Uint8Array([3, frame]);
+        },
+        key(code, isDown, isRepeat) {
+          tabCalls.keys.push([code, isDown, isRepeat]);
+          return new Uint8Array([20, isDown ? 1 : 0]);
+        },
+        pointerButtons(x, y, buttons) {
+          tabCalls.pointers.push([x, y, buttons]);
+          return new Uint8Array([17, buttons]);
+        },
+        hasFeedback: () => false,
+        offersPointer: () => true,
+        hostOffersMic: () => false,
+        free() {
+          tabCalls.freed += 1;
+        },
+      };
+    },
+  };
+
+  const Step = {
+    Send: 0,
+    Answer: 1,
+    Jpeg: 2,
+    Pointer: 3,
+    Pending: 4,
+    Refused: 5,
+    Offer: 6,
+    Video: 7,
+    Sound: 8,
+    QualityState: 9,
+    Receiving: 10,
+    LaneAnswered: 11,
+    LaneRefused: 12,
+    LaneKeysFailed: 13,
+    LaneSwitched: 14,
+    LaneEnded: 15,
+    P2pConsent: 16,
+    P2pRtcSignal: 17,
+    OfferExt: 18,
+    CursorKeyword: 19,
+    CursorShape: 20,
+    CursorUse: 21,
+    CursorHidden: 22,
+    PaceStats: 23,
+    MicState: 24,
+  };
+
+  const videoPort = {
+    onmessage: null,
+    postMessage(msg, transfer = []) {
+      portMessages.push({ msg, transfer });
+    },
+    start() {},
+    close() {},
+  };
+
+  const handle = createTransportWorkerHandler({
+    initWasm: async () => {},
+    Tab: FakeTab,
+    Step,
+    pick: (offered, canH264) => (offered & 1 && canH264 ? 1 : 0),
+    WebSocketCtor: FakeWebSocket,
+    post: (msg, transfer = []) => mainMessages.push({ msg, transfer }),
+  });
+
+  await handle({ type: "init", isRig: false });
+  assert.equal(mainMessages.at(-1).msg.type, "ready");
+  await handle({ type: "setVideoPort", port: videoPort });
+  await handle({
+    type: "openSession",
+    sessionId: 1,
+    videoSessionId: 9,
+    url: "wss://relay.example/g/LINK?side=guest",
+    routeIsUnproxied: false,
+    canWebConnectDatagrams: false,
+    isWeb: false,
+  });
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].url.includes(SECRET), false);
+
+  await handle({
+    type: "startTab",
+    sessionId: 1,
+    videoSessionId: 9,
+    mode: "guest",
+    id: "LINK",
+    secret: SECRET,
+    vp: { width: 1280, height: 720, dprPermille: 2000, displayRate: 60 },
+    codecsMask: 1,
+    decodes: { h264: true, hevc: false, av1: false, h264Hardware: true },
+  });
+  assert.equal(tabCalls.started[0].secret, SECRET);
+
+  sockets[0].readyState = FakeWebSocket.OPEN;
+  sockets[0].onopen();
+  assert.equal(sockets[0].sent.length, 1);
+  assert.deepEqual([...sockets[0].sent[0]], [1, 2]);
+
+  nextStep = { kind: Step.Answer, input: true, free() {} };
+  sockets[0].onmessage({ data: new Uint8Array([99]).buffer });
+  assert.ok(mainMessages.some((m) => m.msg.type === "step" && m.msg.kind === Step.Answer));
+
+  nextStep = { kind: Step.Offer, offered: 0x11, offersSound: false, offersKeys: true, free() {} };
+  sockets[0].onmessage({ data: new Uint8Array([98]).buffer });
+  assert.deepEqual(tabCalls.chosen, [1]);
+  assert.equal(portMessages[0].msg.type, "start");
+  assert.equal(portMessages[0].msg.sessionId, 9);
+  assert.deepEqual(portMessages[0].msg.codecs, [1]);
+
+  const encoded = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x67, 0x42]);
+  const mainCountBeforeVideo = mainMessages.length;
+  nextStep = {
+    kind: Step.Video,
+    frame: 42,
+    width: 1920,
+    height: 1080,
+    key: true,
+    videoCodec: 1,
+    codec: "avc1.640028",
+    video: () => encoded,
+    free() {},
+  };
+  sockets[0].onmessage({ data: new Uint8Array([97]).buffer });
+
+  const framePortMsg = portMessages.find((m) => m.msg.type === "frame");
+  assert.ok(framePortMsg);
+  assert.equal(framePortMsg.msg.frame, 42);
+  assert.equal(framePortMsg.msg.sessionId, 9);
+  assert.equal(framePortMsg.transfer.length, 1);
+  assert.equal(
+    mainMessages.slice(mainCountBeforeVideo).some((m) => m.msg.type === "frame" || m.msg.type === "videoFrame"),
+    false,
+  );
+
+  videoPort.onmessage({ data: { type: "done", sessionId: 9, frames: [42] } });
+  assert.deepEqual(tabCalls.shown, [42]);
+
+  await handle({ type: "inputKey", sessionId: 1, code: "KeyA", isDown: true, isRepeat: false });
+  await handle({ type: "inputPointerButtons", sessionId: 1, x: 500, y: 300, buttons: 1 });
+  assert.deepEqual(tabCalls.keys, [["KeyA", true, false]]);
+  assert.deepEqual(tabCalls.pointers, [[500, 300, 1]]);
+
+  assert.equal(JSON.stringify(mainMessages).includes(SECRET), false);
+
+  await handle({ type: "closeSession", sessionId: 1 });
+  assert.equal(tabCalls.freed, 1);
+  assert.equal(sockets[0].closed, true);
+  assert.equal(portMessages.at(-1).msg.type, "reset");
+});
+
+test("transport-worker and video-worker exchange frames and Shown ACKs directly over MessageChannel without main-thread frame hops", async () => {
+  const prevSelf = globalThis.self;
+  const prevDecoder = globalThis.VideoDecoder;
+  const prevChunk = globalThis.EncodedVideoChunk;
+  const prevRaf = globalThis.requestAnimationFrame;
+
+  const videoSelfMessages = [];
+  const mainTransportMessages = [];
+  const rafQueue = [];
+  const sockets = [];
+  const shownFrames = [];
+
+  class FakeVideoDecoder {
+    constructor({ output }) {
+      this.output = output;
+      this.state = "unconfigured";
+      this.decodeQueueSize = 0;
+    }
+    configure() {
+      this.state = "configured";
+    }
+    decode(chunk) {
+      this.output({ timestamp: chunk.timestamp, close() {} });
+    }
+    reset() {
+      this.state = "unconfigured";
+    }
+    close() {
+      this.state = "closed";
+    }
+  }
+  class FakeEncodedVideoChunk {
+    constructor(init) {
+      Object.assign(this, init);
+    }
+  }
+  class FakeWebSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.bufferedAmount = 0;
+      this.sent = [];
+      sockets.push(this);
+    }
+    send(data) {
+      this.sent.push(data);
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  let datagramVideoCallback = null;
+  const fakeSelf = {
+    onmessage: null,
+    postMessage(msg) {
+      videoSelfMessages.push(msg);
+    },
+  };
+  const fakeCanvas = {
+    width: 2,
+    height: 2,
+    getContext: (kind) => (kind === "2d" ? { drawImage() {}, clearRect() {} } : null),
+  };
+
+  globalThis.self = fakeSelf;
+  globalThis.VideoDecoder = FakeVideoDecoder;
+  globalThis.EncodedVideoChunk = FakeEncodedVideoChunk;
+  globalThis.requestAnimationFrame = (cb) => {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  };
+
+  try {
+    await import("../../page/video-worker.js?direct-port");
+    const { port1, port2 } = createPairedPorts();
+    fakeSelf.onmessage({ data: { type: "init", canvas: fakeCanvas, hidden: false } });
+    fakeSelf.onmessage({ data: { type: "setTransportPort", port: port2 } });
+
+    let nextStep = null;
+    const handleTransport = createTransportWorkerHandler({
+      initWasm: async () => {},
+      Tab: {
+        start: () => ({
+          hello: () => new Uint8Array([1]),
+          take: () => nextStep,
+          choose: (codec) => new Uint8Array([4, codec]),
+          shown: (frame) => {
+            shownFrames.push(frame);
+            return new Uint8Array([3, frame]);
+          },
+          hasFeedback: () => false,
+          free() {},
+        }),
+      },
+      Step: {
+        Send: 0, Answer: 1, Offer: 6, Video: 7, Sound: 8, Pending: 4, Pointer: 3,
+      },
+      pick: (offered, canH264) => (offered & 1 && canH264 ? 1 : 0),
+      WebSocketCtor: FakeWebSocket,
+      createLaneFn: (opts) => {
+        datagramVideoCallback = opts.video;
+        return {
+          consider() {},
+          close() {},
+          text() {},
+          isOnDatagrams: () => true,
+          isDirectP2p: () => false,
+          decodeFailed: () => false,
+          stats: () => null,
+        };
+      },
+      post: (msg) => mainTransportMessages.push(msg),
+    });
+
+    await handleTransport({ type: "init", isRig: false });
+    await handleTransport({ type: "setVideoPort", port: port1 });
+    await handleTransport({
+      type: "openSession",
+      sessionId: 1,
+      videoSessionId: 55,
+      url: "wss://relay.example/g/LINK?side=guest",
+    });
+    await handleTransport({
+      type: "startTab",
+      sessionId: 1,
+      videoSessionId: 55,
+      mode: "guest",
+      id: "LINK",
+      secret: "test-secret",
+      codecsMask: 1,
+      decodes: { h264: true, hevc: false, av1: false, h264Hardware: true },
+    });
+    sockets[0].onopen();
+
+    nextStep = { kind: 6, offered: 1, offersSound: false, offersKeys: false, free() {} };
+    sockets[0].onmessage({ data: new Uint8Array([1]).buffer });
+
+    const beforeDatagramMainCount = mainTransportMessages.length;
+    datagramVideoCallback({
+      frame: 10,
+      width: 1280,
+      height: 720,
+      key: true,
+      videoCodec: 1,
+      codec: "avc1.640028",
+      video: () => new Uint8Array([0, 0, 0, 1, 0x65]),
+    });
+
+    while (rafQueue.length > 0) rafQueue.shift()(0);
+
+    assert.deepEqual(shownFrames, [10]);
+    assert.equal(
+      videoSelfMessages.some((m) => m.type === "done"),
+      false,
+    );
+    assert.equal(
+      videoSelfMessages.some((m) => m.type === "painted" && m.frame === 10 && m.sessionId === 55),
+      true,
+    );
+    assert.equal(mainTransportMessages.length, beforeDatagramMainCount);
+
+    await handleTransport({ type: "closeSession", sessionId: 1 });
+  } finally {
+    globalThis.self = prevSelf;
+    globalThis.VideoDecoder = prevDecoder;
+    globalThis.EncodedVideoChunk = prevChunk;
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+});
+

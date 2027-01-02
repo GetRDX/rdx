@@ -101,6 +101,8 @@ fn event_button(event: &serde_json::Value) -> Button {
         0 => Button::Primary,
         1 => Button::Secondary,
         2 => Button::Middle,
+        3 => Button::Back,
+        4 => Button::Forward,
         _ => panic!(),
     }
 }
@@ -179,7 +181,7 @@ fn shared_wire_vectors_preserve_u64_and_exact_shapes() {
 fn rejects_untrusted_fields_before_dispatch() {
     let (_, grant) = active();
     for (kind, body) in [
-        (5, vec![3, 1, 0, 0, 0, 0]),
+        (5, vec![5, 1, 0, 0, 0, 0]),
         (5, vec![0, 2, 0, 0, 0, 0]),
         (6, vec![0, 3, 1]),
         (6, vec![0, 0x74, 1]),
@@ -624,5 +626,75 @@ fn older_valid_grant_shortens_authority_and_empty_release_allows_fresh_reset() {
     assert_eq!(
         controller.sink.authority.last(),
         Some(&Authority::Reset { deadline: ms(1810) })
+    );
+}
+
+#[test]
+fn back_and_forward_buttons_round_trip_and_release_on_expiry() {
+    let mut controller = Controller::new(SessionEpoch::new(42).unwrap(), ReleaseSink::default());
+    let grant = controller.tick(ms(0)).unwrap().unwrap();
+    controller.receive(&wire(grant, 1, 1, &[]), ms(0)).unwrap();
+
+    let point = Point { x: 1200, y: 3400 };
+    let back_down = crate::viewer::encode(
+        grant,
+        2,
+        Message::Input(Action::Button {
+            button: Button::Back,
+            edge: Edge::Down,
+            point,
+        }),
+    )
+    .unwrap();
+    assert_eq!(back_down.as_bytes()[30], 3);
+    assert_eq!(
+        Packet::decode(back_down.as_bytes()).unwrap().message(),
+        Message::Input(Action::Button {
+            button: Button::Back,
+            edge: Edge::Down,
+            point,
+        })
+    );
+    controller.receive(back_down.as_bytes(), ms(10)).unwrap();
+
+    let forward_down = crate::viewer::encode(
+        grant,
+        3,
+        Message::Input(Action::Button {
+            button: Button::Forward,
+            edge: Edge::Down,
+            point,
+        }),
+    )
+    .unwrap();
+    assert_eq!(forward_down.as_bytes()[30], 4);
+    assert_eq!(
+        Packet::decode(forward_down.as_bytes()).unwrap().message(),
+        Message::Input(Action::Button {
+            button: Button::Forward,
+            edge: Edge::Down,
+            point,
+        })
+    );
+    controller.receive(forward_down.as_bytes(), ms(20)).unwrap();
+
+    let unknown = wire(grant, 4, 5, &[5, 1, 0, 10, 0, 20]);
+    assert_eq!(Packet::decode(&unknown).err(), Some(ParseError::Field));
+
+    controller.tick(ms(2000)).unwrap();
+    assert_eq!(
+        controller.sink.released,
+        [
+            Action::Button {
+                button: Button::Back,
+                edge: Edge::Up,
+                point,
+            },
+            Action::Button {
+                button: Button::Forward,
+                edge: Edge::Up,
+                point,
+            },
+        ]
     );
 }

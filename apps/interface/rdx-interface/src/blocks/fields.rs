@@ -3,8 +3,8 @@
 
 use crate::appearance::{Appearance, colour};
 use crate::hub::HubEvent;
+use crate::text_input::{InputAccessibility, InputEditorStyle, InputState};
 use gpui::{App, AppContext, Entity, Role, SharedString, Window};
-use gpui_base::input::{InputAccessibility, InputEditorStyle, InputState};
 use rdx_app::look::resolve::Resolved;
 use rdx_app_chrome::hub::Field;
 use std::cell::RefCell;
@@ -34,7 +34,6 @@ impl Fields {
         let inputs = ALL
             .into_iter()
             .map(|field| {
-                let style = style.clone();
                 let input = cx.new(|cx| {
                     let mut input = InputState::new(window, cx).masked(is_concealed(field));
                     input.set_editor_style(style);
@@ -78,7 +77,6 @@ impl Fields {
     pub fn restyle(&self, resolved: &Resolved, cx: &mut App) {
         let style = editor_style(resolved);
         for input in self.inputs.0.values() {
-            let style = style.clone();
             input.update(cx, |input, cx| {
                 input.set_editor_style(style);
                 cx.notify();
@@ -135,10 +133,7 @@ fn editor_style(resolved: &Resolved) -> InputEditorStyle {
     InputEditorStyle {
         foreground: colour("fg/primary"),
         muted_foreground: colour("fg/muted"),
-        background: colour("bg/raised"),
-        border: colour("border/strong"),
         selection: colour("bg/selected"),
         caret: colour("fg/primary"),
-        ..InputEditorStyle::default()
     }
 }
