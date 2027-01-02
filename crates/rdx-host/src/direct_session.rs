@@ -2869,6 +2869,7 @@ pub(crate) mod tests {
         routes: &Arc<Routes>,
         direct: DirectSession,
     ) -> Loop<'a, Shared> {
+        let policy = rdx_host::tailscale_policy::SessionPolicy::for_session(session);
         Loop {
             session,
             shared,
@@ -2900,7 +2901,7 @@ pub(crate) mod tests {
             stills: None,
             origin: Instant::now(),
             idle_since: None,
-            policy: rdx_host::tailscale_policy::SessionPolicy::for_session(session),
+            policy,
             host_tailscale_route: None,
             tailscale_path_checked_at: None,
         }
