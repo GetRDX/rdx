@@ -1709,11 +1709,148 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("PUSH_BEFORE: ${{ github.event.before }}", job)
         self.assertIn("PUSH_SHA: ${{ github.sha }}", job)
         self.assertIn("BASE: ${{ needs.changes.outputs.base }}", job)
+        self.assertIn('python3 -I "$scanner" --message "$pr_meta"', job)
         changes = re.search(r"^  changes:\n(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)", text, re.M | re.S)
         self.assertIsNotNone(changes)
         change = changes.group(1)
         self.assertIn("ref: ${{ github.event.pull_request.head.sha || github.sha }}", change)
         self.assertIn("git merge-base origin/main HEAD", change)
+
+
+class HardenedCredentialAndPathTests(unittest.TestCase):
+    def test_expanded_provider_tokens_and_webhooks_are_rejected(self):
+        payloads = (
+            "ABIA" + "IOSFODNN7EXAMPLE",
+            "ACCA" + "IOSFODNN7EXAMPLE",
+            "ek_live" + "_" + "A" * 24,
+            "mk_test" + "_" + "B" * 24,
+            "sb_publishable" + "_" + "A" * 24,
+            "sk-proj" + "-" + "A" * 24,
+            "sk-svcacct" + "-" + "A" * 24,
+            "sk-admin" + "-" + "A" * 24,
+            "sk-" + "a" * 20 + "T3BlbkFJ" + "b" * 20,
+            "sk-ant-api03" + "-" + "A" * 24,
+            "sk-ant-oat01" + "-" + "B" * 24,
+            "AIza" + "SyA1234567890" + "abcdefghijklmnopqrstuv",
+            "GOCSPX" + "-" + "A" * 28,
+            '"private_key_' + 'id": "' + "a" * 40 + '"',
+            "cfut" + "_" + "A" * 24,
+            "cfat" + "_" + "B" * 24,
+            "npm" + "_" + "A" * 36,
+            ":_auth" + "Token=abc123def456ghi789",
+            "pypi-" + "AgEIcHlwaS5vcmc" + "A" * 32,
+            "cio" + "A" * 32,
+            "glpat" + "-" + "A" * 20,
+            "dop_v1" + "_" + "a" * 64,
+            "SG." + "A" * 22 + "." + "B" * 43,
+            "lin_api" + "_" + "A" * 40,
+            "pscale_tkn" + "_" + "A" * 32,
+            "shpat" + "_" + "a" * 32,
+            "hf" + "_" + "A" * 34,
+            "xai" + "-" + "A" * 40,
+            "gsk" + "_" + "A" * 40,
+            "r8" + "_" + "A" * 37,
+            "dp.st" + "." + "A" * 30,
+            "AGE-SECRET-KEY-1" + "Q" * 58,
+            "https://hooks.slack.com/services/" + "T12345678/B12345678/" + "A" * 24,
+            "https://discord.com/api/webhooks/" + "123456789012345678/" + "A" * 64,
+        )
+        for payload in payloads:
+            with self.subTest(prefix=payload[:12]):
+                self.assertIn("credential", privacy_check.scan(payload))
+        self.assertFalse(privacy_check.scan(":_auth" + "Token=${NPM_TOKEN}"))
+
+    def test_verified_jwt_is_rejected_while_non_jwt_base64_passes(self):
+        header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').rstrip(b"=").decode("ascii")
+        payload = base64.urlsafe_b64encode(b'{"sub":"user-1","role":"service_role"}').rstrip(b"=").decode("ascii")
+        token = f"{header}.{payload}." + "A" * 32
+        self.assertIn("credential", privacy_check.scan(token))
+
+        bad_header = base64.urlsafe_b64encode(b'{"note":"not-a-jwt"}').rstrip(b"=").decode("ascii")
+        self.assertFalse(privacy_check.scan(f"{bad_header}.{payload}." + "A" * 32))
+        self.assertFalse(privacy_check.scan("eyJnotvalidjson.eyJnotvalidjson." + "A" * 32))
+
+    def test_database_credential_urls_reject_real_hosts_and_allow_placeholders(self):
+        rejected = (
+            "postgres://dbuser:Sup3rS3cretP4ss" + "@" + "db.prod.invalid:5432/app",
+            "postgresql://admin:P4ssw0rd99" + "@" + "db.internal.invalid/rdx",
+            "rediss://default:Tok3nV4lue99" + "@" + "cache.prod.invalid:6379",
+            "mongodb+srv://app:S3cr3t9876" + "@" + "cluster0.prod.invalid/db",
+            "mysql://root:M9xK2pL7qW" + "@" + "mysql.prod.invalid:3306/db",
+        )
+        for value in rejected:
+            with self.subTest(rejected=value[:16]):
+                self.assertIn("credential", privacy_check.scan(value))
+
+        allowed_full = (
+            "postgres://dbuser:Sup3rS3cretP4ss" + "@" + "db.example.com:5432/app",
+            "postgres://dbuser:Sup3rS3cretP4ss" + "@" + "localhost:5432/app",
+            "postgres://dbuser:Sup3rS3cretP4ss" + "@" + "192.0.2.10:5432/app",
+        )
+        for value in allowed_full:
+            with self.subTest(allowed=value):
+                self.assertFalse(privacy_check.scan(value))
+
+        allowed_no_credential = (
+            "postgres://dbuser:${DB_PASSWORD}" + "@" + "db.prod.invalid:5432/app",
+            "postgres://dbuser:password" + "@" + "db.prod.invalid:5432/app",
+        )
+        for value in allowed_no_credential:
+            with self.subTest(allowed=value):
+                self.assertNotIn("credential", privacy_check.scan(value))
+
+    def test_secret_env_assignments_reject_concrete_secrets_and_allow_placeholders(self):
+        rejected = (
+            "RDX_UPDATE_SIGNING_KEY" + "=MIGHAgEAMBMGByqGSM49AgEG9876",
+            "GUEST_SPLICE_SECRET" + "=k9Xp2Lm8Qv4Zr7Wn1Yc5",
+            "AWS_SECRET_ACCESS_KEY" + "=wJalrXUtnFEMI/K7MDENG/bPxRfiCY",
+            "SUPABASE_SERVICE_ROLE_KEY" + ': "s3cr3tValu3AbCdEf123456"',
+        )
+        for value in rejected:
+            with self.subTest(rejected=value[:24]):
+                self.assertIn("credential", privacy_check.scan(value))
+
+        allowed = (
+            "RDX_UPDATE_SIGNING_KEY" + ": ${{ secrets.RDX_UPDATE_SIGNING_KEY }}",
+            "GUEST_SPLICE_SECRET" + "=synthetic-splice-secret-value-1234",
+            "RDX_ACCOUNT_ANON_KEY" + "=example-anon-key-1234567890",
+            "RDX_GUEST_TOKEN" + "=AAAAAAAAAAAAAAAAAAAA",
+            "RDX_GUEST_TOKEN" + "=test-token-1234567890",
+        )
+        for value in allowed:
+            with self.subTest(allowed=value):
+                self.assertFalse(privacy_check.scan(value))
+
+    def test_wsl_home_paths_and_expanded_secret_files_are_rejected(self):
+        self.assertIn("personal home path", privacy_check.scan("/mnt/c/" + "Users/fictional/rdx"))
+
+        for path in ("id_ecdsa", "id_dsa", "id_ed25519_sk", "id_ecdsa_sk", ".envrc", "sub/.envrc"):
+            with self.subTest(part=path):
+                self.assertIn("local artifact path", privacy_check.scan_path(path))
+
+        for path in (
+            ".netrc",
+            ".pypirc",
+            ".pgpass",
+            ".htpasswd",
+            "credentials.json",
+            "service-account.json",
+            "secrets.json",
+            "secrets.yaml",
+            "secrets.yml",
+            "google-services.json",
+            "ios/GoogleService-Info.plist",
+            "release.jks",
+            "signing.keystore",
+            "vault.kdbx",
+            "login.keychain",
+            "login.keychain-db",
+            "backup.age",
+            "cert.pkcs12",
+            "server.key",
+        ):
+            with self.subTest(secret_file=path):
+                self.assertIn("credential file path", privacy_check.scan_path(path))
 
 
 if __name__ == "__main__":
