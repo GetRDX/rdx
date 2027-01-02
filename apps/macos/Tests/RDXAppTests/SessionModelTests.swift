@@ -175,6 +175,7 @@ final class SessionModelTests: XCTestCase {
             func triggerSkydiveVoiceCommand() {}
             func selectDisplay(id: UInt8) {}
             func agentControl() {}
+            func setScaleMode(_ mode: ScaleMode) {}
         }
         let window = Window()
         let model = SessionModel()
@@ -183,5 +184,31 @@ final class SessionModelTests: XCTestCase {
         model.setPopover(.quality)
         model.setPopover(nil)
         XCTAssertEqual(window.opened, [.quality, nil])
+    }
+
+    func testScaleModeCyclesAndComputesFitOneToOneAndFillRects() {
+        XCTAssertEqual(ScaleMode.fit.next, .actualSize)
+        XCTAssertEqual(ScaleMode.actualSize.next, .fill)
+        XCTAssertEqual(ScaleMode.fill.next, .fit)
+
+        let bounds = NSSize(width: 1000, height: 1000)
+        let picture = NSSize(width: 1920, height: 1080)
+        let fitted = ScaleMode.pictureRect(bounds: bounds, picture: picture, scale: 2, mode: .fit)
+        XCTAssertEqual(fitted.width, 1000, accuracy: 0.01)
+        XCTAssertEqual(fitted.height, 562.5, accuracy: 0.01)
+        XCTAssertEqual(fitted.minX, 0, accuracy: 0.01)
+        XCTAssertEqual(fitted.minY, 218.75, accuracy: 0.01)
+
+        let actual = ScaleMode.pictureRect(bounds: bounds, picture: picture, scale: 2, mode: .actualSize)
+        XCTAssertEqual(actual.width, 960, accuracy: 0.01)
+        XCTAssertEqual(actual.height, 540, accuracy: 0.01)
+        XCTAssertEqual(actual.minX, 20, accuracy: 0.01)
+        XCTAssertEqual(actual.minY, 230, accuracy: 0.01)
+
+        let filled = ScaleMode.pictureRect(bounds: bounds, picture: picture, scale: 2, mode: .fill)
+        XCTAssertEqual(filled.height, 1000, accuracy: 0.01)
+        XCTAssertEqual(filled.width, 1777.777, accuracy: 0.01)
+        XCTAssertLessThan(filled.minX, 0)
+        XCTAssertGreaterThan(ScaleMode.presenterZoom(bounds: bounds, picture: picture, scale: 2, mode: .fill), 1.7)
     }
 }

@@ -5,8 +5,9 @@ use rdx_words::quality as words;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DeleteMenu, DestroyMenu, GetMenuItemCount, GetSystemMenu, HMENU,
-    MF_BYPOSITION, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    AppendMenuW, CreatePopupMenu, DeleteMenu, DestroyMenu, GetMenuItemCount, GetSystemMenu,
+    TrackPopupMenuEx, HMENU, MF_BYPOSITION, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
 };
 
 use crate::chrome::model::{host_quality_sections, RowAction, RowStyle, SliderRow};
@@ -42,6 +43,18 @@ impl QualityMenu {
 
     pub(super) fn action(&self, command: usize) -> Option<QualitySettings> {
         self.actions.get(&command).copied()
+    }
+
+    pub(super) fn show_popup(&mut self, hwnd: HWND, x: i32, y: i32) -> Option<QualitySettings> {
+        self.is_open = true;
+        let flags = (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY).0;
+        let chosen = unsafe { TrackPopupMenuEx(self.menu, flags, x, y, hwnd, None) };
+        self.is_open = false;
+        if chosen.0 > 0 {
+            self.action(chosen.0 as usize)
+        } else {
+            None
+        }
     }
 
     pub(super) fn refresh(

@@ -32,6 +32,7 @@ pub mod settings;
 pub mod sheet;
 pub mod slot;
 pub mod terminate;
+pub mod text_input;
 pub mod text_size;
 pub mod told;
 pub mod updates;

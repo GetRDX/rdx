@@ -13,7 +13,10 @@ use super::gl::{self, DmabufCaps, EglDmabuf, EglImage, Gl, Int, Sizei, Uint};
 use crate::colour::conversion;
 use crate::decode::{DmabufFrame, Nv12, Picture};
 use crate::egl_cache::{DmabufPlaneKey, EglImageTable, SurfaceImageKey, MAX_CACHED_SURFACES};
-use crate::pointer::fit;
+use crate::pointer::{clipped_viewport_and_uv, place, PictureScale};
+use rdx_viewer_core::frame_sink::{
+    RDX_FRAME_FILTER_AUTO, RDX_FRAME_FILTER_BILINEAR, RDX_FRAME_FILTER_SHARP,
+};
 
 const GL_PIXEL_UNPACK_BUFFER: gl::Enum = 0x88EC;
 const GL_STREAM_DRAW: gl::Enum = 0x88E0;
@@ -198,15 +201,94 @@ uniform mat3 yuv_to_rgb;
 uniform vec3 offset;
 uniform vec4 uv_clamp_y;
 uniform vec4 uv_clamp_uv;
+uniform vec4 luma_metrics;
+uniform int filter_mode;
 in vec2 coordinate;
 out vec4 colour;
+float sample_y(vec2 coord) {
+    return texture(luma, clamp(coord, uv_clamp_y.xy, uv_clamp_y.zw)).r;
+}
+float sample_y_sharp(vec2 coord) {
+    vec2 tex_size = luma_metrics.xy;
+    vec2 inv_size = luma_metrics.zw;
+    vec2 p = coord * tex_size;
+    vec2 tc = floor(p - 0.5) + 0.5;
+    vec2 f = p - tc;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0 = f2 - 0.5 * (f3 + f);
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3 = 0.5 * (f3 - f2);
+    vec2 w2 = 1.0 - w0 - w1 - w3;
+
+    vec2 w12 = w1 + w2;
+    vec2 t0 = (tc - 1.0) * inv_size;
+    vec2 t12 = (tc + w2 / w12) * inv_size;
+    vec2 t3 = (tc + 2.0) * inv_size;
+
+    float y00 = sample_y(vec2(t0.x, t0.y));
+    float y10 = sample_y(vec2(t12.x, t0.y));
+    float y20 = sample_y(vec2(t3.x, t0.y));
+
+    float y01 = sample_y(vec2(t0.x, t12.y));
+    float y11 = sample_y(vec2(t12.x, t12.y));
+    float y21 = sample_y(vec2(t3.x, t12.y));
+
+    float y02 = sample_y(vec2(t0.x, t3.y));
+    float y12 = sample_y(vec2(t12.x, t3.y));
+    float y22 = sample_y(vec2(t3.x, t3.y));
+
+    float row0 = y00 * w0.x + y10 * w12.x + y20 * w3.x;
+    float row1 = y01 * w0.x + y11 * w12.x + y21 * w3.x;
+    float row2 = y02 * w0.x + y12 * w12.x + y22 * w3.x;
+    float ye = clamp(row0 * w0.y + row1 * w12.y + row2 * w3.y, 0.0, 1.0);
+
+    float yb = sample_y(coord + vec2(0.0, -inv_size.y));
+    float yd = sample_y(coord + vec2(-inv_size.x, 0.0));
+    float yf = sample_y(coord + vec2(inv_size.x, 0.0));
+    float yh = sample_y(coord + vec2(0.0, inv_size.y));
+    float low = min(min(yb, yd), min(yf, yh));
+    float high = max(max(yb, yd), max(yf, yh));
+    float hit_low = min(low, ye) / max(4.0 * high, 1.0 / 1024.0);
+    float hit_high = (1.0 - max(high, ye)) / min(4.0 * low - 4.0, -1.0 / 1024.0);
+    float lobe = max(-0.1875, min(max(-hit_low, hit_high), 0.0)) * 0.75;
+    return clamp((lobe * (yb + yd + yf + yh) + ye) / (4.0 * lobe + 1.0), 0.0, 1.0);
+}
 void main() {
     vec2 cy = clamp(coordinate, uv_clamp_y.xy, uv_clamp_y.zw);
     vec2 cuv = clamp(coordinate, uv_clamp_uv.xy, uv_clamp_uv.zw);
-    vec3 yuv = vec3(texture(luma, cy).r, texture(chroma, cuv).rg);
+    float y = filter_mode == 1 ? sample_y_sharp(cy) : texture(luma, cy).r;
+    vec3 yuv = vec3(y, texture(chroma, cuv).rg);
     colour = vec4(clamp(yuv_to_rgb * (yuv - offset), 0.0, 1.0), 1.0);
 }
 ";
+
+pub(crate) fn resolve_sharp_filter(
+    filter: u32,
+    placed_width: f64,
+    placed_height: f64,
+    picture_width: u32,
+    picture_height: u32,
+) -> bool {
+    match filter {
+        RDX_FRAME_FILTER_BILINEAR => false,
+        RDX_FRAME_FILTER_SHARP => true,
+        _ => {
+            placed_width > f64::from(picture_width) + 0.5
+                || placed_height > f64::from(picture_height) + 0.5
+        }
+    }
+}
+
+pub(crate) fn compose_uv_crop(base: [f32; 4], sub: [f32; 4]) -> [f32; 4] {
+    [
+        base[0] * sub[0],
+        base[1] * sub[1],
+        base[2] + base[0] * sub[2],
+        base[3] + base[1] * sub[3],
+    ]
+}
 
 pub struct Renderer {
     gl: Gl,
@@ -219,6 +301,11 @@ pub struct Renderer {
     uv_crop: Int,
     uv_clamp_y: Int,
     uv_clamp_uv: Int,
+    luma_metrics: Int,
+    filter_mode: Int,
+    base_uv_crop: [f32; 4],
+    filter: u32,
+    scale_mode: PictureScale,
     /// The size of the picture in the textures, None before the first.
     picture: Option<(u32, u32)>,
     /// The longest texture edge this context takes (`GL_MAX_TEXTURE_SIZE`).
@@ -274,12 +361,14 @@ impl Renderer {
                 (gl.get_uniform_location())(program, name.as_ptr())
             };
             let (luma, chroma) = (location("luma"), location("chroma"));
-            let (yuv_to_rgb, offset, uv_crop, uv_clamp_y, uv_clamp_uv) = (
+            let (yuv_to_rgb, offset, uv_crop, uv_clamp_y, uv_clamp_uv, luma_metrics, filter_mode) = (
                 location("yuv_to_rgb"),
                 location("offset"),
                 location("uv_crop"),
                 location("uv_clamp_y"),
                 location("uv_clamp_uv"),
+                location("luma_metrics"),
+                location("filter_mode"),
             );
             (gl.use_program())(program);
             (gl.uniform_1i())(luma, 0);
@@ -287,6 +376,8 @@ impl Renderer {
             (gl.uniform_4f())(uv_crop, 1.0, 1.0, 0.0, 0.0);
             (gl.uniform_4f())(uv_clamp_y, 0.0, 0.0, 1.0, 1.0);
             (gl.uniform_4f())(uv_clamp_uv, 0.0, 0.0, 1.0, 1.0);
+            (gl.uniform_4f())(luma_metrics, 1.0, 1.0, 1.0, 1.0);
+            (gl.uniform_1i())(filter_mode, 0);
             let mut vertex_array = 0;
             (gl.gen_vertex_arrays())(1, &mut vertex_array);
             let mut largest = 0;
@@ -323,6 +414,11 @@ impl Renderer {
                 uv_crop,
                 uv_clamp_y,
                 uv_clamp_uv,
+                luma_metrics,
+                filter_mode,
+                base_uv_crop: [1.0, 1.0, 0.0, 0.0],
+                filter: RDX_FRAME_FILTER_AUTO,
+                scale_mode: PictureScale::Fit,
                 picture: None,
                 largest,
                 dmabuf_caps,
@@ -334,6 +430,14 @@ impl Renderer {
                 pbo,
             })
         }
+    }
+
+    pub fn set_filter(&mut self, filter: u32) {
+        self.filter = filter;
+    }
+
+    pub fn set_scale_mode(&mut self, mode: PictureScale) {
+        self.scale_mode = mode;
     }
 
     /// The longest picture edge this renderer draws.
@@ -440,6 +544,7 @@ impl Renderer {
                 [1.0, 1.0, 0.0, 0.0],
                 [0.0, 0.0, 1.0, 1.0],
                 [0.0, 0.0, 1.0, 1.0],
+                (picture.width, picture.height),
             );
         }
         self.dmabuf_leases[1] = self.dmabuf_leases[0].take();
@@ -620,6 +725,7 @@ impl Renderer {
                 ],
                 [yx0, yy0, yx1, yy1],
                 [ux0, uy0, ux1, uy1],
+                (dmabuf.coded_width, dmabuf.coded_height),
             );
         }
         self.picture = Some((dmabuf.width, dmabuf.height));
@@ -631,16 +737,20 @@ impl Renderer {
     ///
     /// The GL area's context is current.
     unsafe fn set_shader_uniforms(
-        &self,
+        &mut self,
         stream_colour: crate::colour::Colour,
         crop: [f32; 4],
         clamp_y: [f32; 4],
         clamp_uv: [f32; 4],
+        luma_size: (u32, u32),
     ) {
+        self.base_uv_crop = crop;
         let colour = conversion(stream_colour);
         // Row-major in Rust, column-major in GL.
         let rows = colour.rows;
         let columns: [f32; 9] = std::array::from_fn(|at| rows[at % 3][at / 3]);
+        let lw = luma_size.0.max(1) as f32;
+        let lh = luma_size.1.max(1) as f32;
         unsafe {
             (self.gl.use_program())(self.program);
             (self.gl.uniform_4f())(self.uv_crop, crop[0], crop[1], crop[2], crop[3]);
@@ -658,6 +768,7 @@ impl Renderer {
                 clamp_uv[2],
                 clamp_uv[3],
             );
+            (self.gl.uniform_4f())(self.luma_metrics, lw, lh, 1.0 / lw, 1.0 / lh);
             (self.gl.uniform_matrix_3fv())(self.yuv_to_rgb, 1, 0, columns.as_ptr());
             (self.gl.uniform_3fv())(self.offset, 1, colour.offset.as_ptr());
         }
@@ -686,21 +797,31 @@ impl Renderer {
             let Some((picture_width, picture_height)) = self.picture else {
                 return;
             };
-            let Some(place) = fit(
+            let Some(placed) = place(
                 f64::from(width),
                 f64::from(height),
                 picture_width,
                 picture_height,
+                1.0,
+                self.scale_mode,
             ) else {
                 return;
             };
-            (gl.viewport())(
-                place.x.round() as i32,
-                place.y.round() as i32,
-                place.width.round() as i32,
-                place.height.round() as i32,
+            let Some((viewport, sub_uv)) = clipped_viewport_and_uv(width, height, placed) else {
+                return;
+            };
+            let crop = compose_uv_crop(self.base_uv_crop, sub_uv);
+            let sharp = resolve_sharp_filter(
+                self.filter,
+                placed.width,
+                placed.height,
+                picture_width,
+                picture_height,
             );
+            (gl.viewport())(viewport[0], viewport[1], viewport[2], viewport[3]);
             (gl.use_program())(self.program);
+            (gl.uniform_4f())(self.uv_crop, crop[0], crop[1], crop[2], crop[3]);
+            (gl.uniform_1i())(self.filter_mode, i32::from(sharp));
             for (unit, texture) in self.textures.into_iter().enumerate() {
                 (gl.active_texture())(gl::TEXTURE0 + unit as u32);
                 (gl.bind_texture())(gl::TEXTURE_2D, texture);
@@ -763,5 +884,60 @@ unsafe fn compile(gl: &Gl, kind: gl::Enum, source: &str) -> Result<Uint, String>
             return Err("the picture's shader did not compile".to_owned());
         }
         Ok(shader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharp_filter_resolution_follows_auto_bilinear_and_sharp_rules() {
+        assert!(!resolve_sharp_filter(
+            RDX_FRAME_FILTER_BILINEAR,
+            3840.0,
+            2160.0,
+            1920,
+            1080
+        ));
+        assert!(resolve_sharp_filter(
+            RDX_FRAME_FILTER_SHARP,
+            960.0,
+            540.0,
+            1920,
+            1080
+        ));
+        assert!(resolve_sharp_filter(
+            RDX_FRAME_FILTER_AUTO,
+            2560.0,
+            1440.0,
+            1920,
+            1080
+        ));
+        assert!(!resolve_sharp_filter(
+            RDX_FRAME_FILTER_AUTO,
+            1920.0,
+            1080.0,
+            1920,
+            1080
+        ));
+        assert!(!resolve_sharp_filter(
+            RDX_FRAME_FILTER_AUTO,
+            1280.0,
+            720.0,
+            1920,
+            1080
+        ));
+    }
+
+    #[test]
+    fn compose_uv_crop_combines_dmabuf_and_viewport_subrect() {
+        let base = [0.5, 0.5, 0.25, 0.25];
+        let sub = [0.5, 1.0, 0.25, 0.0];
+        let combined = compose_uv_crop(base, sub);
+        assert!((combined[0] - 0.25).abs() < 1e-6);
+        assert!((combined[1] - 0.5).abs() < 1e-6);
+        assert!((combined[2] - 0.375).abs() < 1e-6);
+        assert!((combined[3] - 0.25).abs() < 1e-6);
     }
 }

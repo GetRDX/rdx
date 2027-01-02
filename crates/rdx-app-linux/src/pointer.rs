@@ -32,6 +32,90 @@ pub fn fit(width: f64, height: f64, picture_width: u32, picture_height: u32) -> 
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PictureScale {
+    #[default]
+    Fit,
+    ActualSize,
+    Fill,
+}
+
+pub fn place(
+    width: f64,
+    height: f64,
+    picture_width: u32,
+    picture_height: u32,
+    display_scale: f64,
+    mode: PictureScale,
+) -> Option<Rect> {
+    let (pw, ph) = (f64::from(picture_width), f64::from(picture_height));
+    if !(width > 0.0 && height > 0.0 && pw > 0.0 && ph > 0.0) {
+        return None;
+    }
+    match mode {
+        PictureScale::Fit => fit(width, height, picture_width, picture_height),
+        PictureScale::ActualSize => {
+            let scale = if display_scale.is_finite() && display_scale > 0.0 {
+                display_scale
+            } else {
+                1.0
+            };
+            let w = pw / scale;
+            let h = ph / scale;
+            Some(Rect {
+                x: (width - w) / 2.0,
+                y: (height - h) / 2.0,
+                width: w,
+                height: h,
+            })
+        }
+        PictureScale::Fill => {
+            let (filled_width, filled_height) = if width * ph >= height * pw {
+                (width, width * ph / pw)
+            } else {
+                (height * pw / ph, height)
+            };
+            Some(Rect {
+                x: (width - filled_width) / 2.0,
+                y: (height - filled_height) / 2.0,
+                width: filled_width,
+                height: filled_height,
+            })
+        }
+    }
+}
+
+pub fn clipped_viewport_and_uv(
+    view_width: i32,
+    view_height: i32,
+    placed: Rect,
+) -> Option<([i32; 4], [f32; 4])> {
+    if view_width <= 0 || view_height <= 0 || !(placed.width > 0.0 && placed.height > 0.0) {
+        return None;
+    }
+    let vw = f64::from(view_width);
+    let vh = f64::from(view_height);
+    let x0 = placed.x.max(0.0);
+    let y0 = placed.y.max(0.0);
+    let x1 = (placed.x + placed.width).min(vw);
+    let y1 = (placed.y + placed.height).min(vh);
+    if !(x1 > x0 && y1 > y0) {
+        return None;
+    }
+    let vx = x0.round() as i32;
+    let vy_top = y0.round() as i32;
+    let vx1 = x1.round() as i32;
+    let vy1_top = y1.round() as i32;
+    let vp_w = (vx1 - vx).max(1);
+    let vp_h = (vy1_top - vy_top).max(1);
+    let vy_gl = view_height - vy1_top;
+    let u0 = ((x0 - placed.x) / placed.width).clamp(0.0, 1.0) as f32;
+    let v0 = ((y0 - placed.y) / placed.height).clamp(0.0, 1.0) as f32;
+    let u_scale = ((x1 - x0) / placed.width).clamp(0.0, 1.0) as f32;
+    let v_scale = ((y1 - y0) / placed.height).clamp(0.0, 1.0) as f32;
+    Some(([vx, vy_gl, vp_w, vp_h], [u_scale, v_scale, u0, v0]))
+}
+
 /// The wire's coordinates run from 0 to this across the picture.
 const WIRE_RANGE: f64 = 65535.0;
 
@@ -56,6 +140,8 @@ pub enum MouseButton {
     Primary,
     Secondary,
     Middle,
+    Back,
+    Forward,
 }
 
 impl MouseButton {
@@ -65,6 +151,8 @@ impl MouseButton {
             1 => Some(Self::Primary),
             2 => Some(Self::Middle),
             3 => Some(Self::Secondary),
+            8 => Some(Self::Back),
+            9 => Some(Self::Forward),
             _ => None,
         }
     }
@@ -82,6 +170,8 @@ impl Buttons {
             MouseButton::Primary => 1,
             MouseButton::Secondary => 2,
             MouseButton::Middle => 4,
+            MouseButton::Back => 8,
+            MouseButton::Forward => 16,
         }
     }
 
@@ -108,6 +198,8 @@ impl Buttons {
             MouseButton::Primary,
             MouseButton::Secondary,
             MouseButton::Middle,
+            MouseButton::Back,
+            MouseButton::Forward,
         ]
         .into_iter()
         .filter(|button| down & Self::bit(*button) != 0)
@@ -297,7 +389,15 @@ mod tests {
         );
         assert!(!buttons.is_any_down());
         assert_eq!(MouseButton::from_gdk(3), Some(MouseButton::Secondary));
-        assert_eq!(MouseButton::from_gdk(8), None);
+        assert_eq!(MouseButton::from_gdk(8), Some(MouseButton::Back));
+        assert_eq!(MouseButton::from_gdk(9), Some(MouseButton::Forward));
+        assert_eq!(MouseButton::from_gdk(10), None);
+        buttons.press(MouseButton::Back);
+        buttons.press(MouseButton::Forward);
+        assert_eq!(
+            buttons.take_all(),
+            [MouseButton::Back, MouseButton::Forward]
+        );
     }
 
     #[test]
@@ -360,5 +460,41 @@ mod tests {
 
         assert_eq!(scale_cursor_rgba(4, 4, 0, 0, 0, &rgba), None);
         assert_eq!(scale_cursor_rgba(4, 4, 0, 0, 2, &rgba[..8]), None);
+    }
+
+    #[test]
+    fn scale_modes_compute_fit_actual_fill_and_pointer_inverse() {
+        let actual_2x = place(1000.0, 1000.0, 1920, 1080, 2.0, PictureScale::ActualSize).unwrap();
+        assert_eq!(
+            actual_2x,
+            Rect {
+                x: 20.0,
+                y: 230.0,
+                width: 960.0,
+                height: 540.0,
+            }
+        );
+        assert_eq!(wire_point(actual_2x, 20.0, 230.0, false), Some((0, 0)));
+        assert_eq!(
+            wire_point(actual_2x, 980.0, 770.0, false),
+            Some((65535, 65535))
+        );
+        assert_eq!(wire_point(actual_2x, 10.0, 230.0, false), None);
+
+        let filled = place(1000.0, 1000.0, 1920, 1080, 1.0, PictureScale::Fill).unwrap();
+        assert!((filled.height - 1000.0).abs() < 1e-6);
+        assert!((filled.width - (1920.0 * 1000.0 / 1080.0)).abs() < 1e-6);
+        assert!(filled.x < 0.0);
+        assert_eq!(
+            wire_point(filled, 500.0, 500.0, false),
+            Some((32768, 32768))
+        );
+
+        let (vp, uv) = clipped_viewport_and_uv(1000, 1000, filled).unwrap();
+        assert_eq!(vp, [0, 0, 1000, 1000]);
+        assert!((uv[0] - (1080.0 / 1920.0)).abs() < 1e-4);
+        assert!((uv[1] - 1.0).abs() < 1e-4);
+        assert!((uv[2] - ((1.0 - 1080.0 / 1920.0) / 2.0)).abs() < 1e-4);
+        assert!(uv[3].abs() < 1e-6);
     }
 }

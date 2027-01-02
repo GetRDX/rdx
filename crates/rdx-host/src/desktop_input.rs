@@ -85,6 +85,8 @@ const MOTION_EVENT: u32 = 5;
 const PRIMARY_BUTTON_CODE: u32 = 0;
 const SECONDARY_BUTTON_CODE: u32 = 1;
 const MIDDLE_BUTTON_CODE: u32 = 2;
+const BACK_BUTTON_CODE: u32 = 3;
+const FORWARD_BUTTON_CODE: u32 = 4;
 
 /// The most display points one [`Relative::Motion`] moves on each axis: the native layer
 /// refuses more. Mirrors `RDX_INPUT_MOTION_LIMIT` in `desktop_input.h`.
@@ -236,6 +238,8 @@ impl DesktopInput {
             Button::Primary => PRIMARY_BUTTON_CODE,
             Button::Secondary => SECONDARY_BUTTON_CODE,
             Button::Middle => MIDDLE_BUTTON_CODE,
+            Button::Back => BACK_BUTTON_CODE,
+            Button::Forward => FORWARD_BUTTON_CODE,
         };
         let bit = 1 << code;
         if edge == Edge::Down {

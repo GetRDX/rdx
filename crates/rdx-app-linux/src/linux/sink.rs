@@ -25,7 +25,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rdx_viewer_core::frame_sink::{
-    now_us, RdxFrame, RdxFrameReports, RdxFrameSink, RDX_FRAME_CODEC_H264, RDX_FRAME_KEY,
+    now_us, RdxFrame, RdxFrameReports, RdxFrameSink, RDX_FRAME_CODEC_H264, RDX_FRAME_FILTER_AUTO,
+    RDX_FRAME_KEY,
 };
 
 use crate::decode::{DecodeError, Picture, VideoDecoder};
@@ -103,6 +104,7 @@ struct Shared {
     decoders_mask: AtomicU32,
     /// Set when `decoders_mask` changes so the window re-syncs `c_sink().decoders` with the core.
     decoders_changed: AtomicBool,
+    filter: AtomicU32,
     /// The decode call under way: its attempt and when it began.
     decoding: Mutex<Option<(u32, i64)>>,
     /// An attempt's stall is reported once.
@@ -453,6 +455,14 @@ unsafe extern "C" fn sink_attempt_ended(sink: *mut c_void, attempt: u32, _reason
     called(sink, |shared| shared.ended(attempt));
 }
 
+unsafe extern "C" fn sink_set_filter(sink: *mut c_void, filter: u32) {
+    called(sink, |shared| {
+        if shared.filter.swap(filter, Ordering::AcqRel) != filter {
+            (shared.wake)();
+        }
+    });
+}
+
 /// The sink and its decode thread. The core may call into it from the attach until the
 /// detach returns, so it is dropped only after that.
 pub struct FrameSink {
@@ -485,6 +495,7 @@ impl FrameSink {
             dmabuf_supported: AtomicBool::new(false),
             decoders_mask: AtomicU32::new(decoders_mask),
             decoders_changed: AtomicBool::new(false),
+            filter: AtomicU32::new(RDX_FRAME_FILTER_AUTO),
             decoding: Mutex::default(),
             is_stall_reported: AtomicBool::new(false),
             is_done: Mutex::default(),
@@ -515,6 +526,10 @@ impl FrameSink {
         self.shared.decoders_mask.load(Ordering::Acquire)
     }
 
+    pub(crate) fn filter(&self) -> u32 {
+        self.shared.filter.load(Ordering::Acquire)
+    }
+
     /// Returns the updated decoder mask once after a fallback narrows supported codecs, so
     /// the window can re-sync `c_sink().decoders` with `rdx-viewer-core` and update chrome.
     pub(crate) fn take_decoders_changed(&self) -> Option<u32> {
@@ -536,7 +551,7 @@ impl FrameSink {
             attempt_began: Some(sink_attempt_began),
             attempt_presenting: None,
             attempt_ended: Some(sink_attempt_ended),
-            set_filter: None,
+            set_filter: Some(sink_set_filter),
             decoders: self.shared.decoders_mask.load(Ordering::Acquire),
         }
     }
@@ -972,5 +987,27 @@ mod tests {
             b"h",
         );
         assert_eq!(harness.recorder.wait_for(1), [Report::Failed(10)]);
+    }
+
+    #[test]
+    fn set_filter_updates_filter_and_wakes_window() {
+        let harness = Harness::new();
+        let c_sink = harness.sink.c_sink();
+        let set_filter = c_sink.set_filter.expect("set_filter callback");
+        assert_eq!(
+            harness.sink.filter(),
+            rdx_viewer_core::frame_sink::RDX_FRAME_FILTER_AUTO
+        );
+        unsafe {
+            set_filter(
+                c_sink.sink,
+                rdx_viewer_core::frame_sink::RDX_FRAME_FILTER_SHARP,
+            )
+        };
+        assert_eq!(
+            harness.sink.filter(),
+            rdx_viewer_core::frame_sink::RDX_FRAME_FILTER_SHARP
+        );
+        assert_eq!(harness.window.wait_for(1), [Report::Woken]);
     }
 }

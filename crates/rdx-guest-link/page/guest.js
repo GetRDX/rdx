@@ -163,6 +163,9 @@ let rendererFailed = false;
 let videoWorker = null;
 let workerReady = false;
 let workerFailed = false;
+let transportWorker = null;
+let transportWorkerFailed = false;
+let nextTransportSession = 0;
 let lastWorkerDisplayWidth = null;
 let lastWorkerDisplayHeight = null;
 let rendererSupportsSharp = false;
@@ -170,6 +173,7 @@ let nextWorkerSession = 0;
 let state = "opening";
 let quality = null;
 
+const WORKER_SENTINEL = new Uint8Array([0]);
 const AUTO_MAX_DPR = 2;
 const CONSTRAINED_MAX_DPR = 1.5;
 
@@ -196,6 +200,515 @@ function pixelsPerLayoutPixel() {
   const zoom = window.visualViewport?.scale;
   const raw = density * (Number.isFinite(zoom) && zoom > 1 ? zoom : 1);
   return Math.min(raw, maxAutoDpr());
+}
+
+function canUseTransportWorker() {
+  if (transportWorkerFailed) return false;
+  if (typeof globalThis.Worker !== "function") return false;
+  if (typeof globalThis.MessageChannel !== "function") return false;
+  if (typeof globalThis.WebSocket !== "function") return false;
+  const workerCtor = globalThis.Worker;
+  if (workerCtor.supportsTransportWorker === true) return true;
+  const isNativeFn = (fn) =>
+    typeof fn === "function" && Function.prototype.toString.call(fn).includes("[native code]");
+  return isNativeFn(workerCtor) && isNativeFn(globalThis.WebSocket);
+}
+
+function terminateTransportWorker() {
+  const worker = transportWorker;
+  transportWorker = null;
+  if (!worker) return;
+  try {
+    worker.onmessage = null;
+    worker.onerror = null;
+    worker.terminate?.();
+  } catch (_error) {
+  }
+}
+
+function createTransportProxy(worker, session) {
+  const sessionId = session.transportSessionId;
+  let closedSent = false;
+  const mirrored = {
+    readyState: 0,
+    bufferedAmount: 0,
+    offersPointer: false,
+    hostOffersMic: false,
+    hostSupportsWebRtcP2p: false,
+    canSendDatagramInput: false,
+    canSendDatagramMic: false,
+    micState: undefined,
+    micAccepts10ms: false,
+    preNegotiatedCodec: undefined,
+    datagramInputCadenceMs: null,
+    datagramInputPressure: null,
+    laneOnDatagrams: false,
+    laneDirectP2p: false,
+    laneStats: null,
+    dgStats: null,
+  };
+
+  function post(message, transfer = []) {
+    if (closedSent || transportWorker !== worker) return;
+    if (transfer.length > 0) worker.postMessage(message, transfer);
+    else worker.postMessage(message);
+  }
+
+  function closeOnce() {
+    if (closedSent) return;
+    closedSent = true;
+    mirrored.readyState = 3;
+    if (transportWorker === worker) {
+      try {
+        worker.postMessage({ type: "closeSession", sessionId });
+      } catch (_error) {
+      }
+    }
+  }
+
+  const socket = {
+    get readyState() {
+      return mirrored.readyState;
+    },
+    get bufferedAmount() {
+      return mirrored.bufferedAmount;
+    },
+    send(data) {
+      if (data === WORKER_SENTINEL) return;
+    },
+    close() {
+      closeOnce();
+    },
+  };
+
+  const tab = {
+    offersPointer: () => mirrored.offersPointer,
+    hostOffersMic: () => mirrored.hostOffersMic,
+    hostSupportsWebRtcP2p: () => mirrored.hostSupportsWebRtcP2p,
+    canSendDatagramInput: () => mirrored.canSendDatagramInput,
+    canSendDatagramMic: () => mirrored.canSendDatagramMic,
+    micState: () => mirrored.micState,
+    micAccepts10ms: () => mirrored.micAccepts10ms,
+    preNegotiatedCodec: () => mirrored.preNegotiatedCodec,
+    datagramInputCadenceMs: () => mirrored.datagramInputCadenceMs ?? 0,
+    datagramInputPressure: () => mirrored.datagramInputPressure,
+    datagramStats: () => mirrored.dgStats,
+    hasFeedback: () => false,
+    takeFeedback: () => undefined,
+    datagramPointerButtons: () => WORKER_SENTINEL,
+    datagramMotion: () => WORKER_SENTINEL,
+    datagramWheel: () => WORKER_SENTINEL,
+    datagramKey: () => WORKER_SENTINEL,
+    datagramReleaseKey: () => WORKER_SENTINEL,
+    datagramReleaseOrdinaryKey: () => WORKER_SENTINEL,
+    pointerButtons(x, y, buttons) {
+      post({ type: "inputPointerButtons", sessionId, x, y, buttons });
+      return WORKER_SENTINEL;
+    },
+    motion(dx, dy, buttons) {
+      post({ type: "inputMotion", sessionId, dx, dy, buttons });
+      return WORKER_SENTINEL;
+    },
+    wheel(dx, dy) {
+      post({ type: "inputWheel", sessionId, dx, dy });
+      return WORKER_SENTINEL;
+    },
+    key(code, isDown, isRepeat) {
+      post({ type: "inputKey", sessionId, code, isDown, isRepeat });
+      return WORKER_SENTINEL;
+    },
+    releaseKey() {
+      post({ type: "releaseKey", sessionId });
+      return null;
+    },
+    releaseOrdinaryKey() {
+      post({ type: "releaseOrdinaryKey", sessionId });
+      return null;
+    },
+    text(value) {
+      post({ type: "inputText", sessionId, text: value });
+      return WORKER_SENTINEL;
+    },
+    quality(serial, manual, scalePermille, priority, maxFps, maxBitrateKbps, reduceAudio) {
+      post({
+        type: "quality",
+        sessionId,
+        serial,
+        manual,
+        scalePermille,
+        priority,
+        maxFps,
+        maxBitrateKbps,
+        reduceAudio,
+      });
+      return WORKER_SENTINEL;
+    },
+    choose(codec) {
+      post({ type: "choose", sessionId, codec });
+      return WORKER_SENTINEL;
+    },
+    listen() {
+      post({ type: "listen", sessionId });
+      return WORKER_SENTINEL;
+    },
+    shown(frame) {
+      post({ type: "shown", sessionId, frame });
+      return WORKER_SENTINEL;
+    },
+    cursorMode(local) {
+      post({ type: "cursorMode", sessionId, local: Boolean(local) });
+      return WORKER_SENTINEL;
+    },
+    sendDiagnosticsMode(enabled) {
+      post({ type: "diagnosticsMode", sessionId, enabled: Boolean(enabled) });
+      return WORKER_SENTINEL;
+    },
+    setDatagramSrttUs(srttUs) {
+      post({ type: "setDatagramSrttUs", sessionId, srttUs });
+    },
+    setMicRequest(reqState, aecActive) {
+      post({ type: "micRequest", sessionId, state: reqState, aecActive: Boolean(aecActive) });
+      return WORKER_SENTINEL;
+    },
+    sendMicOpus(seq, captureUs, codec, flags, opusBytes) {
+      const copy = new Uint8Array(opusBytes);
+      post({ type: "micOpus", sessionId, seq, captureUs, codec, flags, bytes: copy }, [copy.buffer]);
+      return {
+        isDatagram: false,
+        bytes: () => WORKER_SENTINEL,
+        free() {},
+      };
+    },
+    p2pConsent(allow) {
+      post({ type: "p2pConsent", sessionId, allow: Boolean(allow) });
+      return WORKER_SENTINEL;
+    },
+    p2pRtcSignal(id, kind, payload) {
+      post({ type: "p2pRtcSignal", sessionId, id, kind, payload });
+      return WORKER_SENTINEL;
+    },
+    free() {
+      closeOnce();
+    },
+  };
+
+  const lane = {
+    consider: () => post({ type: "laneConsider", sessionId }),
+    close: () => post({ type: "laneClose", sessionId }),
+    onOnline: () => post({ type: "laneOnline", sessionId }),
+    onVisible: () => post({ type: "laneVisible", sessionId }),
+    isOnDatagrams: () => mirrored.laneOnDatagrams,
+    isDirectP2p: () => mirrored.laneDirectP2p,
+    canSendInput: () => mirrored.laneOnDatagrams && mirrored.canSendDatagramInput,
+    canSendMic: () => mirrored.laneOnDatagrams && mirrored.canSendDatagramMic,
+    stats: () => mirrored.laneStats,
+    decodeFailed(frame) {
+      post({ type: "laneDecodeFailed", sessionId, frame });
+      return mirrored.laneOnDatagrams;
+    },
+    sendPointerButtons(x, y, buttons) {
+      post({ type: "inputPointerButtons", sessionId, x, y, buttons });
+      return true;
+    },
+    sendMotion(dx, dy, buttons) {
+      post({ type: "inputMotion", sessionId, dx, dy, buttons });
+      return true;
+    },
+    sendWheel(dx, dy) {
+      post({ type: "inputWheel", sessionId, dx, dy });
+      return true;
+    },
+    sendKey(code, isDown, isRepeat) {
+      post({ type: "inputKey", sessionId, code, isDown, isRepeat });
+      return true;
+    },
+    sendReleaseKey() {
+      post({ type: "releaseKey", sessionId });
+      return false;
+    },
+    sendReleaseOrdinaryKey() {
+      post({ type: "releaseOrdinaryKey", sessionId });
+      return false;
+    },
+    sendMicDatagram: () => true,
+    attachWebRtcChannel(channel) {
+      if (!channel) return;
+      session.webrtcChannel = channel;
+      channel.onmessage = (event) => {
+        const raw = event?.data;
+        const copy = raw instanceof ArrayBuffer
+          ? new Uint8Array(raw)
+          : ArrayBuffer.isView(raw)
+            ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice()
+            : null;
+        if (!copy) return;
+        post({ type: "webrtcDatagram", sessionId, bytes: copy }, [copy.buffer]);
+      };
+      post({ type: "webrtcAttach", sessionId });
+    },
+    detachWebRtcChannel(channel) {
+      if (session.webrtcChannel && (!channel || session.webrtcChannel === channel)) {
+        session.webrtcChannel.onmessage = null;
+        session.webrtcChannel = null;
+      }
+      post({ type: "webrtcDetach", sessionId });
+    },
+  };
+
+  return {
+    socket,
+    tab,
+    lane,
+    applyState(next) {
+      if (!next || typeof next !== "object") return;
+      Object.assign(mirrored, next);
+    },
+    setReadyState(readyState) {
+      mirrored.readyState = readyState;
+    },
+    post,
+  };
+}
+
+function handleTransportMessage(message) {
+  if (!message) return;
+  if (message.type === "ready") return;
+  if (message.type === "initFailed") {
+    transportWorkerFailed = true;
+    terminateTransportWorker();
+    const active = current;
+    if (active && !isOver(active) && active.useTransportWorker) {
+      transportClosed(active);
+    }
+    return;
+  }
+  const session = current;
+  if (!session || isOver(session) || !session.useTransportWorker) return;
+  if (session.transportSessionId !== message.sessionId) return;
+  try {
+    switch (message.type) {
+      case "state":
+        session.transportProxy?.applyState(message.state);
+        return;
+      case "rxBytes":
+        session.stats.received(message.bytes, performance.now());
+        return;
+      case "socketOpen":
+        session.isOpen = true;
+        session.transportProxy?.setReadyState(WebSocket.OPEN);
+        if (session.ticket) waitForDirect(session, DIRECT_ANSWER_WAIT_MS);
+        return;
+      case "greeted":
+        session.hasGreeted = true;
+        armDeadline(session, INITIAL_MEDIA_MS);
+        return;
+      case "hostSpoke":
+        session.hasHostSpoken = true;
+        clearTimeout(session.directTimer);
+        session.directTimer = null;
+        return;
+      case "socketClose":
+        session.transportProxy?.setReadyState(WebSocket.CLOSED);
+        transportClosed(session, { code: message.code });
+        return;
+      case "end":
+        end(session);
+        return;
+      case "passwordNotNeeded":
+        web.password = false;
+        typedPassword = null;
+        retire(session);
+        chrome.hideCard();
+        chrome.reset();
+        chrome.setVisible(true);
+        startSession();
+        return;
+      case "passwordNeeded":
+        web.password = true;
+        typedPassword = null;
+        retire(session);
+        askPassword(PASSWORD_ASK);
+        return;
+      case "passwordAnswer":
+        passwordAnswered(session, message.answer);
+        return;
+      case "passwordApplied":
+        chrome.hideCard();
+        armDeadline(session, INITIAL_MEDIA_MS);
+        return;
+      case "passwordError":
+        finishPasswordError(session, message.error);
+        return;
+      case "streamVideo":
+        completedMedia(session);
+        if (session.video?.waitingForKey?.() && session.reception === null) waitForMedia(session);
+        return;
+      case "videoFrame":
+        completedMedia(session);
+        if (!session.video) {
+          end(session);
+          return;
+        }
+        session.ledger.received(message.frame);
+        session.video.push({
+          number: message.frame,
+          width: message.width,
+          height: message.height,
+          key: message.key,
+          format: message.format,
+          codec: message.codec,
+          bytes: message.bytes,
+        });
+        if (session.video.waitingForKey() && session.reception === null) waitForMedia(session);
+        return;
+      case "sound": {
+        const played = playSound(session, {
+          soundSeq: message.soundSeq,
+          reset: message.reset,
+          pause: message.pause,
+          sound: () => message.bytes,
+        });
+        if (!message.fromDatagram && !played) end(session);
+        return;
+      }
+      case "laneEvent":
+        switch (message.event) {
+          case "leftStream":
+            session.reception = null;
+            clearDeadline(session);
+            quality?.capAutoFps(0);
+            return;
+          case "backOnStream":
+            quality?.capAutoFps(PROXIED_AUTO_FPS_CAP);
+            waitForMedia(session);
+            return;
+          case "routeChange":
+            syncP2pChrome(session);
+            return;
+          case "webrtcFailed":
+            session.p2p?.onDirectFailed(message.fatal);
+            return;
+          case "diagEvent":
+            diagnostics.recordEvent(message.kind, message.detail);
+            return;
+          case "switched":
+            if (message.isDirectP2p) pollP2pStats(session);
+            diagnostics.recordEvent("carrier_switch", {
+              path: message.isDirectP2p ? "p2p" : "wt",
+              localType: session.p2pStats?.localType,
+              remoteType: session.p2pStats?.remoteType,
+            });
+            return;
+          default:
+            return;
+        }
+      case "webrtcSend":
+        try {
+          session.webrtcChannel?.send?.(message.bytes);
+        } catch (_error) {
+        }
+        return;
+      case "webrtcClose":
+        try {
+          session.webrtcChannel?.close?.();
+        } catch (_error) {
+        }
+        return;
+      case "step":
+        if (message.kind === StepKind.Offer && message.videoStartedOnPort) {
+          session.offersKeys = message.offersKeys === true;
+          keys.sync();
+          syncPointerLockControl(session);
+          syncMicChrome(session);
+          quality.capability((message.offered & 0x40) !== 0);
+          chrome.setQualityCapability((message.offered & 0x40) !== 0);
+          session.workerSessionId = message.videoSessionId;
+          session.activeCodec = message.codecs[0] === JPEG ? null : message.codecs[0];
+          session.videoState = { isWaitingForKey: false, isOnJpeg: false, codec: message.codecs[0] };
+          session.workerVideoStats = {
+            decodeQueueSize: 0,
+            held: 0,
+            heldAgeMs: 0,
+            presentWaitMs: 0,
+            presentDrops: 0,
+            queueFlushes: 0,
+            keyFlushes: 0,
+            recovers: 0,
+            jitterMs: 0,
+          };
+          session.video = {
+            waitingForKey: () => session.videoState.isWaitingForKey && !session.videoState.isOnJpeg,
+            isOnJpeg: () => session.videoState.isOnJpeg,
+            stats: () => ({ ...session.workerVideoStats }),
+            push() {},
+            pageHidden() {
+              videoWorker?.postMessage({ type: "hidden", hidden: true });
+            },
+            noteInput() {
+              videoWorker?.postMessage({ type: "input" });
+            },
+            stop() {
+              videoWorker?.postMessage({ type: "reset", sessionId: message.videoSessionId });
+            },
+          };
+          if (message.offersSound) {
+            decodesSound.then((isDecoded) => {
+              if (isDecoded && !isOver(session)) offerSound(session);
+            });
+          }
+          return;
+        }
+        if (message.kind === StepKind.Answer) {
+          if (typeof message.handshakeRttMs === "number") {
+            session.handshakeRttMs = message.handshakeRttMs;
+          }
+          handle(session, message);
+          return;
+        }
+        if (message.kind === StepKind.Jpeg) {
+          handle(session, { ...message, jpeg: () => message.bytes });
+          return;
+        }
+        if (message.kind === StepKind.CursorShape) {
+          handle(session, { ...message, cursorPng: () => message.png });
+          return;
+        }
+        handle(session, message);
+        return;
+      default:
+        return;
+    }
+  } catch (_error) {
+    if (session.socket && session.socket.readyState > WebSocket.OPEN) transportClosed(session);
+    else end(session);
+  }
+}
+
+function startTransportWorker() {
+  if (!canUseTransportWorker()) return null;
+  let worker = null;
+  try {
+    worker = new globalThis.Worker(new URL("./transport-worker.js", import.meta.url), { type: "module" });
+    worker.onmessage = (event) => handleTransportMessage(event.data);
+    worker.onerror = () => {
+      transportWorkerFailed = true;
+      if (transportWorker === worker) terminateTransportWorker();
+      if (current && !isOver(current) && current.useTransportWorker) {
+        transportClosed(current);
+      }
+    };
+    worker.postMessage({ type: "init", isRig });
+    if (videoWorker) {
+      const channel = new globalThis.MessageChannel();
+      worker.postMessage({ type: "setVideoPort", port: channel.port1 }, [channel.port1]);
+      videoWorker.postMessage({ type: "setTransportPort", port: channel.port2 }, [channel.port2]);
+    }
+    return worker;
+  } catch (_error) {
+    worker?.terminate?.();
+    transportWorkerFailed = true;
+    return null;
+  }
 }
 
 function handleWorkerMessage(message) {
@@ -248,14 +761,19 @@ function handleWorkerMessage(message) {
           session.videoState.codec = message.codec;
           session.videoState.isWaitingForKey = true;
         }
-        chooseCodec(session, message.codec);
+        if (message.handledByTransport) {
+          session.activeCodec = message.codec === JPEG ? null : message.codec;
+          diagnostics.recordEvent("codec_change", { codec: message.codec });
+        } else {
+          chooseCodec(session, message.codec);
+        }
         return;
       case "decodeFailed":
         if (session.videoState) {
           if (message.codec !== undefined) session.videoState.codec = message.codec;
           session.videoState.isWaitingForKey = true;
         }
-        if (!session.lane.decodeFailed(message.frame)) {
+        if (!message.handledByTransport && !session.lane.decodeFailed(message.frame)) {
           chooseCodec(session, message.codec);
         }
         return;
@@ -265,7 +783,12 @@ function handleWorkerMessage(message) {
           session.videoState.isOnJpeg = true;
           session.videoState.isWaitingForKey = false;
         }
-        chooseCodec(session, JPEG);
+        if (message.handledByTransport) {
+          session.activeCodec = null;
+          diagnostics.recordEvent("codec_change", { codec: JPEG });
+        } else {
+          chooseCodec(session, JPEG);
+        }
         return;
       default:
         return;
@@ -323,12 +846,38 @@ function ensureVideoRenderer() {
   videoWorker = startVideoWorker();
   if (!videoWorker) {
     try {
-      renderer = createPictureRenderer(canvas);
-      rendererSupportsSharp = renderer.supportsSharp;
+      const created = createPictureRenderer(canvas, {
+        onFallback({ supportsSharp }) {
+          if (renderer !== created) return;
+          rendererSupportsSharp = Boolean(supportsSharp);
+          if (quality) {
+            chrome.attachQuality({ quality, words: qualityWords(), supportsSharp: rendererSupportsSharp });
+            chrome.setQualityState(quality.effective());
+          }
+        },
+      });
+      renderer = created;
+      rendererSupportsSharp = created.supportsSharp;
+      if (created.backend === "pending") {
+        created.ready.then(
+          () => {
+            if (renderer !== created) return;
+            rendererSupportsSharp = created.supportsSharp;
+            if (quality) {
+              chrome.attachQuality({ quality, words: qualityWords(), supportsSharp: rendererSupportsSharp });
+              chrome.setQualityState(quality.effective());
+            }
+          },
+          () => {
+            if (renderer === created) rendererFailed = true;
+          },
+        );
+      }
     } catch (_error) {
       rendererFailed = true;
     }
   }
+  transportWorker = startTransportWorker();
 }
 const settingsOf = (settings) => {
   const value = {
@@ -465,6 +1014,9 @@ let isStatsPopoverOpen = false;
 function requestWorkerStats(session) {
   if (videoWorker && session.workerSessionId != null) {
     videoWorker.postMessage({ type: "stats", sessionId: session.workerSessionId });
+  }
+  if (session.useTransportWorker && transportWorker && session.transportSessionId != null) {
+    transportWorker.postMessage({ type: "pollTelemetry", sessionId: session.transportSessionId });
   }
 }
 
@@ -1081,7 +1633,11 @@ function routeChosen(chosen) {
   keys.letGo(current);
   pointer.letGo();
   current.route = UNPROXIED;
-  current.lane.consider();
+  if (current.useTransportWorker && transportWorker) {
+    transportWorker.postMessage({ type: "setRoute", sessionId: current.transportSessionId, isUnproxied: true });
+  } else {
+    current.lane.consider();
+  }
 }
 
 // The move in mid-session on a relay that hands the route out (handout spec §9.7): the session goes on while the
@@ -1780,8 +2336,21 @@ function passwordAnswered(session, answer) {
     ).then(
       ({ last, psk }) => {
         terminatePasswordWorker(session);
+        if (isOver(session)) {
+          psk?.fill?.(0);
+          return;
+        }
+        if (session.useTransportWorker && transportWorker) {
+          const pskBytes = new Uint8Array(psk);
+          const lastBytes = new Uint8Array(last);
+          psk?.fill?.(0);
+          transportWorker.postMessage(
+            { type: "applyWebPsk", sessionId: session.transportSessionId, psk: pskBytes, last: lastBytes },
+            [pskBytes.buffer, lastBytes.buffer],
+          );
+          return;
+        }
         try {
-          if (isOver(session)) return;
           session.tab.applyWebPsk(psk);
         } catch (error) {
           finishPasswordError(session, error);
@@ -2209,6 +2778,9 @@ function startSession(replacement = false, handout = null) {
     hasBeenAdmitted = false;
     sentence = DEFAULT_SENTENCE;
   }
+  const canOffloadWeb = !web || typeof globalThis.crypto?.subtle?.generateKey === "function";
+  const useTransportWorker = Boolean(transportWorker && !transportWorkerFailed && canOffloadWeb);
+  const transportSessionId = useTransportWorker ? ++nextTransportSession : null;
   const session = {
     // The route the session is on (handout spec §9.2): in handout mode the direct route only through a handout,
     // and on a single relay the one chosen.
@@ -2220,6 +2792,12 @@ function startSession(replacement = false, handout = null) {
     directTimer: null,
     socket: null,
     tab: null,
+    useTransportWorker,
+    transportSessionId,
+    transportProxy: null,
+    transportSessionOpened: false,
+    transportSocketOpened: false,
+    webrtcChannel: null,
     isOpen: false,
     hasGreeted: false,
     isGranted: false,
@@ -2271,37 +2849,44 @@ function startSession(replacement = false, handout = null) {
     lastSoundSeq: null,
   };
   session.ledger = createLedger((frame) => acknowledge(session, frame));
-  session.lane = createLane({
-    counts: datagramCounts,
-    mayTry: () => mayTryDatagrams(session),
-    hasVideo: () => session.video !== null && !session.video.isOnJpeg(),
-    isAdmitted: () => session.admitted,
-    isOver: () => isOver(session),
-    now: () => performance.now(),
-    send: (message) => {
-      if (session.socket?.readyState === WebSocket.OPEN) session.socket.send(message);
-    },
-    tab: () => session.tab,
-    video: (step) => {
-      if (session.video) handOnVideo(session, step);
-    },
-    sound: (step) => void playSound(session, step),
-    received: (length) => session.stats.received(length, performance.now()),
-    // The stream's media deadline is armed only while video is on it (spec §12.2).
-    leftStream: () => {
-      session.reception = null;
-      clearDeadline(session);
-      quality?.capAutoFps(0);
-    },
-    backOnStream: () => {
-      quality?.capAutoFps(PROXIED_AUTO_FPS_CAP);
-      waitForMedia(session);
-    },
-    onRouteChange: () => syncP2pChrome(session),
-    onWebRtcFailed: (fatal) => session.p2p?.onDirectFailed(fatal),
-    onEvent: (kind, detail) => diagnostics.recordEvent(kind, detail),
-    isRig,
-  });
+  if (useTransportWorker) {
+    const proxy = createTransportProxy(transportWorker, session);
+    session.transportProxy = proxy;
+    session.socket = proxy.socket;
+    session.lane = proxy.lane;
+  } else {
+    session.lane = createLane({
+      counts: datagramCounts,
+      mayTry: () => mayTryDatagrams(session),
+      hasVideo: () => session.video !== null && !session.video.isOnJpeg(),
+      isAdmitted: () => session.admitted,
+      isOver: () => isOver(session),
+      now: () => performance.now(),
+      send: (message) => {
+        if (session.socket?.readyState === WebSocket.OPEN) session.socket.send(message);
+      },
+      tab: () => session.tab,
+      video: (step) => {
+        if (session.video) handOnVideo(session, step);
+      },
+      sound: (step) => void playSound(session, step),
+      received: (length) => session.stats.received(length, performance.now()),
+      // The stream's media deadline is armed only while video is on it (spec §12.2).
+      leftStream: () => {
+        session.reception = null;
+        clearDeadline(session);
+        quality?.capAutoFps(0);
+      },
+      backOnStream: () => {
+        quality?.capAutoFps(PROXIED_AUTO_FPS_CAP);
+        waitForMedia(session);
+      },
+      onRouteChange: () => syncP2pChrome(session),
+      onWebRtcFailed: (fatal) => session.p2p?.onDirectFailed(fatal),
+      onEvent: (kind, detail) => diagnostics.recordEvent(kind, detail),
+      isRig,
+    });
+  }
   session.p2p = createP2pController({
     relayStun,
     storageKey: web ? p2pStorageKey(web.host) : null,
@@ -2393,6 +2978,128 @@ function startEarlyWebGrant(session) {
   };
 }
 
+function ensureTransportSessionOpened(session, url = null) {
+  if (!session.useTransportWorker || !transportWorker) return;
+  const videoSessionId = session.workerSessionId ?? ++nextWorkerSession;
+  session.workerSessionId = videoSessionId;
+  if (!session.transportSessionOpened) {
+    session.transportSessionOpened = true;
+    if (url) session.transportSocketOpened = true;
+    transportWorker.postMessage({
+      type: "openSession",
+      sessionId: session.transportSessionId,
+      videoSessionId,
+      url,
+      ticket: session.ticket,
+      routeIsUnproxied: session.route === UNPROXIED,
+      canWebConnectDatagrams,
+      isWeb: Boolean(web),
+      decodes: resolvedDecodesVideo,
+    });
+  } else if (url && !session.transportSocketOpened) {
+    session.transportSocketOpened = true;
+    transportWorker.postMessage({
+      type: "openSocket",
+      sessionId: session.transportSessionId,
+      url,
+      ticket: session.ticket,
+    });
+  }
+}
+
+async function startTransportWebTab(session, codecsMask, decodes, preflight = null) {
+  let early = null;
+  if (preflight) {
+    if (preflight.hasStartedFetch()) {
+      early = await preflight.promise;
+    } else {
+      preflight.cancel();
+    }
+  }
+  let browserKey = early?.browserKey ?? null;
+  let pwId = null;
+  try {
+    let grantPromise;
+    if (early) {
+      grantPromise = early.grantPromise;
+    } else {
+      browserKey = await makeBrowserKey();
+      if (!browserKey) {
+        throw new Error("browser key unavailable");
+      }
+      grantPromise = fetchGrant({ fetch: globalThis.fetch.bind(globalThis), web, browserKey: browserKey.publicKey });
+    }
+    let passwordStartPromise = null;
+    if (web.password && ensurePasswordWorker(session)) {
+      pwId = nextPasswordId++;
+      passwordStartPromise = passwordWorkerRpc(session, { type: "start", id: pwId, password: typedPassword ?? "" }).catch(() => null);
+    }
+    const answer = await grantPromise;
+    if (isOver(session)) return null;
+    if (!answer.ok) {
+      sentence = webSentence(answer.reason);
+      if (session.replacement && TRANSIENT_WEB_GRANT_ERRORS.has(answer.reason)) {
+        transportClosed(session);
+      } else {
+        end(session);
+      }
+      return null;
+    }
+    session.grant = answer.grant;
+    const vp = initialViewport();
+    const privateKey = new Uint8Array(browserKey.privateKey);
+    browserKey.wipe();
+    browserKey = null;
+    const hostKey = new Uint8Array(answer.hostKey);
+    const grant = new Uint8Array(answer.grant);
+    const transfers = [privateKey.buffer, hostKey.buffer, grant.buffer];
+    const webArgs = { privateKey, hostKey, grant };
+    if (passwordStartPromise) {
+      const started = await passwordStartPromise;
+      if (started?.request) {
+        if (isOver(session)) {
+          privateKey.fill(0);
+          return null;
+        }
+        const request = new Uint8Array(started.request);
+        webArgs.passwordRequest = request;
+        transfers.push(request.buffer);
+        session.passwordWorkerId = pwId;
+        pwId = null;
+        session.awaitsPassword = true;
+      } else {
+        terminatePasswordWorker(session);
+        pwId = null;
+        if (web.password) {
+          webArgs.password = typedPassword ?? "";
+          session.awaitsPassword = true;
+        }
+      }
+    } else if (web.password) {
+      webArgs.password = typedPassword ?? "";
+      session.awaitsPassword = true;
+    }
+    ensureTransportSessionOpened(session, null);
+    transportWorker.postMessage(
+      {
+        type: "startTab",
+        sessionId: session.transportSessionId,
+        videoSessionId: session.workerSessionId,
+        mode: "web",
+        vp,
+        codecsMask,
+        decodes,
+        webArgs,
+      },
+      transfers,
+    );
+    return session.transportProxy.tab;
+  } finally {
+    if (pwId !== null) terminatePasswordWorker(session);
+    browserKey?.wipe?.();
+  }
+}
+
 function initSessionTab(session, preflight = null) {
   packageLoaded.then(async (isLoaded) => {
     if (isOver(session)) {
@@ -2435,9 +3142,29 @@ function initSessionTab(session, preflight = null) {
       if (isOver(session)) return;
       const codecsMask = codecMaskOf(decodes);
       const vp = initialViewport();
-      session.tab = web
-        ? await webTab(session, codecsMask, preflight)
-        : GuestTab.start(id, secret, vp?.width, vp?.height, vp?.dprPermille, vp?.displayRate, codecsMask);
+      if (session.useTransportWorker && transportWorker) {
+        if (web) {
+          session.tab = await startTransportWebTab(session, codecsMask, decodes, preflight);
+        } else {
+          ensureTransportSessionOpened(session, null);
+          transportWorker.postMessage({
+            type: "startTab",
+            sessionId: session.transportSessionId,
+            videoSessionId: session.workerSessionId,
+            mode: "guest",
+            id,
+            secret,
+            vp,
+            codecsMask,
+            decodes,
+          });
+          session.tab = session.transportProxy.tab;
+        }
+      } else {
+        session.tab = web
+          ? await webTab(session, codecsMask, preflight)
+          : GuestTab.start(id, secret, vp?.width, vp?.height, vp?.dprPermille, vp?.displayRate, codecsMask);
+      }
     } catch (_error) {
       end(session);
       return;
@@ -2449,6 +3176,10 @@ function initSessionTab(session, preflight = null) {
     if (isOver(session)) {
       session.tab?.free();
       session.tab = null;
+      return;
+    }
+    if (session.useTransportWorker) {
+      if (web && !session.transportSocketOpened) openSocket(session);
       return;
     }
     if (web && !session.socket) openSocket(session);
@@ -2545,6 +3276,12 @@ async function webTab(session, codecsMask, preflight = null) {
 }
 
 function openSocket(session) {
+  if (session.useTransportWorker && transportWorker) {
+    session.pacer = makePacer(session);
+    if (session.ticket) waitForDirect(session, DIRECT_OPEN_WAIT_MS);
+    ensureTransportSessionOpened(session, session.url);
+    return;
+  }
   try {
     session.socket = new WebSocket(session.url);
   } catch (_error) {
@@ -2663,6 +3400,7 @@ window.addEventListener("blur", () => {
 window.addEventListener("online", () => {
   if (state === "reconnecting" && document.visibilityState === "visible") {
     resetDatagramBackoff(datagramCounts);
+    transportWorker?.postMessage({ type: "resetDatagramBackoff" });
     if (recovery) recovery.backoff = 0;
     resumeRecovery(true);
   } else if (current && !isOver(current) && current.admitted) {

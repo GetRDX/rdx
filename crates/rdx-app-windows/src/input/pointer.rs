@@ -36,12 +36,16 @@ pub enum MouseButton {
     Primary,
     Secondary,
     Middle,
+    Back,
+    Forward,
 }
 
-const BUTTONS: [MouseButton; 3] = [
+const BUTTONS: [MouseButton; 5] = [
     MouseButton::Primary,
     MouseButton::Secondary,
     MouseButton::Middle,
+    MouseButton::Back,
+    MouseButton::Forward,
 ];
 
 /// The buttons that went down over the picture and are not up yet.
@@ -56,6 +60,8 @@ impl Buttons {
             MouseButton::Primary => 1,
             MouseButton::Secondary => 2,
             MouseButton::Middle => 4,
+            MouseButton::Back => 8,
+            MouseButton::Forward => 16,
         }
     }
 

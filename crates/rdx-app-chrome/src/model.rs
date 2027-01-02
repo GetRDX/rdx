@@ -227,6 +227,42 @@ fn nearest_stop<T: Copy + Into<u32>>(stops: &[T], value: u32) -> u32 {
     u32::try_from(nearest).unwrap_or(0)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScaleMode {
+    #[default]
+    Fit,
+    ActualSize,
+    Fill,
+}
+
+impl ScaleMode {
+    pub const ALL: [ScaleMode; 3] = [Self::Fit, Self::ActualSize, Self::Fill];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Fit => Self::ActualSize,
+            Self::ActualSize => Self::Fill,
+            Self::Fill => Self::Fit,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit",
+            Self::ActualSize => "1:1",
+            Self::Fill => "Fill",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Fit => "scale-mode-fit",
+            Self::ActualSize => "scale-mode-actual",
+            Self::Fill => "scale-mode-fill",
+        }
+    }
+}
+
 /// What a row does when it is chosen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowAction {
@@ -265,6 +301,7 @@ pub enum RowAction {
     SetFrameRateCap(u8),
     /// The codec the next sessions ask every host for; None is Automatic.
     SetCodec(Option<VideoCodec>),
+    SetScaleMode(ScaleMode),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,6 +374,7 @@ pub struct SessionModel {
     pub is_swap_offered: bool,
     pub is_swap_on: bool,
     pub pointer_mode: CursorMode,
+    pub scale_mode: ScaleMode,
     pub is_media_inside_tailscale: bool,
     pub is_showing_statistics: bool,
     /// Whether the session keeps both clipboards in step, as the core goes by it.
@@ -407,6 +445,7 @@ impl Default for SessionModel {
             is_swap_offered: false,
             is_swap_on: false,
             pointer_mode: CursorMode::Local,
+            scale_mode: ScaleMode::Fit,
             is_media_inside_tailscale: false,
             is_showing_statistics: false,
             is_clipboard_syncing: false,
@@ -846,6 +885,24 @@ impl SessionModel {
             self.has_feature("audio"),
             self.scale_slider(settings),
         );
+        if !self.is_app_stream {
+            let rows = ScaleMode::ALL
+                .into_iter()
+                .map(|mode| {
+                    radio(
+                        mode.id().to_owned(),
+                        mode.label().to_owned(),
+                        self.scale_mode == mode,
+                    )(RowAction::SetScaleMode(mode))
+                })
+                .collect();
+            sections.push(MenuSection {
+                id: "scale-mode",
+                heading: Some("View scale".to_owned()),
+                note: None,
+                rows,
+            });
+        }
         sections.push(MenuSection {
             id: "quality-view",
             heading: None,
@@ -1889,6 +1946,9 @@ mod tests {
                 "sharp-text",
                 "smooth-motion",
                 "low-bandwidth",
+                "scale-mode-fit",
+                "scale-mode-actual",
+                "scale-mode-fill",
                 "statistics",
                 "frame-rate-0",
                 "frame-rate-30",
@@ -1940,8 +2000,10 @@ mod tests {
             ..SessionModel::default()
         };
         for (id, is_enabled) in enabled(&unsupported) {
-            let is_viewers_own =
-                id == "statistics" || id.starts_with("frame-rate-") || id.starts_with("codec-");
+            let is_viewers_own = id == "statistics"
+                || id.starts_with("scale-mode-")
+                || id.starts_with("frame-rate-")
+                || id.starts_with("codec-");
             assert_eq!(is_enabled, is_viewers_own, "{id}");
         }
         let sections = unsupported.sections(Popover::Quality);
@@ -2751,5 +2813,28 @@ mod tests {
             .unwrap();
         assert!(!mic_off.is_live);
         assert_eq!(mic_off.glyph, GLYPH_MIC_OFF);
+    }
+
+    #[test]
+    fn scale_mode_cycles_and_appears_in_quality_popover_except_for_app_stream() {
+        assert_eq!(ScaleMode::Fit.next(), ScaleMode::ActualSize);
+        assert_eq!(ScaleMode::ActualSize.next(), ScaleMode::Fill);
+        assert_eq!(ScaleMode::Fill.next(), ScaleMode::Fit);
+
+        let mut model = SessionModel::default();
+        assert_eq!(model.scale_mode, ScaleMode::Fit);
+        let fit_row = row(&model, Popover::Quality, "scale-mode-fit").unwrap();
+        assert_eq!(fit_row.style, RowStyle::Radio(true));
+        assert_eq!(fit_row.action, RowAction::SetScaleMode(ScaleMode::Fit));
+        let fill_row = row(&model, Popover::Quality, "scale-mode-fill").unwrap();
+        assert_eq!(fill_row.style, RowStyle::Radio(false));
+        assert_eq!(fill_row.action, RowAction::SetScaleMode(ScaleMode::Fill));
+
+        model.scale_mode = ScaleMode::ActualSize;
+        let actual_row = row(&model, Popover::Quality, "scale-mode-actual").unwrap();
+        assert_eq!(actual_row.style, RowStyle::Radio(true));
+
+        model.is_app_stream = true;
+        assert!(row(&model, Popover::Quality, "scale-mode-fit").is_none());
     }
 }

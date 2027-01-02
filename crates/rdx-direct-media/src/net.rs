@@ -7,6 +7,7 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::AtomicBool;
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
@@ -563,6 +564,71 @@ pub(crate) fn send_host_now(
     .map_err(|error| host_send_class(error.raw_os_error(), destination.is_none()))
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", windows, test))]
+const GSO_MAX_SEGMENTS: usize = 64;
+#[cfg(any(target_os = "linux", target_os = "android", windows, test))]
+const GSO_MAX_PAYLOAD: usize = 65_535 - 48;
+
+#[cfg(any(target_os = "linux", target_os = "android", windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GsoPacketMeta {
+    peer: u64,
+    ecn: Ecn,
+    len: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GsoRun {
+    start: usize,
+    end: usize,
+    segment_size: u16,
+    total_bytes: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", windows, test))]
+fn next_gso_run_by<T>(
+    items: &[T],
+    start: usize,
+    mut meta: impl FnMut(&T) -> GsoPacketMeta,
+) -> Option<GsoRun> {
+    let first = meta(items.get(start)?);
+    if first.len == 0 || first.len > usize::from(u16::MAX) || first.len > GSO_MAX_PAYLOAD {
+        return None;
+    }
+    let seg_len = first.len;
+    let mut end = start + 1;
+    let mut total_bytes = seg_len;
+    while end < items.len() && (end - start) < GSO_MAX_SEGMENTS {
+        let next = meta(&items[end]);
+        if next.peer != first.peer || next.ecn != first.ecn || next.len == 0 {
+            break;
+        }
+        if total_bytes + next.len > GSO_MAX_PAYLOAD {
+            break;
+        }
+        if next.len == seg_len {
+            total_bytes += next.len;
+            end += 1;
+        } else if next.len < seg_len {
+            total_bytes += next.len;
+            end += 1;
+            break;
+        } else {
+            break;
+        }
+    }
+    if end - start < 2 {
+        return None;
+    }
+    Some(GsoRun {
+        start,
+        end,
+        segment_size: seg_len as u16,
+        total_bytes,
+    })
+}
+
 /// Sends a burst of host datagrams in one platform batch where supported (`sendmmsg` on Linux/Android)
 /// or a tight single-lock loop elsewhere. When `ect1` is true on Windows, marks each datagram with
 /// per-packet `WSASendMsg` (`IP_ECN` / `IPV6_ECN = 1`); on Unix platforms outgoing ECT(1) is set at
@@ -571,21 +637,19 @@ pub(crate) fn send_host_batch(
     socket: &Socket,
     packets: &[&[u8]],
     destination: Option<&SockAddr>,
-    #[cfg_attr(not(windows), allow(unused_variables))] ect1: bool,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android", windows)),
+        allow(unused_variables)
+    )]
+    ect1: bool,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android", windows)),
+        allow(unused_variables)
+    )]
+    gso_disabled: &AtomicBool,
 ) -> (usize, Option<SendErrorClass>) {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    return platform::send_host_batch(socket, packets, destination);
-    #[cfg(windows)]
-    {
-        let mut sent = 0;
-        for packet in packets {
-            match send_host_ect1(socket, packet, destination, ect1) {
-                Ok(()) => sent += 1,
-                Err(error) => return (sent, Some(error)),
-            }
-        }
-        (sent, None)
-    }
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    return platform::send_host_batch(socket, packets, destination, ect1, gso_disabled);
     #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
         let mut sent = 0;
@@ -596,6 +660,15 @@ pub(crate) fn send_host_batch(
             }
         }
         (sent, None)
+    }
+}
+
+pub(crate) fn enable_viewer_gro(
+    #[cfg_attr(not(windows), allow(unused_variables))] socket: &Socket,
+) {
+    #[cfg(windows)]
+    {
+        let _ = platform::enable_recv_gro(socket);
     }
 }
 
@@ -644,16 +717,34 @@ pub(crate) fn send_host_voice_now(
 /// Reusable receive batch for `receive_batch` (`recvmmsg` on Linux/Android, single-packet wrapper elsewhere).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) const RECV_BATCH_MAX: usize = 32;
+#[cfg(windows)]
+const WIN_RECV_BATCH_MAX: usize = 64;
+#[cfg(windows)]
+const WIN_GRO_MAX_COALESCED_SIZE: u32 = 65_535;
+#[cfg(windows)]
+const WIN_GRO_BUF_LEN: usize = 65_536;
 
 pub(crate) struct RecvBatch {
     bufs: Vec<u8>,
     stride: usize,
     items: Vec<RecvBatchItem>,
+    #[cfg(windows)]
+    gro_socket: Option<usize>,
+    #[cfg(windows)]
+    pending_socket: Option<usize>,
+    #[cfg(windows)]
+    pending_offset: usize,
+    #[cfg(windows)]
+    pending_end: usize,
+    #[cfg(windows)]
+    pending_seg_size: usize,
+    #[cfg(windows)]
+    pending_ecn: Ecn,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RecvBatchItem {
-    pub slot: usize,
+    pub offset: usize,
     pub length: usize,
     pub kernel_us: Option<i64>,
     pub ecn: Ecn,
@@ -668,16 +759,68 @@ pub(crate) enum RecvBatchStep {
     Failed,
 }
 
+#[cfg(any(windows, test))]
+fn push_coalesced_items(
+    items: &mut Vec<RecvBatchItem>,
+    offset: &mut usize,
+    total_len: usize,
+    seg_size: usize,
+    max_datagram_buf: usize,
+    ecn: Ecn,
+    max_items: usize,
+) {
+    if seg_size == 0 {
+        return;
+    }
+    while *offset < total_len && items.len() < max_items {
+        let remaining = total_len - *offset;
+        let len = remaining.min(seg_size);
+        let item_offset = *offset;
+        *offset += len;
+        if len >= max_datagram_buf {
+            items.push(RecvBatchItem {
+                offset: item_offset,
+                length: 0,
+                kernel_us: None,
+                ecn: Ecn::NotEct,
+                oversize: true,
+            });
+        } else {
+            items.push(RecvBatchItem {
+                offset: item_offset,
+                length: len,
+                kernel_us: None,
+                ecn,
+                oversize: false,
+            });
+        }
+    }
+}
+
 impl RecvBatch {
     pub(crate) fn new(slot_len: usize) -> Self {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let slots = RECV_BATCH_MAX;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let slots = 1;
+        let (buf_len, item_cap) = (RECV_BATCH_MAX * slot_len, RECV_BATCH_MAX);
+        #[cfg(windows)]
+        let (buf_len, item_cap) = (slot_len.max(WIN_GRO_BUF_LEN), WIN_RECV_BATCH_MAX);
+        #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+        let (buf_len, item_cap) = (slot_len, 1);
         Self {
-            bufs: vec![0u8; slots * slot_len],
+            bufs: vec![0u8; buf_len],
             stride: slot_len,
-            items: Vec::with_capacity(slots),
+            items: Vec::with_capacity(item_cap),
+            #[cfg(windows)]
+            gro_socket: None,
+            #[cfg(windows)]
+            pending_socket: None,
+            #[cfg(windows)]
+            pending_offset: 0,
+            #[cfg(windows)]
+            pending_end: 0,
+            #[cfg(windows)]
+            pending_seg_size: 0,
+            #[cfg(windows)]
+            pending_ecn: Ecn::NotEct,
         }
     }
 
@@ -687,28 +830,22 @@ impl RecvBatch {
 
     #[cfg(any(test, feature = "impair"))]
     pub(crate) fn payload(&self, item: &RecvBatchItem) -> &[u8] {
-        let start = item.slot * self.stride;
-        &self.bufs[start..start + item.length]
+        &self.bufs[item.offset..item.offset + item.length]
     }
 
     pub(crate) fn payload_mut(&mut self, item: RecvBatchItem) -> &mut [u8] {
-        let start = item.slot * self.stride;
-        &mut self.bufs[start..start + item.length]
+        &mut self.bufs[item.offset..item.offset + item.length]
     }
 }
 
 pub(crate) fn receive_batch(socket: &Socket, batch: &mut RecvBatch) -> RecvBatchStep {
     batch.items.clear();
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     return platform::receive_batch(socket, batch);
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
         let stride = batch.stride;
-        #[cfg(windows)]
-        let step = platform::receive_with_ecn(socket, &mut batch.bufs[..stride]);
-        #[cfg(not(windows))]
-        let step = receive(socket, &mut batch.bufs[..stride]);
-        match step {
+        match receive(socket, &mut batch.bufs[..stride]) {
             Received::Datagram {
                 length,
                 source: _,
@@ -716,7 +853,7 @@ pub(crate) fn receive_batch(socket: &Socket, batch: &mut RecvBatch) -> RecvBatch
                 ecn,
             } => {
                 batch.items.push(RecvBatchItem {
-                    slot: 0,
+                    offset: 0,
                     length,
                     kernel_us,
                     ecn,
@@ -726,7 +863,7 @@ pub(crate) fn receive_batch(socket: &Socket, batch: &mut RecvBatch) -> RecvBatch
             }
             Received::Oversize => {
                 batch.items.push(RecvBatchItem {
-                    slot: 0,
+                    offset: 0,
                     length: 0,
                     kernel_us: None,
                     ecn: Ecn::NotEct,
@@ -1206,6 +1343,8 @@ mod platform {
 mod platform {
     use std::io;
     use std::os::fd::AsRawFd;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1213,6 +1352,9 @@ mod platform {
     use socket2::Socket;
 
     use super::{ReceiveClass, Role, Woken};
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) const UDP_SEGMENT: libc::c_int = 103;
 
     pub(super) const NONBLOCKING_FLAGS: libc::c_int = libc::MSG_DONTWAIT;
     /// `send_host_now`'s flags: Linux's UDP send takes no lock another sender holds, so `MSG_DONTWAIT` refuses only
@@ -1412,23 +1554,154 @@ mod platform {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(super) fn send_host_batch(
+    fn is_ipv4_target(socket: &Socket, destination: Option<&SockAddr>) -> bool {
+        match destination {
+            Some(dest) => dest.is_ipv4(),
+            None => socket
+                .local_addr()
+                .ok()
+                .and_then(|addr| addr.as_socket())
+                .is_none_or(|addr| addr.is_ipv4()),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn is_gso_fallback_errno(code: i32) -> bool {
+        matches!(
+            code,
+            libc::EIO
+                | libc::EINVAL
+                | libc::ENOPROTOOPT
+                | libc::EOPNOTSUPP
+                | libc::EMSGSIZE
+                | libc::EPERM
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe fn write_ecn_cmsg(hdr: *mut libc::cmsghdr, is_ipv4: bool) {
+        if is_ipv4 {
+            (*hdr).cmsg_level = libc::IPPROTO_IP;
+            (*hdr).cmsg_type = libc::IP_TOS;
+            (*hdr).cmsg_len = libc::CMSG_LEN(1) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(hdr).cast::<u8>(), 0x81u8);
+        } else {
+            (*hdr).cmsg_level = libc::IPPROTO_IPV6;
+            (*hdr).cmsg_type = libc::IPV6_TCLASS;
+            (*hdr).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
+            std::ptr::write_unaligned(
+                libc::CMSG_DATA(hdr) as *mut libc::c_int,
+                0x81 as libc::c_int,
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn send_host_gso(
         socket: &Socket,
         packets: &[&[u8]],
         destination: Option<&SockAddr>,
+        segment_size: u16,
+        ect1: bool,
+    ) -> Result<(), io::Error> {
+        debug_assert!(packets.len() >= 2 && packets.len() <= super::GSO_MAX_SEGMENTS);
+        let mut iovs = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }; super::GSO_MAX_SEGMENTS];
+        for (idx, pkt) in packets.iter().enumerate() {
+            iovs[idx] = libc::iovec {
+                iov_base: pkt.as_ptr() as *mut libc::c_void,
+                iov_len: pkt.len(),
+            };
+        }
+        let is_ipv4 = is_ipv4_target(socket, destination);
+        let include_ecn = ect1 && !SENDMSG_DSCP_UNSUPPORTED.load(Ordering::Relaxed);
+        let mut control = [0u64; 8];
+        let rc = unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = iovs.as_mut_ptr();
+            msg.msg_iovlen = packets.len() as _;
+            if let Some(dest) = destination {
+                msg.msg_name = dest.as_ptr() as *mut libc::c_void;
+                msg.msg_namelen = dest.len();
+            }
+            let seg_space = libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize;
+            let ecn_space = if include_ecn {
+                if is_ipv4 {
+                    libc::CMSG_SPACE(1) as usize
+                } else {
+                    libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as usize
+                }
+            } else {
+                0
+            };
+            let total_space = seg_space + ecn_space;
+            debug_assert!(total_space <= std::mem::size_of_val(&control));
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = total_space as _;
+            let first = libc::CMSG_FIRSTHDR(&msg);
+            if !first.is_null() {
+                (*first).cmsg_level = libc::SOL_UDP;
+                (*first).cmsg_type = UDP_SEGMENT;
+                (*first).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
+                std::ptr::write_unaligned(libc::CMSG_DATA(first).cast::<u16>(), segment_size);
+                if include_ecn {
+                    let second = libc::CMSG_NXTHDR(&msg, first);
+                    if !second.is_null() {
+                        write_ecn_cmsg(second, is_ipv4);
+                    }
+                }
+            }
+            libc::sendmsg(socket.as_raw_fd(), &msg, 0)
+        };
+        if rc >= 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn send_host_mmsg(
+        socket: &Socket,
+        packets: &[&[u8]],
+        destination: Option<&SockAddr>,
+        ect1: bool,
     ) -> (usize, Option<super::SendErrorClass>) {
         if packets.is_empty() {
             return (0, None);
         }
         let mut total_sent = 0usize;
         let connected = destination.is_none();
+        let is_ipv4 = ect1 && is_ipv4_target(socket, destination);
         while total_sent < packets.len() {
             let chunk = &packets[total_sent..packets.len().min(total_sent + super::RECV_BATCH_MAX)];
+            let use_ecn_cmsg = ect1 && !SENDMSG_DSCP_UNSUPPORTED.load(Ordering::Relaxed);
+            let mut ecn_control = [0u64; 4];
+            let ecn_space = if use_ecn_cmsg {
+                unsafe {
+                    let space = if is_ipv4 {
+                        libc::CMSG_SPACE(1) as usize
+                    } else {
+                        libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as usize
+                    };
+                    let mut tmp: libc::msghdr = std::mem::zeroed();
+                    tmp.msg_control = ecn_control.as_mut_ptr().cast();
+                    tmp.msg_controllen = space as _;
+                    let hdr = libc::CMSG_FIRSTHDR(&tmp);
+                    if !hdr.is_null() {
+                        write_ecn_cmsg(hdr, is_ipv4);
+                    }
+                    space
+                }
+            } else {
+                0
+            };
             let mut iovs = [libc::iovec {
                 iov_base: std::ptr::null_mut(),
                 iov_len: 0,
             }; super::RECV_BATCH_MAX];
-            // SAFETY: zeroed mmsghdr is valid before initializing fields.
             let mut hdrs: [libc::mmsghdr; super::RECV_BATCH_MAX] = unsafe { std::mem::zeroed() };
             for (idx, pkt) in chunk.iter().enumerate() {
                 iovs[idx] = libc::iovec {
@@ -1441,9 +1714,11 @@ mod platform {
                     hdrs[idx].msg_hdr.msg_name = dest.as_ptr() as *mut libc::c_void;
                     hdrs[idx].msg_hdr.msg_namelen = dest.len();
                 }
+                if ecn_space > 0 {
+                    hdrs[idx].msg_hdr.msg_control = ecn_control.as_mut_ptr().cast();
+                    hdrs[idx].msg_hdr.msg_controllen = ecn_space as _;
+                }
             }
-            // SAFETY: iovs and destination outlive the sendmmsg syscall.
-            // Cast pointers/flags via `as _` for glibc (`*mut`, `c_int`), musl (`c_uint`), and Android (`*const`).
             let rc = unsafe {
                 libc::sendmmsg(
                     socket.as_raw_fd(),
@@ -1454,6 +1729,12 @@ mod platform {
             };
             if rc < 0 {
                 let err = io::Error::last_os_error();
+                if use_ecn_cmsg
+                    && matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOPROTOOPT))
+                {
+                    SENDMSG_DSCP_UNSUPPORTED.store(true, Ordering::Relaxed);
+                    continue;
+                }
                 return (
                     total_sent,
                     Some(super::host_send_class(err.raw_os_error(), connected)),
@@ -1465,6 +1746,94 @@ mod platform {
             total_sent += rc as usize;
         }
         (total_sent, None)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn send_host_batch_with_gso(
+        socket: &Socket,
+        packets: &[&[u8]],
+        destination: Option<&SockAddr>,
+        ect1: bool,
+        gso_disabled: &AtomicBool,
+        mut try_gso: impl FnMut(&[&[u8]], u16) -> Result<(), io::Error>,
+    ) -> (usize, Option<super::SendErrorClass>) {
+        if packets.is_empty() {
+            return (0, None);
+        }
+        if gso_disabled.load(Ordering::Relaxed) {
+            return send_host_mmsg(socket, packets, destination, ect1);
+        }
+        let connected = destination.is_none();
+        let ecn = if ect1 {
+            super::Ecn::Ect1
+        } else {
+            super::Ecn::NotEct
+        };
+        let meta = |pkt: &&[u8]| super::GsoPacketMeta {
+            peer: 0,
+            ecn,
+            len: pkt.len(),
+        };
+        let mut pos = 0usize;
+        while pos < packets.len() {
+            if gso_disabled.load(Ordering::Relaxed) {
+                let (sent, err) = send_host_mmsg(socket, &packets[pos..], destination, ect1);
+                return (pos + sent, err);
+            }
+            if let Some(run) = super::next_gso_run_by(packets, pos, meta) {
+                match try_gso(&packets[run.start..run.end], run.segment_size) {
+                    Ok(()) => {
+                        pos = run.end;
+                    }
+                    Err(err) => {
+                        if err.raw_os_error().is_some_and(is_gso_fallback_errno) {
+                            gso_disabled.store(true, Ordering::Relaxed);
+                            let (sent, fallback_err) =
+                                send_host_mmsg(socket, &packets[pos..], destination, ect1);
+                            return (pos + sent, fallback_err);
+                        }
+                        return (
+                            pos,
+                            Some(super::host_send_class(err.raw_os_error(), connected)),
+                        );
+                    }
+                }
+            } else {
+                let mut plain_end = pos + 1;
+                while plain_end < packets.len()
+                    && super::next_gso_run_by(packets, plain_end, meta).is_none()
+                {
+                    plain_end += 1;
+                }
+                let (sent, err) =
+                    send_host_mmsg(socket, &packets[pos..plain_end], destination, ect1);
+                pos += sent;
+                if err.is_some() {
+                    return (pos, err);
+                }
+            }
+        }
+        (pos, None)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn send_host_batch(
+        socket: &Socket,
+        packets: &[&[u8]],
+        destination: Option<&SockAddr>,
+        ect1: bool,
+        gso_disabled: &AtomicBool,
+    ) -> (usize, Option<super::SendErrorClass>) {
+        send_host_batch_with_gso(
+            socket,
+            packets,
+            destination,
+            ect1,
+            gso_disabled,
+            |run_packets, segment_size| {
+                send_host_gso(socket, run_packets, destination, segment_size, ect1)
+            },
+        )
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1549,9 +1918,10 @@ mod platform {
             let len = hdr.msg_len as usize;
             let truncated = hdr.msg_hdr.msg_flags & libc::MSG_TRUNC != 0;
             let ecn = cmsg_ecn(&hdr.msg_hdr);
+            let offset = idx * stride;
             if len >= stride || truncated {
                 batch.items.push(super::RecvBatchItem {
-                    slot: idx,
+                    offset,
                     length: 0,
                     kernel_us: None,
                     ecn: super::Ecn::NotEct,
@@ -1559,7 +1929,7 @@ mod platform {
                 });
             } else {
                 batch.items.push(super::RecvBatchItem {
-                    slot: idx,
+                    offset,
                     length: len,
                     kernel_us: None,
                     ecn,
@@ -1726,9 +2096,11 @@ mod platform {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
     use windows_sys::Win32::Networking::WinSock::{
         setsockopt, WSACloseEvent, WSACreateEvent, WSAEventSelect, WSAGetLastError, WSAIoctl,
-        WSAResetEvent, WSASendMsg, CMSGHDR, FD_READ, IPPROTO_IP, IPPROTO_IPV6, IPV6_TCLASS,
-        IP_RECVTOS, IP_TOS, LPFN_WSARECVMSG, MSG_TRUNC, SIO_GET_EXTENSION_FUNCTION_POINTER, SOCKET,
-        SOL_SOCKET, WSABUF, WSAEINVAL, WSAENOPROTOOPT, WSAEVENT, WSAMSG,
+        WSAResetEvent, WSASendMsg, CMSGHDR, FD_READ, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_UDP,
+        IPV6_TCLASS, IP_RECVTOS, IP_TOS, LPFN_WSARECVMSG, MSG_TRUNC,
+        SIO_GET_EXTENSION_FUNCTION_POINTER, SOCKET, SOL_SOCKET, UDP_COALESCED_INFO,
+        UDP_RECV_MAX_COALESCED_SIZE, UDP_SEND_MSG_SIZE, WSABUF, WSAEINVAL, WSAEMSGSIZE,
+        WSAENOPROTOOPT, WSAEOPNOTSUPP, WSAEVENT, WSAMSG,
     };
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateWaitableTimerExW, GetCurrentThread, SetEvent, SetThreadPriority,
@@ -1762,6 +2134,18 @@ mod platform {
     static WSASENDMSG_ECN_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
     /// Latched when the running Windows kernel rejects per-packet `WSASendMsg(IP_TOS / IPV6_TCLASS)`.
     static WSASENDMSG_DSCP_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+    static WIN_GRO_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+    fn is_ipv4_target(socket: &Socket, destination: Option<&socket2::SockAddr>) -> bool {
+        match destination {
+            Some(dest) => dest.is_ipv4(),
+            None => socket
+                .local_addr()
+                .ok()
+                .and_then(|addr| addr.as_socket())
+                .is_none_or(|addr| addr.is_ipv4()),
+        }
+    }
 
     /// Sends one UDP datagram with a single `i32` IP/IPv6 control message via `WSASendMsg`.
     /// Latches `unsupported` and falls back transparently to plain `send_host` on `WSAENOPROTOOPT`/`WSAEINVAL`.
@@ -1777,14 +2161,7 @@ mod platform {
         if unsupported.load(Ordering::Relaxed) {
             return super::send_host(socket, bytes, destination);
         }
-        let is_ipv4 = match destination {
-            Some(dest) => dest.is_ipv4(),
-            None => socket
-                .local_addr()
-                .ok()
-                .and_then(|addr| addr.as_socket())
-                .is_none_or(|addr| addr.is_ipv4()),
-        };
+        let is_ipv4 = is_ipv4_target(socket, destination);
         let mut data_buf = WSABUF {
             len: bytes.len() as u32,
             buf: bytes.as_ptr() as *mut u8,
@@ -1845,6 +2222,166 @@ mod platform {
             return super::send_host(socket, bytes, destination);
         }
         Err(super::host_send_class(Some(code), destination.is_none()))
+    }
+
+    fn send_host_gso(
+        socket: &Socket,
+        packets: &[&[u8]],
+        destination: Option<&socket2::SockAddr>,
+        segment_size: u16,
+        ect1: bool,
+    ) -> Result<(), i32> {
+        debug_assert!(packets.len() >= 2 && packets.len() <= super::GSO_MAX_SEGMENTS);
+        let mut bufs = [WSABUF {
+            len: 0,
+            buf: std::ptr::null_mut(),
+        }; super::GSO_MAX_SEGMENTS];
+        for (idx, pkt) in packets.iter().enumerate() {
+            bufs[idx] = WSABUF {
+                len: pkt.len() as u32,
+                buf: pkt.as_ptr() as *mut u8,
+            };
+        }
+        let is_ipv4 = is_ipv4_target(socket, destination);
+        let include_ecn = ect1 && !WSASENDMSG_ECN_UNSUPPORTED.load(Ordering::Relaxed);
+        let hdr_size = std::mem::size_of::<CMSGHDR>();
+        let hdr_align = std::mem::align_of::<CMSGHDR>();
+        let data_align = std::mem::align_of::<usize>();
+        let data_offset = (hdr_size + data_align - 1) & !(data_align - 1);
+        let cmsg_len = data_offset + std::mem::size_of::<u32>();
+        let cmsg_space = (cmsg_len + hdr_align - 1) & !(hdr_align - 1);
+        let mut control = [0u64; 8];
+        let mut ctrl_len = cmsg_space;
+        let gso_hdr = CMSGHDR {
+            cmsg_len,
+            cmsg_level: IPPROTO_UDP,
+            cmsg_type: UDP_SEND_MSG_SIZE,
+        };
+        unsafe {
+            let base = control.as_mut_ptr() as *mut u8;
+            std::ptr::write_unaligned(base as *mut CMSGHDR, gso_hdr);
+            std::ptr::write_unaligned(base.add(data_offset) as *mut u32, u32::from(segment_size));
+            if include_ecn {
+                let ecn_hdr = CMSGHDR {
+                    cmsg_len: data_offset + std::mem::size_of::<i32>(),
+                    cmsg_level: if is_ipv4 { IPPROTO_IP } else { IPPROTO_IPV6 },
+                    cmsg_type: if is_ipv4 { IP_ECN } else { IPV6_ECN },
+                };
+                std::ptr::write_unaligned(base.add(ctrl_len) as *mut CMSGHDR, ecn_hdr);
+                std::ptr::write_unaligned(base.add(ctrl_len + data_offset) as *mut i32, 1i32);
+                ctrl_len += cmsg_space;
+            }
+        }
+        debug_assert!(ctrl_len <= std::mem::size_of_val(&control));
+        let (name, namelen) = match destination {
+            Some(dest) => (dest.as_ptr() as *mut _, dest.len()),
+            None => (std::ptr::null_mut(), 0),
+        };
+        let msg = WSAMSG {
+            name,
+            namelen,
+            lpBuffers: bufs.as_mut_ptr(),
+            dwBufferCount: packets.len() as u32,
+            Control: WSABUF {
+                len: ctrl_len as u32,
+                buf: control.as_mut_ptr() as *mut u8,
+            },
+            dwFlags: 0,
+        };
+        let mut sent_bytes = 0u32;
+        let status = unsafe {
+            WSASendMsg(
+                raw(socket),
+                &msg,
+                0,
+                &mut sent_bytes,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(unsafe { WSAGetLastError() })
+        }
+    }
+
+    fn send_host_single_loop(
+        socket: &Socket,
+        packets: &[&[u8]],
+        destination: Option<&socket2::SockAddr>,
+        ect1: bool,
+    ) -> (usize, Option<super::SendErrorClass>) {
+        let mut sent = 0;
+        for packet in packets {
+            match super::send_host_ect1(socket, packet, destination, ect1) {
+                Ok(()) => sent += 1,
+                Err(error) => return (sent, Some(error)),
+            }
+        }
+        (sent, None)
+    }
+
+    pub(super) fn send_host_batch(
+        socket: &Socket,
+        packets: &[&[u8]],
+        destination: Option<&socket2::SockAddr>,
+        ect1: bool,
+        gso_disabled: &AtomicBool,
+    ) -> (usize, Option<super::SendErrorClass>) {
+        if packets.is_empty() {
+            return (0, None);
+        }
+        if gso_disabled.load(Ordering::Relaxed) {
+            return send_host_single_loop(socket, packets, destination, ect1);
+        }
+        let ecn = if ect1 { Ecn::Ect1 } else { Ecn::NotEct };
+        let meta = |pkt: &&[u8]| super::GsoPacketMeta {
+            peer: 0,
+            ecn,
+            len: pkt.len(),
+        };
+        let mut pos = 0usize;
+        while pos < packets.len() {
+            if gso_disabled.load(Ordering::Relaxed) {
+                let (sent, err) = send_host_single_loop(socket, &packets[pos..], destination, ect1);
+                return (pos + sent, err);
+            }
+            if let Some(run) = super::next_gso_run_by(packets, pos, meta) {
+                match send_host_gso(
+                    socket,
+                    &packets[run.start..run.end],
+                    destination,
+                    run.segment_size,
+                    ect1,
+                ) {
+                    Ok(()) => {
+                        pos = run.end;
+                    }
+                    Err(code) => {
+                        if matches!(
+                            code,
+                            WSAENOPROTOOPT | WSAEINVAL | WSAEOPNOTSUPP | WSAEMSGSIZE
+                        ) {
+                            gso_disabled.store(true, Ordering::Relaxed);
+                            let (sent, err) =
+                                send_host_single_loop(socket, &packets[pos..], destination, ect1);
+                            return (pos + sent, err);
+                        }
+                        return (
+                            pos,
+                            Some(super::host_send_class(Some(code), destination.is_none())),
+                        );
+                    }
+                }
+            } else {
+                match super::send_host_ect1(socket, packets[pos], destination, ect1) {
+                    Ok(()) => pos += 1,
+                    Err(error) => return (pos, Some(error)),
+                }
+            }
+        }
+        (pos, None)
     }
 
     /// Sends one UDP datagram marked with ECT(1) via `WSASendMsg` + `IP_ECN`/`IPV6_ECN = 1`.
@@ -1909,14 +2446,38 @@ mod platform {
         })
     }
 
-    fn parse_win_cmsg_ecn(control: &[u8]) -> Ecn {
+    pub(super) fn enable_recv_gro(socket: &Socket) -> bool {
+        if WIN_GRO_UNSUPPORTED.load(Ordering::Relaxed) || resolve_wsarecvmsg(socket).is_none() {
+            return false;
+        }
+        let max_size = super::WIN_GRO_MAX_COALESCED_SIZE;
+        let ok = unsafe {
+            setsockopt(
+                raw(socket),
+                IPPROTO_UDP,
+                UDP_RECV_MAX_COALESCED_SIZE,
+                &max_size as *const u32 as *const u8,
+                std::mem::size_of::<u32>() as i32,
+            ) == 0
+        };
+        if !ok {
+            let code = unsafe { WSAGetLastError() };
+            if matches!(code, WSAENOPROTOOPT | WSAEINVAL | WSAEOPNOTSUPP) {
+                WIN_GRO_UNSUPPORTED.store(true, Ordering::Relaxed);
+            }
+        }
+        ok
+    }
+
+    fn parse_win_cmsg_meta(control: &[u8]) -> (Ecn, Option<usize>) {
         let hdr_size = std::mem::size_of::<CMSGHDR>();
         let hdr_align = std::mem::align_of::<CMSGHDR>();
         let data_align = std::mem::align_of::<usize>();
         let data_offset = (hdr_size + data_align - 1) & !(data_align - 1);
+        let mut ecn = Ecn::NotEct;
+        let mut coalesced_size = None;
         let mut offset = 0usize;
         while offset + hdr_size <= control.len() {
-            // SAFETY: bounds checked above; read_unaligned handles any alignment.
             let hdr =
                 unsafe { std::ptr::read_unaligned(control.as_ptr().add(offset) as *const CMSGHDR) };
             let cmsg_len = hdr.cmsg_len;
@@ -1933,9 +2494,18 @@ mod platform {
             if is_v4_ecn || is_v6_ecn {
                 if payload.len() >= 4 {
                     let val = i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                    return Ecn::from_tos(val as u8);
+                    ecn = Ecn::from_tos(val as u8);
                 } else if !payload.is_empty() {
-                    return Ecn::from_tos(payload[0]);
+                    ecn = Ecn::from_tos(payload[0]);
+                }
+            } else if level == IPPROTO_UDP
+                && kind == UDP_COALESCED_INFO as i32
+                && payload.len() >= 4
+            {
+                let seg =
+                    u32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                if seg > 0 {
+                    coalesced_size = Some(seg);
                 }
             }
             let step = (cmsg_len + hdr_align - 1) & !(hdr_align - 1);
@@ -1944,77 +2514,176 @@ mod platform {
             }
             offset = offset.saturating_add(step);
         }
-        Ecn::NotEct
+        (ecn, coalesced_size)
     }
 
-    /// Reads one datagram with ancillary ECN markings via `WSARecvMsg`, falling back cleanly to
-    /// `receive_dequeued` when `WSARecvMsg` is unavailable.
-    pub(super) fn receive_with_ecn(socket: &Socket, buffer: &mut [u8]) -> Received {
+    pub(super) fn receive_batch(
+        socket: &Socket,
+        batch: &mut super::RecvBatch,
+    ) -> super::RecvBatchStep {
+        let sock_id = raw(socket) as usize;
+        if batch.pending_socket == Some(sock_id) && batch.pending_offset < batch.pending_end {
+            super::push_coalesced_items(
+                &mut batch.items,
+                &mut batch.pending_offset,
+                batch.pending_end,
+                batch.pending_seg_size,
+                batch.stride,
+                batch.pending_ecn,
+                super::WIN_RECV_BATCH_MAX,
+            );
+            if batch.pending_offset >= batch.pending_end {
+                batch.pending_socket = None;
+            }
+            return super::RecvBatchStep::Packets(batch.items.len());
+        }
+        batch.pending_socket = None;
+        batch.pending_offset = 0;
+        batch.pending_end = 0;
+        let stride = batch.stride;
         let Some(wsarecvmsg) = resolve_wsarecvmsg(socket) else {
-            return super::receive_dequeued(socket, buffer);
+            return match super::receive_dequeued(socket, &mut batch.bufs[..stride]) {
+                Received::Datagram {
+                    length,
+                    source: _,
+                    kernel_us,
+                    ecn,
+                } => {
+                    batch.items.push(super::RecvBatchItem {
+                        offset: 0,
+                        length,
+                        kernel_us,
+                        ecn,
+                        oversize: false,
+                    });
+                    super::RecvBatchStep::Packets(1)
+                }
+                Received::Oversize => {
+                    batch.items.push(super::RecvBatchItem {
+                        offset: 0,
+                        length: 0,
+                        kernel_us: None,
+                        ecn: Ecn::NotEct,
+                        oversize: true,
+                    });
+                    super::RecvBatchStep::Packets(1)
+                }
+                Received::Empty => super::RecvBatchStep::Empty,
+                Received::Temporary => super::RecvBatchStep::Temporary,
+                Received::Failed => super::RecvBatchStep::Failed,
+            };
         };
+        if batch.gro_socket != Some(sock_id) {
+            let _ = enable_recv_gro(socket);
+            batch.gro_socket = Some(sock_id);
+        }
         let mut data_buf = WSABUF {
-            len: buffer.len() as u32,
-            buf: buffer.as_mut_ptr(),
+            len: batch.bufs.len() as u32,
+            buf: batch.bufs.as_mut_ptr(),
         };
         let mut control = [0u64; 16];
         let mut received_bytes = 0u32;
-        let mut truncated = false;
-        let mut ecn = Ecn::NotEct;
-        // SAFETY: WSARecvMsg writes into `storage`, `buffer`, and `control` within their lengths.
-        let result = unsafe {
-            socket2::SockAddr::try_init(|storage, length| {
-                let mut msg = WSAMSG {
-                    name: storage.cast(),
-                    namelen: *length,
-                    lpBuffers: &mut data_buf,
-                    dwBufferCount: 1,
-                    Control: WSABUF {
-                        len: std::mem::size_of_val(&control) as u32,
-                        buf: control.as_mut_ptr().cast(),
-                    },
-                    dwFlags: 0,
-                };
-                let status = wsarecvmsg(
-                    raw(socket),
-                    &mut msg,
-                    &mut received_bytes,
-                    std::ptr::null_mut(),
-                    None,
-                );
-                if status != 0 {
-                    return Err(io::Error::from_raw_os_error(WSAGetLastError()));
-                }
-                *length = msg.namelen.max(0) as _;
-                truncated = (msg.dwFlags & MSG_TRUNC) != 0;
-                let ctrl_len = (msg.Control.len as usize).min(std::mem::size_of_val(&control));
-                // SAFETY: `control` is initialized and `ctrl_len` is bounded by its byte size.
-                let ctrl_slice =
-                    std::slice::from_raw_parts(control.as_ptr() as *const u8, ctrl_len);
-                ecn = parse_win_cmsg_ecn(ctrl_slice);
-                Ok(())
-            })
+        let mut msg = WSAMSG {
+            name: std::ptr::null_mut(),
+            namelen: 0,
+            lpBuffers: &mut data_buf,
+            dwBufferCount: 1,
+            Control: WSABUF {
+                len: std::mem::size_of_val(&control) as u32,
+                buf: control.as_mut_ptr().cast(),
+            },
+            dwFlags: 0,
         };
-        match result {
-            Ok(((), source)) => {
-                let length = received_bytes as usize;
-                if length >= buffer.len() || truncated {
-                    return Received::Oversize;
-                }
-                let addr = source
-                    .as_socket()
-                    .or_else(|| socket.peer_addr().ok().and_then(|peer| peer.as_socket()));
-                match addr {
-                    Some(source) => Received::Datagram {
-                        length,
-                        source,
+        let status = unsafe {
+            wsarecvmsg(
+                raw(socket),
+                &mut msg,
+                &mut received_bytes,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if status != 0 {
+            let err = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+            return match super::receive_error(&err) {
+                Received::Empty => super::RecvBatchStep::Empty,
+                Received::Oversize => {
+                    batch.items.push(super::RecvBatchItem {
+                        offset: 0,
+                        length: 0,
                         kernel_us: None,
-                        ecn,
-                    },
-                    None => Received::Temporary,
+                        ecn: Ecn::NotEct,
+                        oversize: true,
+                    });
+                    super::RecvBatchStep::Packets(1)
                 }
+                Received::Temporary => super::RecvBatchStep::Temporary,
+                _ => super::RecvBatchStep::Failed,
+            };
+        }
+        let total_len = (received_bytes as usize).min(batch.bufs.len());
+        let truncated = (msg.dwFlags & MSG_TRUNC) != 0;
+        let ctrl_len = (msg.Control.len as usize).min(std::mem::size_of_val(&control));
+        let ctrl_slice =
+            unsafe { std::slice::from_raw_parts(control.as_ptr() as *const u8, ctrl_len) };
+        let (ecn, coalesced_size) = parse_win_cmsg_meta(ctrl_slice);
+        if truncated {
+            batch.items.push(super::RecvBatchItem {
+                offset: 0,
+                length: 0,
+                kernel_us: None,
+                ecn: Ecn::NotEct,
+                oversize: true,
+            });
+            return super::RecvBatchStep::Packets(1);
+        }
+        if let Some(seg_size) = coalesced_size {
+            if total_len == 0 {
+                batch.items.push(super::RecvBatchItem {
+                    offset: 0,
+                    length: 0,
+                    kernel_us: None,
+                    ecn,
+                    oversize: false,
+                });
+                return super::RecvBatchStep::Packets(1);
             }
-            Err(error) => super::receive_error(&error),
+            let mut offset = 0usize;
+            super::push_coalesced_items(
+                &mut batch.items,
+                &mut offset,
+                total_len,
+                seg_size,
+                stride,
+                ecn,
+                super::WIN_RECV_BATCH_MAX,
+            );
+            if offset < total_len {
+                batch.pending_socket = Some(sock_id);
+                batch.pending_offset = offset;
+                batch.pending_end = total_len;
+                batch.pending_seg_size = seg_size;
+                batch.pending_ecn = ecn;
+            }
+            super::RecvBatchStep::Packets(batch.items.len())
+        } else if total_len >= stride {
+            batch.items.push(super::RecvBatchItem {
+                offset: 0,
+                length: 0,
+                kernel_us: None,
+                ecn: Ecn::NotEct,
+                oversize: true,
+            });
+            super::RecvBatchStep::Packets(1)
+        } else {
+            batch.items.push(super::RecvBatchItem {
+                offset: 0,
+                length: total_len,
+                kernel_us: None,
+                ecn,
+                oversize: false,
+            });
+            super::RecvBatchStep::Packets(1)
         }
     }
 
@@ -2378,6 +3047,10 @@ mod tests {
         assert_eq!(platform::IPV6_DONTFRAG, 14);
         assert_eq!(platform::SIO_UDP_CONNRESET, 0x9800_000C);
         assert_eq!(platform::SO_EXCLUSIVEADDRUSE, !4);
+        assert_eq!(IPPROTO_UDP, 17);
+        assert_eq!(UDP_SEND_MSG_SIZE, 2);
+        assert_eq!(UDP_RECV_MAX_COALESCED_SIZE, 3);
+        assert_eq!(UDP_COALESCED_INFO, 3);
     }
 
     #[cfg(target_os = "macos")]
@@ -2464,6 +3137,8 @@ mod tests {
         assert_eq!(libc::IP_PMTUDISC_DO, 2);
         assert_eq!(libc::IPV6_MTU_DISCOVER, 23);
         assert_eq!(libc::IPV6_PMTUDISC_DO, 2);
+        assert_eq!(libc::SOL_UDP, 17);
+        assert_eq!(platform::UDP_SEGMENT, 103);
     }
 
     fn loopback() -> IpAddr {
@@ -2842,5 +3517,407 @@ mod tests {
         waiter.wait(Some(1_000_000));
         let mut small = [0u8; 50];
         assert!(matches!(receive(&host, &mut small), Received::Oversize));
+    }
+
+    #[test]
+    fn gso_run_grouping_rules() {
+        let m = |peer: u64, ecn: Ecn, len: usize| GsoPacketMeta { peer, ecn, len };
+
+        let trailing = [
+            m(1, Ecn::Ect1, 1200),
+            m(1, Ecn::Ect1, 1200),
+            m(1, Ecn::Ect1, 1200),
+            m(1, Ecn::Ect1, 400),
+        ];
+        assert_eq!(
+            next_gso_run_by(&trailing, 0, |item| *item),
+            Some(GsoRun {
+                start: 0,
+                end: 4,
+                segment_size: 1200,
+                total_bytes: 4000,
+            })
+        );
+
+        let two_with_short = [m(1, Ecn::NotEct, 1200), m(1, Ecn::NotEct, 400)];
+        assert_eq!(
+            next_gso_run_by(&two_with_short, 0, |item| *item),
+            Some(GsoRun {
+                start: 0,
+                end: 2,
+                segment_size: 1200,
+                total_bytes: 1600,
+            })
+        );
+
+        let growing = [
+            m(1, Ecn::NotEct, 400),
+            m(1, Ecn::NotEct, 1200),
+            m(1, Ecn::NotEct, 1200),
+        ];
+        assert_eq!(next_gso_run_by(&growing, 0, |item| *item), None);
+        assert_eq!(
+            next_gso_run_by(&growing, 1, |item| *item),
+            Some(GsoRun {
+                start: 1,
+                end: 3,
+                segment_size: 1200,
+                total_bytes: 2400,
+            })
+        );
+
+        let mixed_ecn = [
+            m(1, Ecn::NotEct, 1200),
+            m(1, Ecn::NotEct, 1200),
+            m(1, Ecn::Ect1, 1200),
+            m(1, Ecn::Ect1, 1200),
+        ];
+        assert_eq!(
+            next_gso_run_by(&mixed_ecn, 0, |item| *item),
+            Some(GsoRun {
+                start: 0,
+                end: 2,
+                segment_size: 1200,
+                total_bytes: 2400,
+            })
+        );
+        assert_eq!(
+            next_gso_run_by(&mixed_ecn, 2, |item| *item),
+            Some(GsoRun {
+                start: 2,
+                end: 4,
+                segment_size: 1200,
+                total_bytes: 2400,
+            })
+        );
+
+        let mixed_peer = [
+            m(1, Ecn::Ect1, 1200),
+            m(1, Ecn::Ect1, 1200),
+            m(2, Ecn::Ect1, 1200),
+            m(2, Ecn::Ect1, 1200),
+        ];
+        assert_eq!(
+            next_gso_run_by(&mixed_peer, 0, |item| *item),
+            Some(GsoRun {
+                start: 0,
+                end: 2,
+                segment_size: 1200,
+                total_bytes: 2400,
+            })
+        );
+        assert_eq!(
+            next_gso_run_by(&mixed_peer, 2, |item| *item),
+            Some(GsoRun {
+                start: 2,
+                end: 4,
+                segment_size: 1200,
+                total_bytes: 2400,
+            })
+        );
+
+        let with_zero = [
+            m(1, Ecn::NotEct, 1200),
+            m(1, Ecn::NotEct, 1200),
+            m(1, Ecn::NotEct, 0),
+            m(1, Ecn::NotEct, 1200),
+            m(1, Ecn::NotEct, 1200),
+        ];
+        assert_eq!(
+            next_gso_run_by(&with_zero, 0, |item| *item),
+            Some(GsoRun {
+                start: 0,
+                end: 2,
+                segment_size: 1200,
+                total_bytes: 2400,
+            })
+        );
+        assert_eq!(next_gso_run_by(&with_zero, 2, |item| *item), None);
+        assert_eq!(
+            next_gso_run_by(&with_zero, 3, |item| *item),
+            Some(GsoRun {
+                start: 3,
+                end: 5,
+                segment_size: 1200,
+                total_bytes: 2400,
+            })
+        );
+
+        let seventy = vec![m(1, Ecn::Ect1, 900); 70];
+        assert_eq!(
+            next_gso_run_by(&seventy, 0, |item| *item),
+            Some(GsoRun {
+                start: 0,
+                end: 64,
+                segment_size: 900,
+                total_bytes: 64 * 900,
+            })
+        );
+        assert_eq!(
+            next_gso_run_by(&seventy, 64, |item| *item),
+            Some(GsoRun {
+                start: 64,
+                end: 70,
+                segment_size: 900,
+                total_bytes: 6 * 900,
+            })
+        );
+
+        let fifty_lan = vec![m(1, Ecn::NotEct, 1400); 50];
+        assert_eq!(
+            next_gso_run_by(&fifty_lan, 0, |item| *item),
+            Some(GsoRun {
+                start: 0,
+                end: 46,
+                segment_size: 1400,
+                total_bytes: 46 * 1400,
+            })
+        );
+        assert_eq!(
+            next_gso_run_by(&fifty_lan, 46, |item| *item),
+            Some(GsoRun {
+                start: 46,
+                end: 50,
+                segment_size: 1400,
+                total_bytes: 4 * 1400,
+            })
+        );
+
+        let mut lan_with_fit_tail = vec![m(1, Ecn::NotEct, 1400); 46];
+        lan_with_fit_tail.push(m(1, Ecn::NotEct, 1000));
+        assert_eq!(
+            next_gso_run_by(&lan_with_fit_tail, 0, |item| *item),
+            Some(GsoRun {
+                start: 0,
+                end: 47,
+                segment_size: 1400,
+                total_bytes: 46 * 1400 + 1000,
+            })
+        );
+
+        let mut lan_with_overflow_tail = vec![m(1, Ecn::NotEct, 1400); 46];
+        lan_with_overflow_tail.push(m(1, Ecn::NotEct, 1200));
+        assert_eq!(
+            next_gso_run_by(&lan_with_overflow_tail, 0, |item| *item),
+            Some(GsoRun {
+                start: 0,
+                end: 46,
+                segment_size: 1400,
+                total_bytes: 46 * 1400,
+            })
+        );
+    }
+
+    #[test]
+    fn coalesced_receive_splitting_rules() {
+        let mut items = Vec::new();
+        let mut offset = 0usize;
+        push_coalesced_items(&mut items, &mut offset, 3800, 1200, 1401, Ecn::Ect1, 64);
+        assert_eq!(offset, 3800);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].offset, 0);
+        assert_eq!(items[0].length, 1200);
+        assert_eq!(items[0].ecn, Ecn::Ect1);
+        assert!(!items[0].oversize);
+        assert_eq!(items[3].offset, 3600);
+        assert_eq!(items[3].length, 200);
+        assert_eq!(items[3].ecn, Ecn::Ect1);
+        assert!(!items[3].oversize);
+
+        items.clear();
+        offset = 0;
+        push_coalesced_items(&mut items, &mut offset, 7000, 100, 1401, Ecn::NotEct, 64);
+        assert_eq!(items.len(), 64);
+        assert_eq!(offset, 6400);
+        items.clear();
+        push_coalesced_items(&mut items, &mut offset, 7000, 100, 1401, Ecn::NotEct, 64);
+        assert_eq!(items.len(), 6);
+        assert_eq!(offset, 7000);
+        assert_eq!(items[0].offset, 6400);
+        assert_eq!(items[5].offset, 6900);
+
+        items.clear();
+        offset = 0;
+        push_coalesced_items(&mut items, &mut offset, 3000, 1500, 1401, Ecn::Ect1, 64);
+        assert_eq!(items.len(), 2);
+        assert!(items[0].oversize);
+        assert!(items[1].oversize);
+
+        items.clear();
+        offset = 0;
+        push_coalesced_items(&mut items, &mut offset, 1200, 0, 1401, Ecn::NotEct, 64);
+        assert!(items.is_empty());
+        assert_eq!(offset, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn drain_batch_expected(
+        viewer: &Socket,
+        expected_count: usize,
+        slot_len: usize,
+    ) -> Vec<(Vec<u8>, Ecn)> {
+        let waiter = Waiter::new().unwrap();
+        waiter.watch(Some(viewer));
+        let mut batch = RecvBatch::new(slot_len);
+        let mut received = Vec::with_capacity(expected_count);
+        let deadline = crate::now_us() + 2 * SECOND;
+        while received.len() < expected_count && crate::now_us() < deadline {
+            match receive_batch(viewer, &mut batch) {
+                RecvBatchStep::Packets(n) => {
+                    assert!(n > 0);
+                    for item in batch.items() {
+                        assert!(!item.oversize);
+                        received.push((batch.payload(item).to_vec(), item.ecn));
+                    }
+                }
+                RecvBatchStep::Empty => {
+                    let _ = waiter.wait(Some(10_000));
+                }
+                RecvBatchStep::Temporary => {}
+                RecvBatchStep::Failed => panic!("receive_batch failed"),
+            }
+        }
+        received
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_udp_gso_loopback_delivery_and_ecn() {
+        use std::net::Ipv6Addr;
+        use std::sync::atomic::Ordering;
+
+        for address in [loopback(), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+            let host = bind_host(address, 0, false).unwrap();
+            let host_addr = host.local_addr().unwrap().as_socket().unwrap();
+            let viewer = connect_viewer(host_addr).unwrap();
+            let viewer_addr = SockAddr::from(viewer.local_addr().unwrap().as_socket().unwrap());
+            let gso_disabled = AtomicBool::new(false);
+
+            for (ect1, expected_ecn) in [(false, Ecn::NotEct), (true, Ecn::Ect1)] {
+                assert!(set_ect1(&host, address.is_ipv4(), ect1));
+                let payloads: Vec<Vec<u8>> = (0..4)
+                    .map(|idx| vec![(idx as u8).wrapping_add(0x21); 1200])
+                    .chain(std::iter::once(vec![0x7au8; 350]))
+                    .collect();
+                let slices: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+                let (sent, err) =
+                    send_host_batch(&host, &slices, Some(&viewer_addr), ect1, &gso_disabled);
+                assert_eq!((sent, err), (payloads.len(), None));
+                assert!(!gso_disabled.load(Ordering::Relaxed));
+
+                let got = drain_batch_expected(&viewer, payloads.len(), 1401);
+                assert_eq!(got.len(), payloads.len());
+                for (expected, (actual, actual_ecn)) in payloads.iter().zip(got.iter()) {
+                    assert_eq!(actual, expected);
+                    assert_eq!(*actual_ecn, expected_ecn);
+                }
+            }
+
+            assert!(set_ect1(&host, address.is_ipv4(), true));
+            let mut large_burst: Vec<Vec<u8>> = (0..69)
+                .map(|idx| vec![(idx as u8).wrapping_add(1); 900])
+                .collect();
+            large_burst.push(vec![0xeeu8; 250]);
+            let slices: Vec<&[u8]> = large_burst.iter().map(Vec::as_slice).collect();
+            let (sent, err) =
+                send_host_batch(&host, &slices, Some(&viewer_addr), true, &gso_disabled);
+            assert_eq!((sent, err), (large_burst.len(), None));
+            assert!(!gso_disabled.load(Ordering::Relaxed));
+
+            let got = drain_batch_expected(&viewer, large_burst.len(), 1401);
+            assert_eq!(got.len(), large_burst.len());
+            for (expected, (actual, actual_ecn)) in large_burst.iter().zip(got.iter()) {
+                assert_eq!(actual, expected);
+                assert_eq!(*actual_ecn, Ecn::Ect1);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_udp_gso_runtime_fallback_preserves_all_packets() {
+        use std::sync::atomic::Ordering;
+
+        let fallback_errnos = [
+            libc::EIO,
+            libc::EINVAL,
+            libc::ENOPROTOOPT,
+            libc::EOPNOTSUPP,
+            libc::EMSGSIZE,
+            libc::EPERM,
+        ];
+        for errno in fallback_errnos {
+            assert!(platform::is_gso_fallback_errno(errno));
+            let host = bind_host(loopback(), 0, false).unwrap();
+            let host_addr = host.local_addr().unwrap().as_socket().unwrap();
+            let viewer = connect_viewer(host_addr).unwrap();
+            let viewer_addr = SockAddr::from(viewer.local_addr().unwrap().as_socket().unwrap());
+            let gso_disabled = AtomicBool::new(false);
+            let payloads: Vec<Vec<u8>> = (0..3)
+                .map(|idx| vec![(idx as u8).wrapping_add(0x41); 1200])
+                .chain(std::iter::once(vec![0x5au8; 280]))
+                .collect();
+            let slices: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+            let mut gso_calls = 0usize;
+
+            let (sent, err) = platform::send_host_batch_with_gso(
+                &host,
+                &slices,
+                Some(&viewer_addr),
+                true,
+                &gso_disabled,
+                |_, _| {
+                    gso_calls += 1;
+                    Err(io::Error::from_raw_os_error(errno))
+                },
+            );
+            assert_eq!((sent, err), (payloads.len(), None));
+            assert_eq!(gso_calls, 1);
+            assert!(gso_disabled.load(Ordering::Relaxed));
+
+            let got = drain_batch_expected(&viewer, payloads.len(), 1401);
+            assert_eq!(got.len(), payloads.len());
+            for (expected, (actual, actual_ecn)) in payloads.iter().zip(got.iter()) {
+                assert_eq!(actual, expected);
+                assert_eq!(*actual_ecn, Ecn::Ect1);
+            }
+
+            let (sent_again, err_again) = platform::send_host_batch_with_gso(
+                &host,
+                &slices,
+                Some(&viewer_addr),
+                true,
+                &gso_disabled,
+                |_, _| {
+                    gso_calls += 1;
+                    panic!("gso must remain disabled after fallback");
+                },
+            );
+            assert_eq!((sent_again, err_again), (payloads.len(), None));
+            assert_eq!(gso_calls, 1);
+            let got_again = drain_batch_expected(&viewer, payloads.len(), 1401);
+            assert_eq!(got_again.len(), payloads.len());
+        }
+
+        for non_fallback in [libc::EAGAIN, libc::ENOBUFS] {
+            assert!(!platform::is_gso_fallback_errno(non_fallback));
+            let host = bind_host(loopback(), 0, false).unwrap();
+            let host_addr = host.local_addr().unwrap().as_socket().unwrap();
+            let viewer = connect_viewer(host_addr).unwrap();
+            let viewer_addr = SockAddr::from(viewer.local_addr().unwrap().as_socket().unwrap());
+            let gso_disabled = AtomicBool::new(false);
+            let payloads = [vec![0x11u8; 1200], vec![0x22u8; 1200]];
+            let slices: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+            let (sent, err) = platform::send_host_batch_with_gso(
+                &host,
+                &slices,
+                Some(&viewer_addr),
+                false,
+                &gso_disabled,
+                |_, _| Err(io::Error::from_raw_os_error(non_fallback)),
+            );
+            assert_eq!((sent, err), (0, Some(SendErrorClass::Overflow)));
+            assert!(!gso_disabled.load(Ordering::Relaxed));
+        }
     }
 }

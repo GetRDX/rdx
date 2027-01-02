@@ -182,6 +182,23 @@ extension SessionModel {
                 self?.ask(change)
             }.sections
         }
+        if !isAppStream {
+            let modes = ScaleMode.allCases
+            let options = modes.enumerated().map { ChoiceOption(tag: $0.offset, title: $0.element.label) }
+            let selected = modes.firstIndex(of: scaleMode) ?? 0
+            let row = MenuRow(
+                id: "scale-mode",
+                title: "View scale",
+                spoken: "View scale, " + scaleMode.label,
+                style: .choice(ChoiceRow(options: options, selected: selected) { [weak actions] tag in
+                    guard modes.indices.contains(tag) else { return }
+                    actions?.setScaleMode(modes[tag])
+                }),
+                isEnabled: true,
+                perform: {}
+            )
+            sections.append(MenuSection(id: "scale-mode", heading: nil, note: nil, rows: [row]))
+        }
         sections.append(MenuSection(id: "statistics", heading: nil, note: nil, rows: [
             toggle("statistics", .showStatistics, isOn: isShowingStatistics) { [weak actions] on in
                 actions?.setStatistics(on)

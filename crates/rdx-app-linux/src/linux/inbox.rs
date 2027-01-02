@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use gtk::glib;
 use rdx_viewer_core::facade::{
-    display_stat, AudioOutputState, AudioState, ClipboardEvent, CursorEvent, DisplayList,
-    HostKeyForgetting, InputState, MicEvents, MicInputError, MicUiState, PathInfo, QualityNotice,
-    QualityStatus, SessionEvents, SessionState, SessionStats,
+    display_stat, AppWindow, AudioOutputState, AudioState, ClipboardEvent, CursorEvent,
+    DisplayList, HostKeyForgetting, InputState, MicEvents, MicInputError, MicUiState, PathInfo,
+    QualityNotice, QualityStatus, SessionEvents, SessionState, SessionStats,
 };
 
 use super::stats;
@@ -70,6 +70,8 @@ pub enum Message {
     SettingsSaved(bool),
     /// What clearing the host's saved key came to.
     KeyForgetting(HostKeyForgetting),
+    AppWindow(AppWindow),
+    AgentChanged,
 }
 
 /// A window's messages, in the order they came.
@@ -215,6 +217,10 @@ impl SessionEvents for Reports {
     fn on_displays(&self, list: DisplayList) {
         *self.displays.lock().unwrap_or_else(PoisonError::into_inner) = Some(list);
         self.mailbox.post(Message::Displays);
+    }
+
+    fn on_app_window(&self, window: AppWindow) {
+        self.mailbox.post(Message::AppWindow(window));
     }
 }
 

@@ -9,8 +9,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr;
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gtk::prelude::*;
@@ -18,23 +20,24 @@ use gtk::{gdk, glib, graphene};
 use rdx_app_chrome::displays::DisplayVoice;
 use rdx_app_chrome::model::{
     switch_to_auto, toast_choice, toast_text, volume_gain, CardContext, MicInputDevice, PillKind,
-    Popover, QualityField, RowAction, SessionModel, ToastChoice, VideoHealth,
+    Popover, QualityField, RowAction, ScaleMode, SessionModel, ToastChoice, VideoHealth,
 };
 use rdx_app_chrome::send_keys::{self, KeyEvent as SendKey, LatchedKeys, Transition};
 use rdx_app_chrome::settings::{self, SettingsChange};
 use rdx_input::viewer::{WheelAccumulator, WheelUnit};
 use rdx_viewer_core::facade::{
-    clipboard_notice, decodable_codec, display_words, AudioOutputState, Button, CardAction,
-    ClipboardEvent, CursorEvent, CursorMode, CursorShape, DisplayError, FailReason,
-    HostKeyForgetting, InputState, KeyTransition, MicInputError, MicMode, MicUiState, NoticeScope,
-    PlatformServices, QualityNotice, QualitySettings, SessionEvents, SessionState, ShortcutKeys,
-    StartOptions, Target, VideoCodec, ViewerSession,
+    clipboard_notice, decodable_codec, display_words, AgentPill, AppWindow, AppWindowPhase,
+    AudioOutputState, Button, CardAction, ClipboardEvent, CursorEvent, CursorMode, CursorShape,
+    DisplayError, FailReason, HostKeyForgetting, InputState, KeyTransition, MicInputError, MicMode,
+    MicUiState, NoticeScope, PlatformServices, QualityNotice, QualitySettings, SessionEvents,
+    SessionState, ShortcutKeys, StartOptions, Target, VideoCodec, ViewerSession,
 };
 use rdx_viewer_core::frame_sink::{
     now_us, rdx_viewer_session_attach_frame_sink, rdx_viewer_session_detach_frame_sink,
     rdx_viewer_session_release_presenter_port, RdxViewerSession,
 };
 
+use super::dl::Library;
 use super::inbox::{self, Mailbox, Message, MicReports, Reports};
 use super::mic::{self, MicCapture};
 use super::pill::{Choice, Pill};
@@ -52,8 +55,8 @@ use crate::pill_rules::{
     level_to_percent, LinuxMicChordAction, LinuxMicChordController, LinuxMicMode,
 };
 use crate::pointer::{
-    cursor_shown, fit, scale_cursor_rgba, wheel_pixels, wire_point, Buttons, CursorShown,
-    MouseButton, Rect,
+    cursor_shown, place, scale_cursor_rgba, wheel_pixels, wire_point, Buttons, CursorShown,
+    MouseButton, PictureScale, Rect,
 };
 use crate::present_log::{Drawn, PresentLog, Timings};
 
@@ -87,6 +90,7 @@ const CARD_STYLE: &str = "@keyframes rdx-mic-pulse { 0% { opacity: 1.0; } 50% { 
     .rdx-pill button { color: #F2F2F0; min-height: 28px; min-width: 28px; } \
     .rdx-pill button:hover { background-color: rgba(255, 255, 255, 0.12); } \
     .rdx-pill button.rdx-amber { color: #F2B24F; } \
+    .rdx-pill button.rdx-agent.rdx-amber { background-color: rgba(242, 178, 79, 0.22); } \
     .rdx-pill button.rdx-live { color: #FF6A4D; } \
     .rdx-pill popover button { color: inherit; } \
     .rdx-mic-indicator { background-color: #FF6A4D; min-width: 10px; min-height: 10px; border-radius: 9999px; animation: rdx-mic-pulse 1.6s ease-in-out infinite; } \
@@ -107,6 +111,11 @@ pub trait Hooks {
     /// The card's Try Again: a fresh window takes this one's place and starts its session
     /// again.
     fn retry(&self, window: u64);
+    fn agent(&self, _owner_window: u64) -> Option<AgentPill> {
+        None
+    }
+    fn agent_control(&self, _owner_window: u64, _shown: AgentPill) {}
+    fn mark_local_input(&self, _owner_window: u64) {}
 }
 
 pub struct Closed {
@@ -254,6 +263,9 @@ pub struct SessionWindow {
     is_forgetting_key: Cell<bool>,
     /// The desktop's shortcuts are held for the host (`settle_shortcuts`).
     is_holding_shortcuts: Cell<bool>,
+    x11_grab: X11KeyboardGrab,
+    is_app_stream: Cell<bool>,
+    last_app_size: Cell<Option<(i32, i32)>>,
     /// Whether this view currently holds remote input focus, tracked synchronously so
     /// latched-modifier sends do not revoke focus while `InputState::Controlling` is in flight
     /// and keys pressed while released stay local to GTK without consuming latched modifiers.
@@ -267,6 +279,141 @@ pub struct SessionWindow {
     /// A hide is on its way: a refresh leaves its deadline where it is.
     is_pill_hide_pending: Cell<bool>,
     retry: RefCell<Option<Retry>>,
+}
+
+struct X11GrabFns {
+    gdk_xdisplay: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    gdk_xid: unsafe extern "C" fn(*mut c_void) -> libc::c_ulong,
+    x_grab_keyboard: unsafe extern "C" fn(
+        *mut c_void,
+        libc::c_ulong,
+        libc::c_int,
+        libc::c_int,
+        libc::c_int,
+        libc::c_ulong,
+    ) -> libc::c_int,
+    x_ungrab_keyboard: unsafe extern "C" fn(*mut c_void, libc::c_ulong) -> libc::c_int,
+    x_flush: unsafe extern "C" fn(*mut c_void) -> libc::c_int,
+}
+
+impl X11GrabFns {
+    fn get() -> Option<&'static Self> {
+        static FNS: OnceLock<Option<X11GrabFns>> = OnceLock::new();
+        FNS.get_or_init(|| {
+            let gtk_lib = Library::open("libgtk-4.so.1").ok()?;
+            let x11_lib = Library::open("libX11.so.6").ok()?;
+            unsafe {
+                Some(X11GrabFns {
+                    gdk_xdisplay: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+                    >(
+                        gtk_lib.address("gdk_x11_display_get_xdisplay").ok()?
+                    ),
+                    gdk_xid: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*mut c_void) -> libc::c_ulong,
+                    >(gtk_lib.address("gdk_x11_surface_get_xid").ok()?),
+                    x_grab_keyboard: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(
+                            *mut c_void,
+                            libc::c_ulong,
+                            libc::c_int,
+                            libc::c_int,
+                            libc::c_int,
+                            libc::c_ulong,
+                        ) -> libc::c_int,
+                    >(x11_lib.address("XGrabKeyboard").ok()?),
+                    x_ungrab_keyboard: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*mut c_void, libc::c_ulong) -> libc::c_int,
+                    >(
+                        x11_lib.address("XUngrabKeyboard").ok()?
+                    ),
+                    x_flush: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*mut c_void) -> libc::c_int,
+                    >(x11_lib.address("XFlush").ok()?),
+                })
+            }
+        })
+        .as_ref()
+    }
+}
+
+struct X11KeyboardGrab {
+    display: Cell<*mut c_void>,
+}
+
+impl X11KeyboardGrab {
+    fn new() -> Self {
+        Self {
+            display: Cell::new(ptr::null_mut()),
+        }
+    }
+
+    fn is_x11_surface(surface: &gdk::Surface) -> bool {
+        surface.type_().name() == "GdkX11Surface"
+    }
+
+    fn acquire(&self, surface: &gdk::Surface) -> bool {
+        if !self.display.get().is_null() {
+            return true;
+        }
+        if !Self::is_x11_surface(surface) {
+            return false;
+        }
+        let Some(fns) = X11GrabFns::get() else {
+            return false;
+        };
+        let display = surface.display();
+        if display.type_().name() != "GdkX11Display" {
+            return false;
+        }
+        let raw_display: *mut c_void = display.as_ptr().cast();
+        let raw_surface: *mut c_void = surface.as_ptr().cast();
+        let xdisplay = unsafe { (fns.gdk_xdisplay)(raw_display) };
+        let xid = unsafe { (fns.gdk_xid)(raw_surface) };
+        if xdisplay.is_null() || xid == 0 {
+            return false;
+        }
+        let status = unsafe { (fns.x_grab_keyboard)(xdisplay, xid, 0, 1, 1, 0) };
+        unsafe { (fns.x_flush)(xdisplay) };
+        if status == 0 {
+            self.display.set(xdisplay);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release(&self) {
+        let xdisplay = self.display.replace(ptr::null_mut());
+        if xdisplay.is_null() {
+            return;
+        }
+        if let Some(fns) = X11GrabFns::get() {
+            unsafe {
+                (fns.x_ungrab_keyboard)(xdisplay, 0);
+                (fns.x_flush)(xdisplay);
+            }
+        }
+    }
+}
+
+impl Drop for X11KeyboardGrab {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn picture_scale(mode: ScaleMode) -> PictureScale {
+    match mode {
+        ScaleMode::Fit => PictureScale::Fit,
+        ScaleMode::ActualSize => PictureScale::ActualSize,
+        ScaleMode::Fill => PictureScale::Fill,
+    }
 }
 
 struct Widgets {
@@ -306,6 +453,8 @@ fn core_button(button: MouseButton) -> Button {
         MouseButton::Primary => Button::Primary,
         MouseButton::Secondary => Button::Secondary,
         MouseButton::Middle => Button::Middle,
+        MouseButton::Back => Button::Back,
+        MouseButton::Forward => Button::Forward,
     }
 }
 
@@ -448,6 +597,9 @@ impl SessionWindow {
             forgetting: RefCell::new(None),
             is_forgetting_key: Cell::new(false),
             is_holding_shortcuts: Cell::new(false),
+            x11_grab: X11KeyboardGrab::new(),
+            is_app_stream: Cell::new(false),
+            last_app_size: Cell::new(None),
             has_view_focus: Cell::new(false),
             is_quality_panel_told: Cell::new(false),
             is_pointer_near_pill: Cell::new(false),
@@ -463,7 +615,7 @@ impl SessionWindow {
         opened.connect();
         opened.refresh_chrome();
         opened.window.present();
-        if opened.options.is_opening_fullscreen {
+        if opened.options.is_opening_fullscreen && !opened.is_app_stream.get() {
             opened.window.fullscreen();
         }
         opened.area.grab_focus();
@@ -689,6 +841,13 @@ impl SessionWindow {
     }
 
     fn fullscreened(&self, is_fullscreen: bool) {
+        if is_fullscreen && self.is_app_stream.get() {
+            self.window.unfullscreen();
+            self.model.borrow_mut().is_fullscreen = false;
+            self.settle_shortcuts();
+            self.refresh_chrome();
+            return;
+        }
         self.model.borrow_mut().is_fullscreen = is_fullscreen;
         self.settle_shortcuts();
         self.refresh_chrome();
@@ -714,20 +873,36 @@ impl SessionWindow {
         let wants = {
             let view = self.view.borrow();
             self.options.is_system_shortcuts_on
+                && !self.is_app_stream.get()
                 && self.window.is_fullscreen()
                 && self.window.is_active()
                 && self.area_has_keyboard(&view)
                 && view.input == Some(InputState::Controlling)
                 && !view.closing.is_closing()
         };
+        if !wants {
+            self.x11_grab.release();
+        }
         if wants == self.is_holding_shortcuts.get() {
             return;
         }
-        let Some(toplevel) = self
-            .window
-            .surface()
-            .and_then(|surface| surface.downcast::<gdk::Toplevel>().ok())
-        else {
+        let Some(surface) = self.window.surface() else {
+            self.x11_grab.release();
+            self.is_holding_shortcuts.set(false);
+            return;
+        };
+        if X11KeyboardGrab::is_x11_surface(&surface) {
+            if wants {
+                let grabbed = self.x11_grab.acquire(&surface);
+                self.is_holding_shortcuts.set(grabbed);
+            } else {
+                self.x11_grab.release();
+                self.is_holding_shortcuts.set(false);
+            }
+            return;
+        }
+        let Ok(toplevel) = surface.downcast::<gdk::Toplevel>() else {
+            self.is_holding_shortcuts.set(false);
             return;
         };
         if wants {
@@ -866,20 +1041,102 @@ impl SessionWindow {
             self.has_view_focus.set(true);
             session.focus(true);
         }
+        let is_app_stream = session.is_app_stream();
+        let initial_app_window = session.app_window();
         session.watch_mic(Arc::new(MicReports(Arc::clone(&self.mailbox))));
         {
             let mut model = self.model.borrow_mut();
             model.mic_mode = session.mic_mode();
             model.mic_noise_suppression = session.is_mic_noise_suppression_enabled();
             model.set_mic_state(session.mic_state());
+            model.is_app_stream = is_app_stream;
+        }
+        self.is_app_stream.set(is_app_stream);
+        if is_app_stream && self.window.is_fullscreen() {
+            self.window.unfullscreen();
         }
         *self.live.borrow_mut() = Live {
             session: Some(session),
             port: Some(port),
         };
+        if let Some(info) = initial_app_window {
+            self.app_window_changed(info);
+        }
+        self.settle_shortcuts();
         self.refresh_mic_sources_async();
         self.refresh_chrome();
         Ok(())
+    }
+
+    pub fn agent_change_notifier(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let mailbox = Arc::clone(&self.mailbox);
+        Arc::new(move || mailbox.post(Message::AgentChanged))
+    }
+
+    pub fn agent_changed(&self) {
+        let (Some(owner_window), Some(hooks)) =
+            (self.options.owner_window, self.options.hooks.upgrade())
+        else {
+            return;
+        };
+        let agent = hooks.agent(owner_window);
+        self.model.borrow_mut().agent = agent;
+        if let Some(session) = self.session() {
+            if !self.view.borrow().closing.is_closing() {
+                session.focus(self.has_view_focus.get() || agent == Some(AgentPill::Controlling));
+            }
+        }
+        self.refresh_chrome();
+    }
+
+    fn agent_control(&self) {
+        let (Some(owner_window), Some(hooks), Some(shown)) = (
+            self.options.owner_window,
+            self.options.hooks.upgrade(),
+            self.model.borrow().agent,
+        ) else {
+            return;
+        };
+        hooks.agent_control(owner_window, shown);
+        self.agent_changed();
+    }
+
+    fn mark_local_input(&self) {
+        if let (Some(owner_window), Some(hooks)) =
+            (self.options.owner_window, self.options.hooks.upgrade())
+        {
+            hooks.mark_local_input(owner_window);
+        }
+    }
+
+    fn app_window_changed(&self, info: AppWindow) {
+        self.is_app_stream.set(true);
+        self.model.borrow_mut().is_app_stream = true;
+        if self.window.is_fullscreen() {
+            self.window.unfullscreen();
+        }
+        if !info.title.is_empty() {
+            self.window.set_title(Some(&info.title));
+        }
+        if info.phase == AppWindowPhase::Shown && info.width_pt > 0 && info.height_pt > 0 {
+            let (max_w, max_h) = self
+                .window
+                .surface()
+                .and_then(|surface| {
+                    gdk::Display::default().and_then(|display| display.monitor_at_surface(&surface))
+                })
+                .map(|monitor| {
+                    let g = monitor.geometry();
+                    (g.width().max(320), g.height().max(240))
+                })
+                .unwrap_or((4096, 4096));
+            let w = i32::from(info.width_pt).clamp(320, max_w);
+            let h = i32::from(info.height_pt).clamp(240, max_h);
+            if self.last_app_size.replace(Some((w, h))) != Some((w, h)) {
+                self.window.set_default_size(w, h);
+            }
+        }
+        self.settle_shortcuts();
     }
 
     fn session(&self) -> Option<Arc<ViewerSession>> {
@@ -1341,6 +1598,8 @@ impl SessionWindow {
                     self.model.borrow_mut().is_settings_unsaved = !is_saved;
                 }
                 Message::KeyForgetting(forgetting) => self.key_forgotten(forgetting),
+                Message::AppWindow(info) => self.app_window_changed(info),
+                Message::AgentChanged => self.agent_changed(),
             }
         }
         if !self.view.borrow().is_finished {
@@ -1629,12 +1888,15 @@ impl SessionWindow {
         }
         match choice {
             Choice::Press(PillKind::Fullscreen) => {
-                if self.window.is_fullscreen() {
-                    self.window.unfullscreen();
-                } else {
-                    self.window.fullscreen();
+                if !self.is_app_stream.get() {
+                    if self.window.is_fullscreen() {
+                        self.window.unfullscreen();
+                    } else {
+                        self.window.fullscreen();
+                    }
                 }
             }
+            Choice::Press(PillKind::Agent) => self.agent_control(),
             Choice::Press(PillKind::Disconnect) => self.request_close(),
             Choice::Press(_) => {}
             Choice::Row(RowAction::Slide(field), Some(value)) => self.slide(field, value),
@@ -1723,6 +1985,14 @@ impl SessionWindow {
             RowAction::SetCodec(codec) => {
                 self.model.borrow_mut().codec = codec;
                 self.persist(SettingsChange::Codec(codec));
+            }
+            RowAction::SetScaleMode(mode) => {
+                self.model.borrow_mut().scale_mode = mode;
+                if let Some(renderer) = self.view.borrow_mut().renderer.as_mut() {
+                    renderer.set_scale_mode(picture_scale(mode));
+                }
+                self.area.queue_render();
+                self.apply_cursor();
             }
         }
     }
@@ -2159,7 +2429,18 @@ impl SessionWindow {
     }
 
     fn render(&self) {
-        let shown = self.sink.borrow().as_ref().and_then(FrameSink::take_newest);
+        let (shown, filter) = {
+            let sink = self.sink.borrow();
+            (
+                sink.as_ref().and_then(FrameSink::take_newest),
+                sink.as_ref().map(FrameSink::filter),
+            )
+        };
+        let scale_mode = if self.is_app_stream.get() {
+            PictureScale::Fit
+        } else {
+            picture_scale(self.model.borrow().scale_mode)
+        };
         let mut view = self.view.borrow_mut();
         let View {
             renderer,
@@ -2170,6 +2451,10 @@ impl SessionWindow {
         let Some(renderer) = renderer.as_mut() else {
             return;
         };
+        if let Some(filter) = filter {
+            renderer.set_filter(filter);
+        }
+        renderer.set_scale_mode(scale_mode);
         // A picture the textures do not take is neither drawn nor reported presented; the
         // sink refuses such pictures once it knows the bound, so only one decoded before it
         // knew comes here.
@@ -2276,11 +2561,18 @@ impl SessionWindow {
     /// The picture in the GL area's own pixels, once one was drawn.
     fn picture_rect(&self, view: &View) -> Option<Rect> {
         let (width, height) = view.picture?;
-        fit(
+        let mode = if self.is_app_stream.get() {
+            PictureScale::Fit
+        } else {
+            picture_scale(self.model.borrow().scale_mode)
+        };
+        place(
             f64::from(self.area.width()),
             f64::from(self.area.height()),
             width,
             height,
+            f64::from(self.area.scale_factor()),
+            mode,
         )
     }
 
@@ -2433,10 +2725,12 @@ impl SessionWindow {
                 glib::Propagation::Stop
             }
             KeyAction::FullscreenChord => {
-                if self.window.is_fullscreen() {
-                    self.window.unfullscreen();
-                } else {
-                    self.window.fullscreen();
+                if !self.is_app_stream.get() {
+                    if self.window.is_fullscreen() {
+                        self.window.unfullscreen();
+                    } else {
+                        self.window.fullscreen();
+                    }
                 }
                 glib::Propagation::Stop
             }
@@ -2553,6 +2847,7 @@ impl SessionWindow {
     }
 
     fn pressed(&self, session: &ViewerSession, button: MouseButton, (x, y): (f64, f64)) {
+        self.mark_local_input();
         self.area.grab_focus();
         self.settle_shortcuts();
         if self.view.borrow().input == Some(InputState::Released) || !self.has_view_focus.get() {
@@ -2607,6 +2902,7 @@ impl SessionWindow {
                 .map(|step| (point, step))
         };
         if let (Some(((x, y), (dx, dy))), Some(session)) = (step, self.session()) {
+            self.mark_local_input();
             session.wheel(x, y, dx, dy);
         }
     }
@@ -2614,6 +2910,7 @@ impl SessionWindow {
     // Closing.
 
     fn request_close(&self) {
+        self.x11_grab.release();
         let (has_session, is_over_now) = {
             let live = self.live.borrow();
             let session = live.session.as_ref();
@@ -2678,6 +2975,7 @@ impl SessionWindow {
             view.is_replaced
         };
         self.has_view_focus.set(false);
+        self.x11_grab.release();
         self.settle_shortcuts();
         self.stop_mic();
         self.stop_sound();

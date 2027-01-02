@@ -1413,20 +1413,40 @@ extern "C" int rdx_public_place(const PublicIdentity* identity, int32_t x, int32
     return public_identity_matches(identity) ? 1 : 0;
 }
 
+static bool fill_mouse_button(INPUT& input, uint32_t button, bool down) {
+    input.type = INPUT_MOUSE;
+    switch (button) {
+        case 0:
+            input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+            return true;
+        case 1:
+            input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+            return true;
+        case 2:
+            input.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+            return true;
+        case 3:
+            input.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+            input.mi.mouseData = XBUTTON1;
+            return true;
+        case 4:
+            input.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+            input.mi.mouseData = XBUTTON2;
+            return true;
+        default:
+            return false;
+    }
+}
+
 extern "C" int rdx_public_button(const PublicIdentity* identity, uint32_t button, int down) {
-    const DWORD flags[3][2] = {{MOUSEEVENTF_LEFTUP, MOUSEEVENTF_LEFTDOWN},
-                               {MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_RIGHTDOWN},
-                               {MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MIDDLEDOWN}};
-    if (button > 2) return -1;
+    INPUT input{};
+    if (!fill_mouse_button(input, button, down != 0)) return -1;
     if (!identity) return 0;
     if (down) {
         POINT cursor{};
         const RECT bounds{identity->left, identity->top, identity->right, identity->bottom};
         if (!GetCursorPos(&cursor) || !PtInRect(&bounds, cursor)) return 0;
     }
-    INPUT input{};
-    input.type = INPUT_MOUSE;
-    input.mi.dwFlags = flags[button][down ? 1 : 0];
     return send_public(identity, input);
 }
 
@@ -1531,21 +1551,13 @@ extern "C" int rdx_move(void* window, uint16_t x, uint16_t y) {
 
 extern "C" int rdx_button(void* window, uint32_t button, int down) {
     INPUT input{};
-    input.type = INPUT_MOUSE;
-    const DWORD flags[3][2] = {{MOUSEEVENTF_LEFTUP, MOUSEEVENTF_LEFTDOWN},
-                               {MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_RIGHTDOWN},
-                               {MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MIDDLEDOWN}};
-    if (button > 2) return -1;
-    input.mi.dwFlags = flags[button][down ? 1 : 0];
+    if (!fill_mouse_button(input, button, down != 0)) return -1;
     return send_at_cursor(static_cast<HWND>(window), input);
 }
 
 extern "C" int rdx_release_button(void* window, uint32_t button) {
-    const DWORD flags[3] = {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP};
-    if (button > 2) return -1;
     INPUT input{};
-    input.type = INPUT_MOUSE;
-    input.mi.dwFlags = flags[button];
+    if (!fill_mouse_button(input, button, false)) return -1;
     return send_release(static_cast<HWND>(window), input);
 }
 

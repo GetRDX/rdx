@@ -68,3 +68,60 @@ enum FitRule {
         return NSSize(width: max(minimum.width, width * shrink), height: max(minimum.height, height * shrink))
     }
 }
+
+enum ScaleMode: String, CaseIterable, Sendable, Hashable {
+    case fit
+    case actualSize
+    case fill
+
+    var next: ScaleMode {
+        switch self {
+        case .fit: return .actualSize
+        case .actualSize: return .fill
+        case .fill: return .fit
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .fit: return "Fit"
+        case .actualSize: return "1:1"
+        case .fill: return "Fill"
+        }
+    }
+
+    static func pictureRect(bounds: NSSize, picture: NSSize, scale: CGFloat, mode: ScaleMode) -> NSRect {
+        guard bounds.width > 0, bounds.height > 0, picture.width > 0, picture.height > 0 else {
+            return NSRect(origin: .zero, size: bounds)
+        }
+        let size: NSSize
+        switch mode {
+        case .fit:
+            let factor = min(bounds.width / picture.width, bounds.height / picture.height)
+            size = NSSize(width: picture.width * factor, height: picture.height * factor)
+        case .actualSize:
+            let backing = max(scale, 1)
+            size = NSSize(width: picture.width / backing, height: picture.height / backing)
+        case .fill:
+            let factor = max(bounds.width / picture.width, bounds.height / picture.height)
+            size = NSSize(width: picture.width * factor, height: picture.height * factor)
+        }
+        return NSRect(
+            x: (bounds.width - size.width) / 2,
+            y: (bounds.height - size.height) / 2,
+            width: size.width,
+            height: size.height
+        )
+    }
+
+    static func presenterZoom(bounds: NSSize, picture: NSSize, scale: CGFloat, mode: ScaleMode) -> Double {
+        guard bounds.width > 0, bounds.height > 0, picture.width > 0, picture.height > 0 else {
+            return 1.0
+        }
+        let fitted = pictureRect(bounds: bounds, picture: picture, scale: scale, mode: .fit)
+        let target = pictureRect(bounds: bounds, picture: picture, scale: scale, mode: mode)
+        guard fitted.width > 0, target.width > 0 else { return 1.0 }
+        let zoom = Double(target.width / fitted.width)
+        return zoom.isFinite && zoom > 0 ? zoom : 1.0
+    }
+}

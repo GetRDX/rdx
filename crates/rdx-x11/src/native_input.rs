@@ -494,6 +494,11 @@ impl Native {
         if self.held_buttons.contains_key(&logical) {
             return Ok(());
         }
+        let physical = match physical_button(&self.pointer_map, logical) {
+            Ok(physical) => physical,
+            Err(InputError::Unsupported) if logical >= 8 => return Ok(()),
+            Err(error) => return Err(error),
+        };
         if !self.confirm_state(
             deadline,
             CONFIRM_WAIT_US,
@@ -501,7 +506,6 @@ impl Native {
         )? {
             return Ok(());
         }
-        let physical = physical_button(&self.pointer_map, logical)?;
         self.held_buttons.insert(logical, physical);
         self.fake(4, physical, 0, 0)?;
         if !self.confirm_state(deadline, CONFIRM_WAIT_US, || self.button_down(logical))? {
@@ -734,13 +738,21 @@ fn logical_button(button: Button) -> u8 {
         Button::Primary => 1,
         Button::Middle => 2,
         Button::Secondary => 3,
+        Button::Back => 8,
+        Button::Forward => 9,
     }
 }
 /// The changes that take the held buttons to `wanted`, in the order they are made: every lift,
 /// then every press, as (logical button, edge). Only the three RDXI buttons are considered.
 fn button_changes(is_held: impl Fn(u8) -> bool, wanted: ButtonSet) -> Vec<(u8, Edge)> {
-    let buttons = [Button::Primary, Button::Middle, Button::Secondary]
-        .map(|button| (logical_button(button), wanted.contains(button)));
+    let buttons = [
+        Button::Primary,
+        Button::Middle,
+        Button::Secondary,
+        Button::Back,
+        Button::Forward,
+    ]
+    .map(|button| (logical_button(button), wanted.contains(button)));
     let lifts = buttons
         .iter()
         .filter(|(logical, wanted)| !wanted && is_held(*logical))
@@ -818,6 +830,15 @@ mod tests {
         assert_eq!(
             button_changes(held(&[1, 2, 3]), ButtonSet::EMPTY),
             [(1, Edge::Up), (2, Edge::Up), (3, Edge::Up)]
+        );
+        let side = ButtonSet::EMPTY.with(Button::Back).with(Button::Forward);
+        assert_eq!(
+            button_changes(held(&[]), side),
+            [(8, Edge::Down), (9, Edge::Down)]
+        );
+        assert_eq!(
+            button_changes(held(&[8, 9]), ButtonSet::EMPTY.with(Button::Back)),
+            [(9, Edge::Up)]
         );
     }
     #[test]

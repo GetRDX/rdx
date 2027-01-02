@@ -523,6 +523,9 @@ fragment float4 nearest_rcas_fragment(Varyings in [[stage_in]], texture2d<float,
   // The sharp scalers' luma intermediate (at target size, R8Unorm for 8-bit or R16Unorm for 10-bit), and optional
   // mipmapped plane copies populated only when downscaling past 0.5x. Render queue only; replaced when size/format changes.
   id<MTLTexture> _enlarged, _lumaMip, _chromaMip;
+  size_t _lastFrameWidth, _lastFrameHeight;
+  OSType _lastFrameFormat;
+  uint32_t _framesSinceCacheFlush;
 }
 
 - (instancetype)initWithScale:(CGFloat)scale error:(NSString**)error {
@@ -535,6 +538,10 @@ fragment float4 nearest_rcas_fragment(Varyings in [[stage_in]], texture2d<float,
   _uvLock = OS_UNFAIR_LOCK_INIT;
   _uvRect = {};
   _uncroppedDrawable = {};
+  _lastFrameWidth = 0;
+  _lastFrameHeight = 0;
+  _lastFrameFormat = 0;
+  _framesSinceCacheFlush = 0;
   _device = MTLCreateSystemDefaultDevice();
   if (!_device) return fail(@"no Metal device");
   _commands = [_device newCommandQueue];
@@ -738,11 +745,34 @@ static void EncodePass(id<MTLCommandBuffer> commands, id<MTLTexture> target, id<
   [encoder endEncoding];
 }
 
+- (void)flushTextureCache {
+  if (_textures) CVMetalTextureCacheFlush(_textures, 0);
+  _lastFrameWidth = 0;
+  _lastFrameHeight = 0;
+  _lastFrameFormat = 0;
+  _framesSinceCacheFlush = 0;
+}
+
 - (id<MTLCommandBuffer>)encode:(CVPixelBufferRef)frame into:(id<MTLTexture>)target {
+  return [self encode:frame into:target completed:nil];
+}
+
+- (id<MTLCommandBuffer>)encode:(CVPixelBufferRef)frame into:(id<MTLTexture>)target
+                     completed:(void (^)(id<MTLCommandBuffer> done))extraCompleted {
   if (!frame || !target || !_commands || !_textures) return nil;
   const OSType format = CVPixelBufferGetPixelFormatType(frame);
   if (!IsBiPlanarYCbCr(format) || CVPixelBufferGetPlaneCount(frame) != 2) return nil;
   const size_t width = CVPixelBufferGetWidthOfPlane(frame, 0), height = CVPixelBufferGetHeightOfPlane(frame, 0);
+  constexpr uint32_t kTextureCacheFlushInterval = 300;
+  const bool formatChanged =
+      _lastFrameWidth != 0 && (_lastFrameWidth != width || _lastFrameHeight != height || _lastFrameFormat != format);
+  if (formatChanged || ++_framesSinceCacheFlush >= kTextureCacheFlushInterval) {
+    CVMetalTextureCacheFlush(_textures, 0);
+    _framesSinceCacheFlush = 0;
+  }
+  _lastFrameWidth = width;
+  _lastFrameHeight = height;
+  _lastFrameFormat = format;
   const bool tenBit = Is10Bit(format);
   const bool is444 = Is444(format);
   const MTLPixelFormat lumaFormat = tenBit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
@@ -907,30 +937,34 @@ static void EncodePass(id<MTLCommandBuffer> commands, id<MTLTexture> target, id<
   // The textures go back to the cache when the GPU is done, which can be after the stack is gone.
   CVMetalTextureCacheRef textures = _textures;
   CFRetain(textures);
-  [commands addCompletedHandler:^(id<MTLCommandBuffer>) {
+  [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
     CFRelease(luma);
     CFRelease(chroma);
     CFRelease(textures);
+    if (extraCompleted) extraCompleted(done);
   }];
   return commands;
 }
 
 - (BOOL)draw:(CVPixelBufferRef)frame drawable:(id<CAMetalDrawable>)drawable
     presented:(void (^)(CFTimeInterval at))presented completed:(void (^)(void))completed {
-  id<MTLCommandBuffer> commands = [self encode:frame into:drawable.texture];
-  if (!commands) return NO;
 #if TARGET_OS_SIMULATOR
-  // The simulator's Metal has no presented time (its MTLDrawable lacks addPresentedHandler): the GPU's end of the buffer
-  // that presents the drawable stands for it, on the same host clock and earlier than the screen.
-  [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+  id<MTLCommandBuffer> commands = [self encode:frame into:drawable.texture completed:^(id<MTLCommandBuffer> done) {
     const bool ran = done.status == MTLCommandBufferStatusCompleted;
-    presented(!ran ? 0 : done.GPUEndTime > 0 ? done.GPUEndTime : CACurrentMediaTime());
+    if (presented) presented(!ran ? 0 : done.GPUEndTime > 0 ? done.GPUEndTime : CACurrentMediaTime());
+    if (completed) completed();
   }];
+  if (!commands) return NO;
 #else
-  [drawable addPresentedHandler:^(id<MTLDrawable> shown) { presented(shown.presentedTime); }];
+  id<MTLCommandBuffer> commands = [self encode:frame into:drawable.texture completed:^(id<MTLCommandBuffer>) {
+    if (completed) completed();
+  }];
+  if (!commands) return NO;
+  [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+    if (presented) presented(shown.presentedTime);
+  }];
 #endif
   [commands presentDrawable:drawable];
-  [commands addCompletedHandler:^(id<MTLCommandBuffer>) { completed(); }];
   [commands commit];
   if (void (^drawn)(void) = _layer.drawn) drawn();
   return YES;
@@ -939,8 +973,90 @@ static void EncodePass(id<MTLCommandBuffer> commands, id<MTLTexture> target, id<
 
 namespace {
 
-void FreeAvccVector(void* refcon, void*, size_t) {
-  delete static_cast<std::vector<uint8_t>*>(refcon);
+struct DecodePool;
+
+struct DecodeSlot {
+  std::shared_ptr<DecodePool> pool;
+  std::vector<uint8_t> bytes;
+  std::atomic<bool> delivered{false};
+  std::atomic<uint32_t> refs{0};
+};
+
+struct DecodePool : std::enable_shared_from_this<DecodePool> {
+  static constexpr size_t kMaxSlots = 8;
+  os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+  std::vector<std::unique_ptr<DecodeSlot>> free_slots;
+
+  DecodePool() { free_slots.reserve(kMaxSlots); }
+
+  DecodeSlot* Acquire(std::vector<uint8_t>&& avcc) {
+    std::unique_ptr<DecodeSlot> slot;
+    os_unfair_lock_lock(&lock);
+    if (!free_slots.empty()) {
+      slot = std::move(free_slots.back());
+      free_slots.pop_back();
+    }
+    os_unfair_lock_unlock(&lock);
+    if (!slot) slot = std::make_unique<DecodeSlot>();
+    slot->pool = shared_from_this();
+    slot->bytes = std::move(avcc);
+    slot->delivered.store(false, std::memory_order_relaxed);
+    slot->refs.store(1, std::memory_order_relaxed);
+    return slot.release();
+  }
+
+  void ReleaseSlot(DecodeSlot* slot) {
+    if (slot->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    std::shared_ptr<DecodePool> keep = std::move(slot->pool);
+    std::vector<uint8_t>().swap(slot->bytes);
+    std::unique_ptr<DecodeSlot> owned(slot);
+    os_unfair_lock_lock(&lock);
+    if (free_slots.size() < kMaxSlots) {
+      free_slots.push_back(std::move(owned));
+    }
+    os_unfair_lock_unlock(&lock);
+  }
+};
+
+struct SlotRef {
+  DecodeSlot* ptr = nullptr;
+
+  SlotRef() = default;
+  explicit SlotRef(DecodeSlot* slot) : ptr(slot) {}
+  SlotRef(const SlotRef& other) : ptr(other.ptr) {
+    if (ptr) ptr->refs.fetch_add(1, std::memory_order_relaxed);
+  }
+  SlotRef(SlotRef&& other) noexcept : ptr(other.ptr) { other.ptr = nullptr; }
+  SlotRef& operator=(const SlotRef& other) {
+    if (this != &other) {
+      if (other.ptr) other.ptr->refs.fetch_add(1, std::memory_order_relaxed);
+      Reset();
+      ptr = other.ptr;
+    }
+    return *this;
+  }
+  SlotRef& operator=(SlotRef&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      ptr = other.ptr;
+      other.ptr = nullptr;
+    }
+    return *this;
+  }
+  ~SlotRef() { Reset(); }
+
+  void Reset() {
+    if (ptr) {
+      DecodeSlot* slot = ptr;
+      ptr = nullptr;
+      slot->pool->ReleaseSlot(slot);
+    }
+  }
+};
+
+void FreeDecodeSlotBlock(void* refcon, void*, size_t) {
+  auto* slot = static_cast<DecodeSlot*>(refcon);
+  slot->pool->ReleaseSlot(slot);
 }
 
 constexpr long kMaxInFlightDecodes = 3;
@@ -952,12 +1068,14 @@ constexpr long kMaxInFlightDecodes = 3;
   rdx_present::DecoderSession _decoderSession;
   CMVideoFormatDescriptionRef _format;
   dispatch_semaphore_t _inFlight;
+  std::shared_ptr<DecodePool> _decodePool;
 }
 
 - (instancetype)init {
   if (!(self = [super init])) return nil;
   _inFlight = dispatch_semaphore_create(kMaxInFlightDecodes);
   if (!_inFlight) return nil;
+  _decodePool = std::make_shared<DecodePool>();
   return self;
 }
 
@@ -1162,40 +1280,40 @@ constexpr long kMaxInFlightDecodes = 3;
 - (void)sessionFailed { _decoderSession.Failed(); }
 
 - (bool)decode:(std::vector<uint8_t>&&)avcc output:(void (^)(OSStatus status, CVImageBufferRef image))output {
-  if (!_session || avcc.empty()) return false;
-  auto* owned = new std::vector<uint8_t>(std::move(avcc));
+  if (!_session || avcc.empty() || !_decodePool) return false;
+  SlotRef slot(_decodePool->Acquire(std::move(avcc)));
+  slot.ptr->refs.fetch_add(1, std::memory_order_relaxed);
   CMBlockBufferCustomBlockSource source = {
       kCMBlockBufferCustomBlockSourceVersion,
       nullptr,
-      FreeAvccVector,
-      owned,
+      FreeDecodeSlotBlock,
+      slot.ptr,
   };
   CMBlockBufferRef block = nullptr;
-  if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, owned->data(), owned->size(), kCFAllocatorNull,
-                                         &source, 0, owned->size(), 0, &block) != noErr) {
+  if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, slot.ptr->bytes.data(), slot.ptr->bytes.size(),
+                                         kCFAllocatorNull, &source, 0, slot.ptr->bytes.size(), 0, &block) != noErr) {
     if (block) CFRelease(block);
-    else delete owned;
+    else slot.ptr->pool->ReleaseSlot(slot.ptr);
     return false;
   }
   CMSampleBufferRef sample = nullptr;
-  const size_t sample_size = owned->size();
+  const size_t sample_size = slot.ptr->bytes.size();
   const OSStatus created = CMSampleBufferCreateReady(kCFAllocatorDefault, block, _format, 1, 0, nullptr, 1, &sample_size, &sample);
   CFRelease(block);
   if (created != noErr) return false;
   dispatch_semaphore_wait(_inFlight, DISPATCH_TIME_FOREVER);
-  auto delivered = std::make_shared<std::atomic<bool>>(false);
   dispatch_semaphore_t inFlight = _inFlight;
   VTDecodeInfoFlags info = 0;
   const OSStatus status = VTDecompressionSessionDecodeFrameWithOutputHandler(
       _session, sample, kVTDecodeFrame_EnableAsynchronousDecompression, &info,
       ^(OSStatus result, VTDecodeInfoFlags, CVImageBufferRef image, CMTime, CMTime) {
-        if (!delivered->exchange(true, std::memory_order_acq_rel)) {
+        if (!slot.ptr->delivered.exchange(true, std::memory_order_acq_rel)) {
           output(result, image);
           dispatch_semaphore_signal(inFlight);
         }
       });
   CFRelease(sample);
-  if (status != noErr && !delivered->exchange(true, std::memory_order_acq_rel)) {
+  if (status != noErr && !slot.ptr->delivered.exchange(true, std::memory_order_acq_rel)) {
     output(status, nullptr);
     dispatch_semaphore_signal(inFlight);
   }

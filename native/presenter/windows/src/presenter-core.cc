@@ -62,6 +62,28 @@ StreamColour ColourOf(const rdx_av1::SequenceHeader& sequence) {
   return StreamColour{sequence.has_colour && sequence.matrix == 1, sequence.full_range};
 }
 
+struct StreamProfile {
+  uint32_t profile = 0;
+  uint32_t chroma = 1;
+  uint32_t bit_depth = 8;
+  bool operator==(const StreamProfile&) const = default;
+};
+
+StreamProfile ProfileOf(const rdx_h264::Sps& sps) {
+  return StreamProfile{sps.profile_idc, sps.chroma_format_idc | (sps.separate_colour_plane ? 0x100u : 0u), 8u};
+}
+
+StreamProfile ProfileOf(const rdx_hevc::Sps& sps) {
+  return StreamProfile{0u, sps.chroma_format_idc, sps.bit_depth};
+}
+
+StreamProfile ProfileOf(const rdx_av1::SequenceHeader& sequence) {
+  const uint32_t chroma =
+      sequence.monochrome ? 0u : (!sequence.subsampling_x && !sequence.subsampling_y ? 3u : 1u);
+  const uint32_t bit_depth = sequence.high_bitdepth ? (sequence.twelve_bit ? 12u : 10u) : 8u;
+  return StreamProfile{sequence.profile, chroma, bit_depth};
+}
+
 struct Job {
   enum Kind { kDecode, kKeyRequest, kDecodeFailed } kind = kDecode;
   uint64_t seq = 0, generation = 0;
@@ -73,6 +95,7 @@ struct Job {
   DecoderCodec codec = DecoderCodec::kH264;
   uint32_t width = 0, height = 0;
   StreamColour colour;
+  StreamProfile profile;
   // An HEVC key frame's sps_max_num_reorder_pics, when its SPS says it; told as its decoder opens.
   std::optional<uint32_t> reorder_depth;
   // The key frame's parameter sets; only HEVC has a VPS. An AV1 key frame's sequence header OBU is its `sps`, and its
@@ -192,9 +215,12 @@ struct PresenterCore::State {
   std::atomic<uint64_t> failed_generation{0};  // set by the decode thread after a decode error
 
   // Decode queue.
+  static constexpr size_t kMaxAccessUnitPool = 4;
+  static constexpr size_t kMaxPooledAccessUnitBytes = 512 * 1024;
   std::mutex queue_mutex;
   HANDLE decode_wake = nullptr;
   std::deque<Job> queue;
+  std::vector<std::vector<uint8_t>> access_unit_pool;
   rdx_present::DecodeBacklog decode_backlog;  // the decode jobs in `queue` (§9.2)
   bool queue_closing = false;
   std::atomic<bool> closing{false};
@@ -202,11 +228,15 @@ struct PresenterCore::State {
   // Decode thread.
   DecodeDevice decode;
   uint64_t decode_epoch = 0;
+  uint64_t decode_open_epoch = 0;
   std::atomic<uint64_t> decoder_epoch{0};
   VideoDecoder decoder;
   DecoderCodec open_codec = DecoderCodec::kH264;
+  StreamProfile open_profile;
+  bool decoder_healthy = false;
   rdx_present::DecoderSession decoder_session;
   std::deque<Job> in_decoder;  // handed to the decoder, no picture yet (access units dropped)
+  std::vector<DecodedPicture> pictures_;
   std::atomic<int64_t> decode_waiting_since_us{0};
   std::atomic<uint64_t> stall_reported_generation{0};
   ComPtr<ID3D11Texture2D> luma_staging;
@@ -302,6 +332,33 @@ struct PresenterCore::State {
       queue.push_back(std::move(job));
     }
     if (decode_wake) SetEvent(decode_wake);
+  }
+
+  std::vector<uint8_t> TakeAccessUnitBuffer() {
+    std::lock_guard<std::mutex> guard(queue_mutex);
+    if (access_unit_pool.empty()) return {};
+    std::vector<uint8_t> buffer = std::move(access_unit_pool.back());
+    access_unit_pool.pop_back();
+    buffer.clear();
+    return buffer;
+  }
+
+  void RecycleAccessUnitBufferLocked(std::vector<uint8_t>& buffer) {
+    buffer.clear();
+    if (buffer.capacity() == 0 || buffer.capacity() > kMaxPooledAccessUnitBytes) {
+      buffer.shrink_to_fit();
+      return;
+    }
+    if (!queue_closing && access_unit_pool.size() < kMaxAccessUnitPool) {
+      access_unit_pool.push_back(std::move(buffer));
+      return;
+    }
+    buffer.shrink_to_fit();
+  }
+
+  void RecycleAccessUnitBuffer(std::vector<uint8_t>& buffer) {
+    std::lock_guard<std::mutex> guard(queue_mutex);
+    RecycleAccessUnitBufferLocked(buffer);
   }
 
   // ---- Frame thread ----
@@ -436,6 +493,7 @@ struct PresenterCore::State {
     job.width = unit.sps.width;
     job.height = unit.sps.height;
     job.colour = ColourOf(unit.sps);
+    job.profile = ProfileOf(unit.sps);
     if (unit.idr) {
       waiting_for_key = false;
       key_requested = false;
@@ -452,6 +510,7 @@ struct PresenterCore::State {
       }
     }
     // The one copy; an IDR's SPS is rewritten on the way when it lets the decoder hold pictures back.
+    job.access_unit = TakeAccessUnitBuffer();
     if (!unit.idr || !AccessUnitWithoutReordering(frame.data, frame.length, job.access_unit))
       job.access_unit.assign(frame.data, frame.data + frame.length);
     Admit(std::move(job), entry, now, attempt);
@@ -487,6 +546,7 @@ struct PresenterCore::State {
     job.width = unit.sps.width;
     job.height = unit.sps.height;
     job.colour = ColourOf(unit.sps);
+    job.profile = ProfileOf(unit.sps);
     if (unit.irap) {
       waiting_for_key = false;
       key_requested = false;
@@ -506,6 +566,7 @@ struct PresenterCore::State {
     }
     // Rewrite an IRAP's HEVC SPS to sps_max_num_reorder_pics = 0 when nonzero so Media Foundation
     // never buffers DPB pictures for B-frame reordering on Direct media's zero-reorder stream.
+    job.access_unit = TakeAccessUnitBuffer();
     if (!unit.irap || !HevcAccessUnitWithoutReordering(frame.data, frame.length, job.access_unit)) {
       job.access_unit.assign(frame.data, frame.data + frame.length);
     } else {
@@ -542,6 +603,7 @@ struct PresenterCore::State {
     job.width = unit.sequence.width;
     job.height = unit.sequence.height;
     job.colour = ColourOf(unit.sequence);
+    job.profile = ProfileOf(unit.sequence);
     if (unit.key) {
       waiting_for_key = false;
       key_requested = false;
@@ -577,6 +639,7 @@ struct PresenterCore::State {
         job.ticket = decode_backlog.Queued(now);
         queue.push_back(std::move(job));
       } else {
+        RecycleAccessUnitBufferLocked(job.access_unit);
         Skip(job.seq);
       }
     }
@@ -607,10 +670,14 @@ struct PresenterCore::State {
     // unanswered.
     for (const Job& waiting : in_decoder) FailJob(waiting);
     in_decoder.clear();
+    pictures_.clear();
     decode_waiting_since_us.store(0);
     decoder.Close();
+    decoder.ClearActivateCache();
+    ++decode_open_epoch;
     decoder_epoch.fetch_add(1);
     decoder_session.Closed();
+    decoder_healthy = false;
     luma_staging.Reset();
     luma_width = luma_height = 0;
     decode.Adopt(current.Get());  // a failure leaves no manager, and Decode fails each job
@@ -727,6 +794,7 @@ struct PresenterCore::State {
     for (auto it = queue.begin(); it != queue.end();) {
       if (it->kind == Job::kDecode && !it->idr) {
         decode_backlog.Forget(it->ticket);
+        RecycleAccessUnitBufferLocked(it->access_unit);
         Skip(it->seq);
         it = queue.erase(it);
       } else {
@@ -755,7 +823,7 @@ struct PresenterCore::State {
     frame.seq = job.seq;
     frame.generation = job.generation;
     frame.device_epoch = decode_epoch;
-    frame.decoder_epoch = decoder_epoch.load();
+    frame.decoder_epoch = decode_open_epoch + frame.picture.stream_epoch;
     frame.frame_id = job.frame_id;
     frame.width = job.width;
     frame.height = job.height;
@@ -816,7 +884,9 @@ struct PresenterCore::State {
   }
 
   void FailInFlight(HRESULT hr, uint64_t for_generation) {
+    pictures_.clear();
     decoder_session.Failed();
+    decoder_healthy = false;
     for (const Job& waiting : in_decoder) FailJob(waiting);
     in_decoder.clear();
     decode_waiting_since_us.store(0);
@@ -825,16 +895,23 @@ struct PresenterCore::State {
 
   void DrainAsyncOutputs() {
     if (!decoder.IsOpen() || !decoder.IsAsync() || in_decoder.empty()) return;
-    std::vector<DecodedPicture> pictures;
+    pictures_.clear();
     const uint64_t stream_epoch_before = decoder.StreamEpoch();
-    const HRESULT hr = decoder.DrainReady(pictures);
+    const HRESULT hr = decoder.DrainReady(pictures_);
     if (decoder.StreamEpoch() != stream_epoch_before) decoder_epoch.fetch_add(1);
     if (FAILED(hr)) {
       const uint64_t gen = in_decoder.front().generation;
+      if (!pictures_.empty()) {
+        DeliverDecodedPictures(pictures_);
+        pictures_.clear();
+      }
       FailInFlight(hr, gen);
       return;
     }
-    if (!pictures.empty()) DeliverDecodedPictures(pictures);
+    if (!pictures_.empty()) {
+      DeliverDecodedPictures(pictures_);
+      pictures_.clear();
+    }
     if (!in_decoder.empty()) {
       const HRESULT arm = decoder.ArmAsyncEvent();
       if (FAILED(arm)) {
@@ -845,46 +922,77 @@ struct PresenterCore::State {
   }
 
   void Decode(Job& job) {
-    // Reopen when the codec changed (e.g. HEVC 4:2:0 <-> HEVC 4:4:4) or parameter sets differ.
-    if (job.idr && (job.codec != open_codec || decoder_session.NeedsOpen(job.sps, job.pps, job.vps))) {
-      // Any in-flight frames of this attempt left inside the old decoder will never produce output;
-      // report them failed immediately rather than letting the frame sink hit its 1 s timeout.
+    const auto reopen_decoder = [&]() -> bool {
       for (const Job& waiting : in_decoder) FailJob(waiting);
       in_decoder.clear();
       decode_waiting_since_us.store(0);
       const HRESULT opened = decode.manager ? decoder.Open(decode.manager.Get(), job.codec, job.width, job.height) : E_FAIL;
+      ++decode_open_epoch;
       decoder_epoch.fetch_add(1);
       if (FAILED(opened)) {
         decoder_session.Closed();
+        decoder_healthy = false;
+        RecycleAccessUnitBuffer(job.access_unit);
         FailJob(job);
         if (DecodeDeviceGone()) DeviceLost(decode_epoch, job.generation);
-        return;
+        return false;
       }
       open_codec = job.codec;
+      open_profile = job.profile;
+      decoder_healthy = true;
       decoder_session.Opened(job.sps, job.pps, job.vps);
       if (job.codec == DecoderCodec::kHevc || job.codec == DecoderCodec::kHevc444) TellHevcReorderDepth(job.reorder_depth);
+      return true;
+    };
+
+    const bool needs_open = job.idr && (job.codec != open_codec || decoder_session.NeedsOpen(job.sps, job.pps, job.vps));
+    const bool try_in_place = needs_open && decoder.IsOpen() && decoder_healthy && job.codec == open_codec &&
+                              job.profile == open_profile && job.width > 0 && job.height > 0;
+    if (needs_open && !try_in_place) {
+      if (!reopen_decoder()) return;
     }
     if (!decoder.IsOpen()) {
+      RecycleAccessUnitBuffer(job.access_unit);
       FailJob(job);
       return;
     }
     const int64_t handed = Now();
     job.handed_us = handed;
     if (!decode_waiting_since_us.load()) decode_waiting_since_us.store(handed);
-    std::vector<DecodedPicture> pictures;
-    const uint64_t stream_epoch_before = decoder.StreamEpoch();
-    const HRESULT hr = decoder.Decode(job.access_unit.data(), job.access_unit.size(), job.seq, pictures);
+    pictures_.clear();
+    uint64_t stream_epoch_before = decoder.StreamEpoch();
+    HRESULT hr = decoder.Decode(job.access_unit.data(), job.access_unit.size(), job.seq, pictures_);
     if (decoder.StreamEpoch() != stream_epoch_before) decoder_epoch.fetch_add(1);
-    job.access_unit.clear();
-    job.access_unit.shrink_to_fit();
+    if (FAILED(hr) && try_in_place) {
+      if (!pictures_.empty()) {
+        DeliverDecodedPictures(pictures_);
+        pictures_.clear();
+      }
+      if (!reopen_decoder()) return;
+      const int64_t retry_handed = Now();
+      job.handed_us = retry_handed;
+      if (!decode_waiting_since_us.load()) decode_waiting_since_us.store(retry_handed);
+      stream_epoch_before = decoder.StreamEpoch();
+      hr = decoder.Decode(job.access_unit.data(), job.access_unit.size(), job.seq, pictures_);
+      if (decoder.StreamEpoch() != stream_epoch_before) decoder_epoch.fetch_add(1);
+    }
+    RecycleAccessUnitBuffer(job.access_unit);
     if (FAILED(hr)) {
+      if (!pictures_.empty()) {
+        DeliverDecodedPictures(pictures_);
+        pictures_.clear();
+      }
       const uint64_t gen = job.generation;
       FailInFlight(hr, gen);
       FailJob(job);
       return;
     }
+    if (try_in_place) {
+      decoder_session.Opened(job.sps, job.pps, job.vps);
+    }
     in_decoder.push_back(std::move(job));
-    DeliverDecodedPictures(pictures);
+    DeliverDecodedPictures(pictures_);
+    pictures_.clear();
   }
 
   void FlushStaleInDecoder(uint64_t current_generation) {
@@ -893,6 +1001,7 @@ struct PresenterCore::State {
       in_decoder.clear();
       decode_waiting_since_us.store(0);
       decoder_session.Failed();  // a new attempt starts from its own IDR on a fresh decoder
+      decoder_healthy = false;
     }
   }
 
@@ -937,6 +1046,7 @@ struct PresenterCore::State {
         continue;
       }
       if (job.generation != generation.load()) {
+        if (job.kind == Job::kDecode) RecycleAccessUnitBuffer(job.access_unit);
         Skip(job.seq);
         continue;
       }
@@ -953,6 +1063,7 @@ struct PresenterCore::State {
         if (AdoptDecodeDevice() && !job.idr) {
           Skip(job.seq);
           std::lock_guard<std::mutex> guard(queue_mutex);
+          RecycleAccessUnitBufferLocked(job.access_unit);
           DropQueuedNonIdr();
           continue;
         }
@@ -960,9 +1071,13 @@ struct PresenterCore::State {
         Decode(job);
       }
     }
+    pictures_.clear();
     in_decoder.clear();
     decoder.Close();
+    decoder.ClearActivateCache();
+    ++decode_open_epoch;
     decoder_epoch.fetch_add(1);
+    decoder_healthy = false;
     luma_staging.Reset();
     decode.Reset();
     if (SUCCEEDED(com)) CoUninitialize();
@@ -1655,6 +1770,7 @@ void PresenterCore::Close() {
   {
     std::lock_guard<std::mutex> guard(state.queue_mutex);
     state.queue_closing = true;
+    state.access_unit_pool.clear();
   }
   if (state.decode_wake) SetEvent(state.decode_wake);
   SetEvent(state.wake);

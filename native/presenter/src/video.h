@@ -460,6 +460,7 @@ bool ReadNv12(CVPixelBufferRef buffer, const std::function<void(const Nv12Planes
 // presenting command buffer instead; `completed` when the GPU is done.
 - (BOOL)draw:(CVPixelBufferRef)frame drawable:(id<CAMetalDrawable>)drawable
     presented:(void (^)(CFTimeInterval at))presented completed:(void (^)(void))completed;
+- (void)flushTextureCache;
 @end
 
 // ---- One VideoToolbox session on a decode queue ----

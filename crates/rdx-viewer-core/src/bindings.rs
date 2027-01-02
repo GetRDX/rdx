@@ -83,6 +83,8 @@ pub enum Button {
     Primary,
     Secondary,
     Middle,
+    Back,
+    Forward,
 }
 
 #[uniffi::remote(Enum)]

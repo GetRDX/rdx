@@ -150,6 +150,8 @@ final class VideoView: NSView {
         case 0: button = .primary
         case 1: button = .secondary
         case 2: button = .middle
+        case 3: button = .back
+        case 4: button = .forward
         default: return
         }
         guard down || pressed.contains(event.buttonNumber),

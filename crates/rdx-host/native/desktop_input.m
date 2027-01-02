@@ -119,7 +119,8 @@ static CGPoint eventPoint(const rdx_desktop_input *input, const rdx_desktop_inpu
 static CGEventType moveType(uint32_t buttons) {
     if (buttons & (1u << RDX_INPUT_LEFT)) return kCGEventLeftMouseDragged;
     if (buttons & (1u << RDX_INPUT_RIGHT)) return kCGEventRightMouseDragged;
-    if (buttons & (1u << RDX_INPUT_MIDDLE)) return kCGEventOtherMouseDragged;
+    if (buttons & ((1u << RDX_INPUT_MIDDLE) | (1u << RDX_INPUT_BACK) | (1u << RDX_INPUT_FORWARD)))
+        return kCGEventOtherMouseDragged;
     return kCGEventMouseMoved;
 }
 
@@ -127,6 +128,8 @@ static CGMouseButton moveButton(uint32_t buttons) {
     if (buttons & (1u << RDX_INPUT_LEFT)) return kCGMouseButtonLeft;
     if (buttons & (1u << RDX_INPUT_RIGHT)) return kCGMouseButtonRight;
     if (buttons & (1u << RDX_INPUT_MIDDLE)) return kCGMouseButtonCenter;
+    if (buttons & (1u << RDX_INPUT_BACK)) return (CGMouseButton)RDX_INPUT_BACK;
+    if (buttons & (1u << RDX_INPUT_FORWARD)) return (CGMouseButton)RDX_INPUT_FORWARD;
     return kCGMouseButtonLeft;
 }
 
@@ -356,7 +359,7 @@ uint32_t rdx_desktop_input_create_for_process(const rdx_desktop_geometry *geomet
 /* Whether apply can post event at all, before it looks at permission or the display: INVALID for a value or flag its
    kind does not take, UNSUPPORTED for a key or button this host cannot post. A key's code goes to *key. */
 static uint32_t validated(const rdx_desktop_input *input, const rdx_desktop_input_event *event, CGKeyCode *key) {
-    if (!input || !event || (event->modifiers & ~0xffu) || (event->buttons & ~7u) ||
+    if (!input || !event || (event->modifiers & ~0xffu) || (event->buttons & ~0x1fu) ||
         (event->flags & ~(RDX_INPUT_DOWN | RDX_INPUT_REPEAT | RDX_INPUT_CLEANUP | RDX_INPUT_HERE | RDX_INPUT_DELTAS)))
         return RDX_INPUT_INVALID;
     uint32_t kind = event->kind;
@@ -370,7 +373,7 @@ static uint32_t validated(const rdx_desktop_input *input, const rdx_desktop_inpu
     if ((event->flags & RDX_INPUT_DELTAS) && kind != RDX_INPUT_MOVE) return RDX_INPUT_INVALID;
     switch (kind) {
         case RDX_INPUT_KEY: return keyCode(event->code, key) ? RDX_INPUT_POSTED : RDX_INPUT_UNSUPPORTED;
-        case RDX_INPUT_BUTTON: return event->code > RDX_INPUT_MIDDLE ? RDX_INPUT_UNSUPPORTED : RDX_INPUT_POSTED;
+        case RDX_INPUT_BUTTON: return event->code > RDX_INPUT_FORWARD ? RDX_INPUT_UNSUPPORTED : RDX_INPUT_POSTED;
         case RDX_INPUT_MOVE: return RDX_INPUT_POSTED;
         case RDX_INPUT_WHEEL:
             return event->wheel_x < -4096 || event->wheel_x > 4096 ||
@@ -409,8 +412,10 @@ static CGEventRef keyEvent(rdx_desktop_input *input, const rdx_desktop_input_eve
 static CGEventRef pointerMove(rdx_desktop_input *input, const rdx_desktop_input_event *event, CGPoint point) {
     CGMouseButton button = moveButton(event->buttons);
     CGEventRef native = CGEventCreateMouseEvent(input->source, moveType(event->buttons), point, button);
-    if (native && event->buttons)
+    if (native && event->buttons) {
+        CGEventSetIntegerValueField(native, kCGMouseEventButtonNumber, (int64_t)button);
         CGEventSetIntegerValueField(native, kCGMouseEventClickState, rdx_click_held(&input->clicks, (uint32_t)button));
+    }
     return native;
 }
 
@@ -421,13 +426,22 @@ static void setDeltas(CGEventRef native, int64_t dx, int64_t dy) {
 }
 
 static CGEventRef buttonEvent(rdx_desktop_input *input, const rdx_desktop_input_event *event, CGPoint point) {
-    static const CGEventType downs[] = {kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown};
-    static const CGEventType ups[] = {kCGEventLeftMouseUp, kCGEventRightMouseUp, kCGEventOtherMouseUp};
+    static const CGEventType downs[] = {
+        kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown,
+        kCGEventOtherMouseDown, kCGEventOtherMouseDown
+    };
+    static const CGEventType ups[] = {
+        kCGEventLeftMouseUp, kCGEventRightMouseUp, kCGEventOtherMouseUp,
+        kCGEventOtherMouseUp, kCGEventOtherMouseUp
+    };
     BOOL down = (event->flags & RDX_INPUT_DOWN) != 0;
     CGEventRef native = CGEventCreateMouseEvent(input->source, down ? downs[event->code] : ups[event->code],
         point, (CGMouseButton)event->code);
-    if (native) CGEventSetIntegerValueField(native, kCGMouseEventClickState,
-        clickState(input, event->code, down, point));
+    if (native) {
+        CGEventSetIntegerValueField(native, kCGMouseEventButtonNumber, (int64_t)event->code);
+        CGEventSetIntegerValueField(native, kCGMouseEventClickState,
+            clickState(input, event->code, down, point));
+    }
     return native;
 }
 

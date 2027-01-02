@@ -33,8 +33,6 @@ strip = "symbols"
 gpui = { package = "gpui-pre", version = "=0.3.11" }
 # Without font-kit the macOS backend uses a no-op text system and draws no text at all (phase 0, D1).
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.11", features = ["font-kit"] }
-# gpui-component is not taken (the owner's G-3/G-4 trim).
-gpui-base = "=0.9.0"
 
 # Compiled here from the start so this workspace's lock and the gate's dependency checks cover the slice's real graph.
 # The viewer-only rule holds: never add rdx-host, rdx-media or rdx-session's `host` feature.
@@ -50,6 +48,7 @@ rdx-interface-signals = { path = "rdx-interface-signals" }
 async-channel = "2"
 # The facade every crate of the graph logs through; the app installs the one logger.
 log = "0.4"
+unicode-segmentation = "1"
 # Typed secrets held while a question is open; the version rdx-app-chrome pins.
 zeroize = "=1.9.0"
 
@@ -58,7 +57,6 @@ zeroize = "=1.9.0"
 opaque-ke = { path = "../../vendor/opaque-ke" }
 voprf = { path = "../../vendor/voprf" }
 # The snapshot's publisher is one account, so every crate of it is kept in vendor/gpui (vendor/README.md).
-gpui-base = { path = "../../vendor/gpui/gpui-base-0.9.0" }
 gpui-pre = { path = "../../vendor/gpui/gpui-pre-0.3.11" }
 gpui-pre-apple = { path = "../../vendor/gpui/gpui-pre-apple-0.3.11" }
 gpui-pre-collections = { path = "../../vendor/gpui/gpui-pre-collections-0.3.11" }

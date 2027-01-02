@@ -86,6 +86,8 @@ static void a_motion_with_a_button_held_drags_that_button(void) {
         {1u << RDX_INPUT_LEFT, kCGEventLeftMouseDragged, kCGMouseButtonLeft},
         {1u << RDX_INPUT_RIGHT, kCGEventRightMouseDragged, kCGMouseButtonRight},
         {1u << RDX_INPUT_MIDDLE, kCGEventOtherMouseDragged, kCGMouseButtonCenter},
+        {1u << RDX_INPUT_BACK, kCGEventOtherMouseDragged, RDX_INPUT_BACK},
+        {1u << RDX_INPUT_FORWARD, kCGEventOtherMouseDragged, RDX_INPUT_FORWARD},
     };
     for (size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); index++) {
         rdx_desktop_input input = input_on_display();
@@ -124,6 +126,10 @@ static void buttons_and_the_wheel_marked_here_land_where_the_pointer_last_went(v
         {RDX_INPUT_RIGHT, RDX_INPUT_CLEANUP | RDX_INPUT_HERE, kCGEventRightMouseUp},
         {RDX_INPUT_MIDDLE, RDX_INPUT_DOWN | RDX_INPUT_HERE, kCGEventOtherMouseDown},
         {RDX_INPUT_MIDDLE, RDX_INPUT_CLEANUP | RDX_INPUT_HERE, kCGEventOtherMouseUp},
+        {RDX_INPUT_BACK, RDX_INPUT_DOWN | RDX_INPUT_HERE, kCGEventOtherMouseDown},
+        {RDX_INPUT_BACK, RDX_INPUT_CLEANUP | RDX_INPUT_HERE, kCGEventOtherMouseUp},
+        {RDX_INPUT_FORWARD, RDX_INPUT_DOWN | RDX_INPUT_HERE, kCGEventOtherMouseDown},
+        {RDX_INPUT_FORWARD, RDX_INPUT_CLEANUP | RDX_INPUT_HERE, kCGEventOtherMouseUp},
     };
     for (size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); index++) {
         rdx_desktop_input_event button = event_of(RDX_INPUT_BUTTON, cases[index].flags, 0);

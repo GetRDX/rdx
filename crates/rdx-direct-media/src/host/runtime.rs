@@ -39,11 +39,17 @@ use crate::time::{now_us, InstantBase};
 /// The longest a protocol thread sleeps without re-checking its stop flag.
 const MAX_WAIT_US: i64 = 50 * MS;
 
+struct Listener {
+    local: Option<IpAddr>,
+    socket: Socket,
+    gso_disabled: AtomicBool,
+}
+
 /// An attempt's sockets: closed (None) only by `Runtime::join`, before the next bind.
 struct Sockets {
     /// Version 1: the one listener, with no address. Version 2: one per listed address, each with its address,
     /// which the engine is told with every datagram it reads there.
-    listeners: Vec<(Option<IpAddr>, Socket)>,
+    listeners: Vec<Listener>,
     /// The port every listener holds.
     port: u16,
     /// macOS: the socket connected to the validated source, with that source and the listener address it shares.
@@ -59,6 +65,7 @@ struct Connected {
     peer: SocketAddr,
     local: Option<IpAddr>,
     socket: Socket,
+    gso_disabled: AtomicBool,
 }
 
 fn is_voice_packet(bytes: &[u8]) -> bool {
@@ -69,12 +76,15 @@ fn is_voice_packet(bytes: &[u8]) -> bool {
 }
 
 impl Sockets {
-    /// The listener a datagram from `local` leaves on: that address's, or the only one of a version 1 attempt.
-    fn listener(&self, local: Option<IpAddr>) -> Option<&Socket> {
+    fn listener_entry(&self, local: Option<IpAddr>) -> Option<&Listener> {
         self.listeners
             .iter()
-            .find(|(address, _)| *address == local)
-            .map(|(_, socket)| socket)
+            .find(|listener| listener.local == local)
+    }
+
+    /// The listener a datagram from `local` leaves on: that address's, or the only one of a version 1 attempt.
+    fn listener(&self, local: Option<IpAddr>) -> Option<&Socket> {
+        self.listener_entry(local).map(|listener| &listener.socket)
     }
 
     /// The connected socket for `(local, destination)` and this datagram's packet type. On macOS, AUDIO,
@@ -210,16 +220,17 @@ impl AttemptIo {
             .as_ref()
             .filter(|connected| connected.peer == destination && connected.local == local);
         let to;
-        let (socket, target) = match connected {
-            Some(connected) => (&connected.socket, None),
+        let (socket, target, gso_disabled) = match connected {
+            Some(connected) => (&connected.socket, None, &connected.gso_disabled),
             None => {
-                let listener = sockets.listener(local)?;
+                let listener = sockets.listener_entry(local)?;
                 to = SockAddr::from(destination);
-                (listener, Some(&to))
+                (&listener.socket, Some(&to), &listener.gso_disabled)
             }
         };
         let ect1 = self.ect1.load(Ordering::Acquire);
-        let (sent, mut first_error) = net::send_host_batch(socket, packets, target, ect1);
+        let (sent, mut first_error) =
+            net::send_host_batch(socket, packets, target, ect1, gso_disabled);
         let (result, attempted) = if first_error.is_none() && sent == packets.len() {
             (BatchReports::AllOk, packets.len())
         } else {
@@ -312,8 +323,8 @@ impl AttemptIo {
         let sockets = sockets.as_ref()?;
         let (local, socket) = match which {
             Which::Listener(index) => {
-                let (local, socket) = sockets.listeners.get(index)?;
-                (*local, socket)
+                let listener = sockets.listeners.get(index)?;
+                (listener.local, &listener.socket)
             }
             Which::Connected => {
                 let connected = sockets.connected.as_ref()?;
@@ -362,6 +373,7 @@ impl AttemptIo {
                 peer,
                 local,
                 socket,
+                gso_disabled: AtomicBool::new(false),
             });
             if let Some(old) = &previous {
                 self.receive_waiter.unwatch(&old.socket);
@@ -373,6 +385,7 @@ impl AttemptIo {
                         peer,
                         local,
                         socket: voice,
+                        gso_disabled: AtomicBool::new(false),
                     })
                 }
                 None => sockets.voice.take(),
@@ -430,10 +443,10 @@ impl AttemptIo {
         let Some(sockets) = sockets.as_mut() else {
             return;
         };
-        sockets.listeners.retain(|(address, socket)| {
-            let keeps = *address != local;
+        sockets.listeners.retain(|listener| {
+            let keeps = listener.local != local;
             if !keeps {
-                self.receive_waiter.unwatch(socket);
+                self.receive_waiter.unwatch(&listener.socket);
             }
             keeps
         });
@@ -459,10 +472,10 @@ impl AttemptIo {
         if let Some(voice) = sockets.voice.take_if(|voice| !is_listed(&voice.local)) {
             self.receive_waiter.unwatch(&voice.socket);
         }
-        sockets.listeners.retain(|(local, socket)| {
-            let keeps = is_listed(local);
+        sockets.listeners.retain(|listener| {
+            let keeps = is_listed(&listener.local);
             if !keeps {
-                self.receive_waiter.unwatch(socket);
+                self.receive_waiter.unwatch(&listener.socket);
             }
             keeps
         });
@@ -472,7 +485,11 @@ impl AttemptIo {
             }
             if let Ok(socket) = net::bind_host_at(*address, sockets.port) {
                 self.receive_waiter.watch_also(&socket);
-                sockets.listeners.push((Some(*address), socket));
+                sockets.listeners.push(Listener {
+                    local: Some(*address),
+                    socket,
+                    gso_disabled: AtomicBool::new(false),
+                });
             }
         }
         // A waiter that is already waiting may not know the new listeners yet.
@@ -868,7 +885,14 @@ impl Runtime {
         let io = Arc::new(AttemptIo {
             serial,
             sockets: RwLock::new(Some(Sockets {
-                listeners,
+                listeners: listeners
+                    .into_iter()
+                    .map(|(local, socket)| Listener {
+                        local,
+                        socket,
+                        gso_disabled: AtomicBool::new(false),
+                    })
+                    .collect(),
                 port,
                 connected: None,
                 #[cfg(target_os = "macos")]

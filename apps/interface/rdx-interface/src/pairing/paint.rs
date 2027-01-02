@@ -8,12 +8,12 @@ use crate::a11y::push_told_words;
 use crate::appearance::{colour, rem};
 use crate::kit::{Kit, Press, RADIUS_CONTROL, RADIUS_RING, Voice, size};
 use crate::sheet::{self, Modal, Parts};
+use crate::text_input as input;
 use gpui::{
     AnyElement, App, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyBinding,
     KeyDownEvent, MouseButton, ParentElement, Role, SharedString, StatefulInteractiveElement,
     Styled, Window, div, prelude::*, px,
 };
-use gpui_base::input;
 use rdx_app_chrome::connect;
 use rdx_words::{app, app_shell, interface};
 use std::rc::Rc;

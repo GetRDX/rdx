@@ -155,7 +155,11 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
     private var sound: SoundOutput?
     private var hasStartedSound = false
     private var picture: NSSize?
-    private var lastPresenterLayout: NSRect?
+    private struct PresenterLayout: Equatable {
+        let rect: NSRect
+        let zoom: Double
+    }
+    private var lastPresenterLayout: PresenterLayout?
     private var lastViewport: (width: UInt16, height: UInt16)?
     private var state: SessionState = .connecting
     private var stateSince = Monotonic.nowMs()
@@ -1213,6 +1217,18 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         persist(.showStatistics(isOn))
     }
 
+    func setScaleMode(_ mode: ScaleMode) {
+        if model.scaleMode == mode { return }
+        model.scaleMode = mode
+        lastPresenterLayout = nil
+        layoutPresenter()
+        refreshChrome()
+    }
+
+    func cycleScaleMode() {
+        setScaleMode(model.scaleMode.next)
+    }
+
     func sendKeys(_ item: SendKeysItem) {
         markLocalInput()
         send(SendKeys.events(for: item.chord), borrowLease: true)
@@ -1820,26 +1836,32 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
             return AppStreamFit.pictureRect(bounds: bounds.size, picture: picture, scale: backingScaleFactor)
         }
         guard let picture, picture.width > 0, picture.height > 0 else { return bounds }
-        let scale = min(bounds.width / picture.width, bounds.height / picture.height)
-        let size = NSSize(width: picture.width * scale, height: picture.height * scale)
-        return NSRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2,
-                      width: size.width, height: size.height)
+        return ScaleMode.pictureRect(bounds: bounds.size, picture: picture, scale: backingScaleFactor, mode: model.scaleMode)
     }
 
     private func layoutPresenter() {
         guard let presenter = rdx_presenter_sink_presenter(sink) else { return }
         let rect = pictureRect
         guard rect.width > 0, rect.height > 0 else { return }
-        if lastPresenterLayout == rect { return }
-        lastPresenterLayout = rect
+        let zoom: Double
+        if isAppStream {
+            zoom = 1.0
+        } else if let picture, picture.width > 0, picture.height > 0 {
+            zoom = ScaleMode.presenterZoom(bounds: video.bounds.size, picture: picture, scale: backingScaleFactor, mode: model.scaleMode)
+        } else {
+            zoom = 1.0
+        }
+        let target = PresenterLayout(rect: rect, zoom: zoom)
+        if lastPresenterLayout == target { return }
+        lastPresenterLayout = target
         var layout = rdx_presenter_layout()
         layout.struct_size = UInt32(MemoryLayout<rdx_presenter_layout>.size)
         layout.visible = 1
-        layout.x = rect.minX
-        layout.y = rect.minY
-        layout.width = rect.width
-        layout.height = rect.height
-        layout.zoom = 1
+        layout.x = rect.minX / zoom
+        layout.y = rect.minY / zoom
+        layout.width = rect.width / zoom
+        layout.height = rect.height / zoom
+        layout.zoom = zoom
         _ = rdx_presenter_set_layout(presenter, &layout)
     }
 

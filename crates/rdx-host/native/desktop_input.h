@@ -16,7 +16,7 @@ enum {
 };
 enum { RDX_INPUT_KEY = 1, RDX_INPUT_MOVE = 2, RDX_INPUT_BUTTON = 3, RDX_INPUT_WHEEL = 4, RDX_INPUT_MOTION = 5 };
 enum { RDX_INPUT_DOWN = 1, RDX_INPUT_REPEAT = 2, RDX_INPUT_CLEANUP = 4, RDX_INPUT_HERE = 8, RDX_INPUT_DELTAS = 16 };
-enum { RDX_INPUT_LEFT = 0, RDX_INPUT_RIGHT = 1, RDX_INPUT_MIDDLE = 2 };
+enum { RDX_INPUT_LEFT = 0, RDX_INPUT_RIGHT = 1, RDX_INPUT_MIDDLE = 2, RDX_INPUT_BACK = 3, RDX_INPUT_FORWARD = 4 };
 enum { RDX_INPUT_MOTION_LIMIT = 16384 };
 /* modifiers contains HID E0..E7 bits after this transition. buttons contains held
    button bits. code is a keyboard-page HID usage or one of the button values.

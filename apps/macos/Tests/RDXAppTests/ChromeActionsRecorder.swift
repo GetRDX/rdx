@@ -16,6 +16,7 @@ final class ChromeActionsRecorder: SessionActions {
     var skydiveTriggers = 0
     var selectedDisplays: [UInt8] = []
     var clipboardSyncs: [Bool] = []
+    var scaleModes: [ScaleMode] = []
 
     func setQuality(_ settings: QualitySettings) { asked.append(settings) }
     func dismissNotice(_ scope: NoticeScope) { dismissed.append(scope) }
@@ -44,4 +45,5 @@ final class ChromeActionsRecorder: SessionActions {
     func returnToDesktop() {}
     func dismissToast() {}
     func agentControl() {}
+    func setScaleMode(_ mode: ScaleMode) { scaleModes.append(mode) }
 }

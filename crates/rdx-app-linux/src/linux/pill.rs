@@ -364,6 +364,11 @@ impl Pill {
         } else {
             button.remove_css_class("rdx-amber");
         }
+        if item.kind == PillKind::Agent {
+            button.add_css_class("rdx-agent");
+        } else {
+            button.remove_css_class("rdx-agent");
+        }
     }
 
     fn button_for(&self, popover: Popover) -> Option<gtk::Button> {

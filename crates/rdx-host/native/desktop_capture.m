@@ -1389,7 +1389,7 @@ static rdx_app_rect rdx_app_rect_of(CGRect rect) {
 }
 /* Whether a mouse button is held down, by this host's input or the owner's. */
 static BOOL rdx_mouse_button_down(void) {
-    for (CGMouseButton button = kCGMouseButtonLeft; button <= kCGMouseButtonCenter; button++)
+    for (CGMouseButton button = kCGMouseButtonLeft; button <= (CGMouseButton)4; button++)
         if (CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, button)) return YES;
     return NO;
 }

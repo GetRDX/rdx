@@ -2151,6 +2151,20 @@ mod tests {
                 state: 1,
             }
         );
+        assert_eq!(
+            map_button(Button::Back, true),
+            PortalInputEvent::PointerButton {
+                button: 0x113,
+                state: 1,
+            }
+        );
+        assert_eq!(
+            map_button(Button::Forward, false),
+            PortalInputEvent::PointerButton {
+                button: 0x114,
+                state: 0,
+            }
+        );
 
         let key_a = PhysicalKey::new(0x04).unwrap();
         assert_eq!(

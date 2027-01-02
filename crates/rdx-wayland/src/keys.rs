@@ -9,6 +9,8 @@ pub fn button_code(button: Button) -> u32 {
         Button::Primary => 0x110,
         Button::Secondary => 0x111,
         Button::Middle => 0x112,
+        Button::Back => 0x113,
+        Button::Forward => 0x114,
     }
 }
 
@@ -141,6 +143,10 @@ mod tests {
         assert_eq!(remainder, 20);
         assert_eq!(scroll_steps(&mut remainder, -2000), -MAX_STEPS);
         assert_eq!(button_code(Button::Primary), 0x110);
+        assert_eq!(button_code(Button::Secondary), 0x111);
+        assert_eq!(button_code(Button::Middle), 0x112);
+        assert_eq!(button_code(Button::Back), 0x113);
+        assert_eq!(button_code(Button::Forward), 0x114);
     }
 
     /// Shift, Control, Alt and Super are told as held while their key is down and gone once

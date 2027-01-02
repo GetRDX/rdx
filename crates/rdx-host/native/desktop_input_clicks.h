@@ -3,7 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { RDX_CLICK_BUTTONS = 3 };
+enum { RDX_CLICK_BUTTONS = 5 };
 /* Screen-point radius a repeated press may drift and still extend the click sequence. */
 #define RDX_CLICK_SLOP_POINTS 5.0
 

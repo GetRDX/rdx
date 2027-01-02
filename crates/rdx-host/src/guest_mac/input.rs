@@ -23,7 +23,13 @@ use crate::desktop_input::{DesktopInput, Geometry, Rebind, Relative};
 pub(super) struct Held(u8);
 
 /// The order in which buttons are pressed, and let go.
-const BUTTONS: [Button; 3] = [Button::Primary, Button::Secondary, Button::Middle];
+const BUTTONS: [Button; 5] = [
+    Button::Primary,
+    Button::Secondary,
+    Button::Middle,
+    Button::Back,
+    Button::Forward,
+];
 
 impl Held {
     pub(super) const NONE: Self = Self(0);
@@ -46,6 +52,8 @@ impl Held {
             Button::Primary => 0,
             Button::Secondary => 1,
             Button::Middle => 2,
+            Button::Back => 3,
+            Button::Forward => 4,
         }
     }
 

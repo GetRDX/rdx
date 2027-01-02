@@ -1,6 +1,6 @@
 # Vendored GPUI and AccessKit crates and their patches
 
-Eight crates.io crates in the interface's vendored copies (`vendor/gpui/...`, `vendor/accesskit/...`) differ from their
+Seven crates.io crates in the interface's vendored copies (`vendor/gpui/...`, `vendor/accesskit/...`) differ from their
 published versions by the patches below, and the interface (`apps/interface`) takes them by `[patch.crates-io]` in
 `apps/interface/Cargo.toml`. Each accessibility patch is marked `RDX spike patch (G-1)` in the source, the packaging
 patch `RDX patch (packaging PK1)`, the two AT-SPI cache patches `RDX patch (#703)`, and the patches for nodes that
@@ -15,7 +15,6 @@ repository.
 
 | Crate and version | Defects | Upstream state |
 | --- | --- | --- |
-| `gpui-base` 0.9.0 | D3: a field's text | Filed as longbridge/gpui-kit PR #3818 |
 | `gpui-pre-macos` 0.3.11 | D2: VoiceOver never sees keyboard focus | Not filed (Zed's contribution policy needs the owner's own words; draft kept) |
 | `accesskit_macos` 0.26.3 | D4: heading role and level; D6: disabled reads dimmed; D8: polite live region at high priority; #738: a live region back in view is announced again; and an `AXARIAPosInSet`/`AXARIASetSize` addition with no measured symptom | D4: comment on AccessKit PR #830. D6: AccessKit issue #851. D8: AccessKit issue #852. #738 and the set-position addition: not filed |
 | `accesskit_atspi_common` 0.19.1 | D7: disabled exposed as sensitive; D10: a returning node stays defunct; D12: heading `level` attribute; #703: a node whose interfaces change is not announced again; #737, #738: a node back in view is said again as if new | D7: already fixed upstream by AccessKit #788. D10: AccessKit issue #853. D12: AccessKit issue #854. #703's: not filed (accesskit_atspi_common 0.21.1 has the same gap). #737, #738: not filed |
@@ -24,30 +23,7 @@ repository.
 | `accesskit_windows` 0.34.0 | D14: UIA HeadingLevel; D15: no tree level for a heading; D18: a heading offers no ValuePattern from its text runs; #738: a live region back in view is announced again | Not filed |
 | `gpui-pre-apple` 0.3.11 | PK1: the shader library names the build's Cargo target | Not filed |
 
-D1 (`font-kit`) and D13 (Windows opens hidden and shows after accessibility setup) are app-side, not vendored patches.
-
-## `vendor/gpui/gpui-base-0.9.0`: gpui-base 0.9.0 (gpui-component's engine) — a field's text as AccessKit text runs
-
-Defect: `InputBaseState` (`src/input/base/state.rs`, `Render`) gives its node a role and
-`aria_value` only. AccessKit offers a field's text, caret and selection only when the field
-has `Role::TextRun` children (`accesskit_consumer` `text.rs:1402` `supports_text_ranges`), so
-AT-SPI had no Text interface (S3 defect 1; Orca on the base build: "Accessible+Component
-interfaces (no Text)"), macOS had no `AXNumberOfCharacters` or `AXSelectedTextRange`, and UIA
-no Text pattern.
-
-Patch:
-- `src/input/base/a11y_text.rs` (new): captures the text as grapheme-cluster characters, word
-  starts (a word starts after whitespace), the active selection (anchor and focus, reversed
-  selections kept), and, when the previous frame's layout holds exactly this text, each
-  character's position and width from `range_to_bounds`; pushes runs of at most 255
-  characters as synthetic children and sets the field's `text_selection`.
-- `src/input/base/state.rs`: calls it in `render` and hangs it on the editor div with
-  `a11y_synthetic_children` (GPUI's documented path, `gpui-pre` `_accessibility.rs:223-268`);
-  the `accessibility` field becomes `pub(super)` so the new module can read it.
-- `src/input/mod.rs`: declares the module.
-
-Only single-line, unmasked fields whose value is exposed get runs, and only while an
-assistive client is attached (`window.is_a11y_active()`). Multi-line editors are not covered.
+D1 (`font-kit`), D3 (native single-line text input `Role::TextRun` synthetic children in `apps/interface/rdx-interface/src/text_input/a11y.rs`), and D13 (Windows opens hidden and shows after accessibility setup) are app-side, not vendored patches.
 
 ## `vendor/gpui/gpui-pre-macos-0.3.11`: gpui-pre-macos 0.3.11 — VoiceOver never saw the keyboard focus
 

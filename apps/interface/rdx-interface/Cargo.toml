@@ -29,7 +29,6 @@ distribution-fixture = ["rdx-ops/distribution-fixture"]
 async-channel.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
-gpui-base.workspace = true
 log.workspace = true
 rdx-app.workspace = true
 rdx-app-chrome.workspace = true
@@ -39,6 +38,7 @@ rdx-interface-signals.workspace = true
 rdx-ops.workspace = true
 rdx-viewer-core.workspace = true
 rdx-words.workspace = true
+unicode-segmentation.workspace = true
 zeroize.workspace = true
 
 # SIGTERM is Quit (`src/terminate.rs`). The version already in this workspace's lock, so no package joins the graph.

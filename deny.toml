@@ -37,7 +37,6 @@ ignore = [
   # interface workspace's graph (apps/interface) reaches all five, so none is reported as not detected; if a GPUI bump
   # drops one, cargo-deny warns again and its entry goes. Each is reviewed again at every GPUI bump and removed once
   # GPUI no longer brings its crate.
-  { id = "RUSTSEC-2024-0384", reason = "instant 0.1.13 unmaintained; brought by gpui-base 0.9.0 itself; its successor web-time is already in that graph" },
   { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 unmaintained; a proc-macro reached through gpui-pre 0.3.11 (image -> exr -> pulp); successor pastey" },
   { id = "RUSTSEC-2026-0206", reason = "rustybuzz 0.20.1 unmaintained; reached through gpui-pre 0.3.11 (usvg/resvg 0.46); successor harfrust" },
   { id = "RUSTSEC-2026-0192", reason = "ttf-parser 0.25.1 unmaintained; through gpui-pre 0.3.11 (usvg; on Linux also cosmic-text -> fontdb); successor skrifa" },

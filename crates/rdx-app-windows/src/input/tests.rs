@@ -456,9 +456,16 @@ fn buttons_capture_from_the_first_press_to_the_last_release() {
 
     assert!(buttons.press(MouseButton::Middle));
     assert!(!buttons.press(MouseButton::Primary));
+    assert!(!buttons.press(MouseButton::Back));
+    assert!(!buttons.press(MouseButton::Forward));
     assert_eq!(
         buttons.take_all(),
-        vec![MouseButton::Primary, MouseButton::Middle]
+        vec![
+            MouseButton::Primary,
+            MouseButton::Middle,
+            MouseButton::Back,
+            MouseButton::Forward,
+        ]
     );
     assert!(!buttons.is_any_down());
 }

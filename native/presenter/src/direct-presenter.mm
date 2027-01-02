@@ -364,6 +364,11 @@ rdx_presenter_grab* GrabOf(CVImageBufferRef image, uint32_t frame_id) {
   os_unfair_lock_unlock(&_lock);
   [self releaseSkipped:stale];
   if (prior) CVPixelBufferRelease(prior);
+  __weak RDXDirectPresenter* weakSelf = self;
+  dispatch_async(_renderQueue, ^{
+    RDXDirectPresenter* strong = weakSelf;
+    if (strong) [strong->_stack flushTextureCache];
+  });
   [self onVisibility:^(RDXDirectPresenter* p) {
     p->_visibleAttempt = attempt;
     p->_visibility.NewAttempt();
@@ -987,6 +992,7 @@ rdx_presenter_grab* GrabOf(CVImageBufferRef image, uint32_t frame_id) {
     os_unfair_lock_unlock(&strong->_lock);
     ReleasePendingBuffers(leftover);
     if (lastPresented) CVPixelBufferRelease(lastPresented);
+    [strong->_stack flushTextureCache];
   });
   if (_display.release) _display.release(_display.context);
 }

@@ -13,9 +13,9 @@
 use crate::faults::Faults;
 use crate::fonts::{self, Faces};
 use crate::prefs_writer::{self, Failures, PrefSave, PrefsWriter, SaveReport};
+use crate::text_input::{CursorBlink, set_cursor_blink};
 use crate::text_size::{self, TextAction};
 use gpui::{App, BorrowAppContext, Global, Hsla, Rems, Window, WindowAppearance, px, rems};
-use gpui_base::{Theme as BaseTheme, input::CursorBlink};
 use rdx_app::look::resolve::{self, BASE_REM_PX, Choices, Resolved, Signals, SystemColours};
 use rdx_app::prefs::{self, AppPrefs, Mono, TextSize, Theme};
 use rdx_interface_signals::Reading;
@@ -198,9 +198,7 @@ fn sync_cursor_blink(animates: bool, cx: &mut App) {
     } else {
         CursorBlink::steady()
     };
-    if BaseTheme::global(cx).cursor_blink != policy {
-        BaseTheme::global_mut(cx).cursor_blink = policy;
-    }
+    set_cursor_blink(policy, cx);
 }
 
 /// Applies the look to `window`: its rem size and backdrop, and the app's motion. A window
