@@ -891,7 +891,7 @@ class ReleaseWorkflowPolicyContracts(unittest.TestCase):
         "      - v*\n"
         "  workflow_dispatch:\n"
         "permissions:\n"
-        "  contents: read\n"
+        "  contents: write\n"
         "jobs:\n"
         "  build:\n"
         "    runs-on: ubuntu-24.04-arm\n"
@@ -902,7 +902,7 @@ class ReleaseWorkflowPolicyContracts(unittest.TestCase):
         "          persist-credentials: false\n"
         "      - name: Publish\n"
         "        env:\n"
-        "          R2_BUCKET: ${{ secrets.R2_BUCKET }}\n"
+        "          RDX_UPDATE_SIGNING_KEY: ${{ secrets.RDX_UPDATE_SIGNING_KEY }}\n"
         "        run: echo ok\n"
         "      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n"
         "        with:\n"
@@ -928,17 +928,20 @@ class ReleaseWorkflowPolicyContracts(unittest.TestCase):
         wrong_env = self.VALID_RELEASE.replace("    environment: release\n", "    environment: staging\n")
         self.assertTrue(policy.validate_workflow_text("release.yml", wrong_env))
 
+        broad_perms = self.VALID_RELEASE.replace("  contents: write\n", "  contents: write\n  packages: write\n")
+        self.assertTrue(policy.validate_workflow_text("release.yml", broad_perms))
+
     def test_release_workflow_allows_secrets_only_in_env_values(self):
-        secret_in_run = self.VALID_RELEASE.replace("run: echo ok", "run: echo ${{ secrets.R2_BUCKET }}")
+        secret_in_run = self.VALID_RELEASE.replace("run: echo ok", "run: echo ${{ secrets.RDX_UPDATE_SIGNING_KEY }}")
         self.assertTrue(policy.validate_workflow_text("release.yml", secret_in_run))
 
         secret_in_if = self.VALID_RELEASE.replace(
             "      - name: Publish\n",
-            "      - name: Publish\n        if: secrets.R2_BUCKET != ''\n",
+            "      - name: Publish\n        if: secrets.RDX_UPDATE_SIGNING_KEY != ''\n",
         )
         self.assertTrue(policy.validate_workflow_text("release.yml", secret_in_if))
 
-        secret_in_with = self.VALID_RELEASE.replace("path: staged", "path: ${{ secrets.R2_BUCKET }}")
+        secret_in_with = self.VALID_RELEASE.replace("path: staged", "path: ${{ secrets.RDX_UPDATE_SIGNING_KEY }}")
         self.assertTrue(policy.validate_workflow_text("release.yml", secret_in_with))
 
         secret_in_ci = self.VALID_RELEASE.replace("tags:\n      - v*", "branches: [main]").replace(

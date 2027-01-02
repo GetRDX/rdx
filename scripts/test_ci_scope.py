@@ -31,7 +31,7 @@ class CiScopeTests(unittest.TestCase):
             "AGENTS.md",
             "docs/cli.md",
             ".github/workflows/release.yml",
-            "scripts/release/publish_r2.py",
+            "scripts/release/publish_github.py",
             "scripts/test_release_scripts.py",
             "scripts/public_workflow_policy.py",
             "scripts/test_public_workflows.py",

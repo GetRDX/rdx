@@ -1611,10 +1611,18 @@ fn download(
         .enable_time()
         .build()?;
     runtime.block_on(async {
+        let redirect_policy = if loopback_source {
+            reqwest::redirect::Policy::none()
+        } else {
+            reqwest::Url::parse(&pin.url)
+                .ok()
+                .map(|url| crate::http::download_redirect_policy(&url))
+                .unwrap_or_else(reqwest::redirect::Policy::none)
+        };
         let mut builder = crate::http::client_builder()
             .ok_or_else(|| failure("transport", "component HTTP client unavailable"))?
             .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(redirect_policy);
         if !loopback_source {
             builder = builder.https_only(true);
         }

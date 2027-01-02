@@ -275,6 +275,10 @@ class Package(Scratch):
         self.assertEqual(parse_args([*stage, "--base-url", base])["channel"], "release")
         with self.assertRaises(PackageError):
             parse_args(stage)
+        gh_base = "https://github.com/GetRDX/rdx/releases"
+        gh_pin = self.package(app=self.app(elf(), "rdx-app-linux"), arch="x64", out=self.root / "gh-release-app",
+                              version="0.3.0", base_url=gh_base, component="app", channel="release")
+        self.assertEqual(gh_pin["url"], f"{gh_base}/download/v0.3.0/archive-{gh_pin['archive_sha256']}.tar.gz")
 
     def test_a_cli_holds_the_pin_only_if_it_was_compiled_with_this_apps_pin(self):
         current = self.package(app=self.app(elf(kind=3)), arch="x64", out=self.root / "a", version="0.1.0")

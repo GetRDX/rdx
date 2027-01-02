@@ -1339,7 +1339,7 @@ mod tests {
         ]
         .map(|(key, name)| {
             format!(
-                r#""{key}":{{"url":"v1.0.0/{name}","sha256":"{}","size":10}}"#,
+                r#""{key}":{{"url":"download/v1.0.0/{name}","sha256":"{}","size":10}}"#,
                 "ab".repeat(32)
             )
         })
@@ -1354,7 +1354,7 @@ mod tests {
         assert_eq!(artifact.key, key);
         assert_eq!(
             artifact.url.as_str(),
-            format!("https://dl.getrdx.io/v1.0.0/{archive_name}")
+            format!("https://github.com/GetRDX/rdx/releases/download/v1.0.0/{archive_name}")
         );
         assert_eq!(platform.format, format);
         assert_eq!(platform.binary, program_name);

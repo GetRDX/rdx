@@ -186,6 +186,16 @@ def app_pin(manifest, arch, tree, archive, base_url, component="app", channel="d
                 {"owner_wire": manifest["owner_wire"], "direct_version": manifest["direct_version"]})
     require((channel == "development" and component == "app") or bool(base_url),
             "a release or host component needs a base URL")
+    is_github_releases = bool(
+        base_url and re.fullmatch(r"https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/releases", base_url)
+    )
+    archive_url = (
+        f"{base_url}/download/v{manifest['version']}/archive-{digest}.tar.gz"
+        if is_github_releases
+        else f"{base_url}/components/archive-{digest}.tar.gz"
+        if base_url
+        else ""
+    )
     return {
         "component": component, "version": manifest["version"], "rust_target": triple,
         "component_architecture": manifest["architecture"], "control_protocol": manifest["control_protocol"],
@@ -194,8 +204,7 @@ def app_pin(manifest, arch, tree, archive, base_url, component="app", channel="d
         **({"direct_version": versions["direct_version"]} if component == "app" else {}),
         **({"media_abi": versions["media_abi"]} if component == "host" else {}),
         "app_name": root_name(arch, component, channel),
-        # Without a base a development app pin has no source and installs only from its seeded cache.
-        "url": f"{base_url}/components/archive-{digest}.tar.gz" if base_url else "",
+        "url": archive_url,
         "compressed_bytes": archive.stat().st_size, "archive_sha256": digest,
         "tree_sha256": tree_hash(tree, root_name(arch, component, channel)),
         "max_expanded_bytes": len(gzip.decompress(archive.read_bytes())),

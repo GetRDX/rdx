@@ -36,6 +36,7 @@ SHA_PINNED_USES_RE = re.compile(
 GITHUB_LOGIN_RE = re.compile(r"^(?!.*--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
 EXPECTED_PERMISSIONS_CI = {"contents": "read"}
 EXPECTED_PERMISSIONS_PR_GATE = {"contents": "read", "pull-requests": "write"}
+EXPECTED_PERMISSIONS_RELEASE = {"contents": "write"}
 PR_GATE_FILENAME = "pr-contributor-gate.yml"
 RELEASE_FILENAME = "release.yml"
 RELEASE_ENVIRONMENT = "release"
@@ -785,7 +786,12 @@ def validate_workflow_document(
     )
 
     has_perms, perms_key, perms_val = _ci_lookup(doc, "permissions")
-    expected_perms = EXPECTED_PERMISSIONS_PR_GATE if is_pr_gate else EXPECTED_PERMISSIONS_CI
+    if is_pr_gate:
+        expected_perms = EXPECTED_PERMISSIONS_PR_GATE
+    elif is_release:
+        expected_perms = EXPECTED_PERMISSIONS_RELEASE
+    else:
+        expected_perms = EXPECTED_PERMISSIONS_CI
     if not has_perms or not isinstance(perms_val, dict) or not perms_val:
         errors.append(f"{filename} missing explicit top-level permissions map")
     elif perms_key != "permissions" or perms_val != expected_perms:
