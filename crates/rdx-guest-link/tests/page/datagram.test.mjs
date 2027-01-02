@@ -495,7 +495,7 @@ async function openPage({ search = "", rig = false, carrier = true, handout = fa
     click: (node) => node.dispatch("click"),
     find: (matches) => walk(body).find(matches),
     /// The card the page shows, while it shows one: its role, name and description, and its buttons.
-    dialog: () => walk(body).find((node) => node.attributes.role === "dialog" && !node.hidden),
+    dialog: () => walk(body).find((node) => node.tag === "dialog" && !node.hidden),
     labels: () => walk(page.dialog() ?? element()).filter((node) => node.tag === "button").map((node) => node.textContent),
     press(label) {
       const button = walk(page.dialog() ?? element()).find((node) => node.tag === "button" && node.textContent === label);

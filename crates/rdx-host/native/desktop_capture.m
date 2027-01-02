@@ -1743,13 +1743,14 @@ static void rdx_capture_tap_sink(void *context, const int16_t *samples, size_t s
         if (!CMTIME_IS_NUMERIC(time) || time.epoch != 0 || time.timescale <= 0) return;
         CMTime micros = CMTimeConvertScale(time, 1000000, kCMTimeRoundingMethod_RoundTowardZero);
         if (!CMTIME_IS_NUMERIC(micros) || micros.value <= 0 || micros.value <= _lastTimestamp) return;
+        int64_t presented_us = rdx_host_time_us_of(time, stream.synchronizationClock);
         uint32_t owed = 0;
         if (![self repointPasses:attachments.firstObject
-                presented:rdx_host_time_us_of(time, stream.synchronizationClock) owed:&owed]) return;
+                presented:presented_us owed:&owed]) return;
         if (self.pixelCallback) {
             if (nv12) [self tagNv12:pixels];
-            if ([self deliverPixels:pixels time:time micros:micros.value length:length stride:stride
-                    clock:stream.synchronizationClock arrived:arrived_us copies:!nv12])
+            if ([self deliverPixels:pixels presented:presented_us micros:micros.value length:length stride:stride
+                    arrived:arrived_us copies:!nv12])
                 [self repointDelivered:owed];
             return;
         }
@@ -1760,7 +1761,7 @@ static void rdx_capture_tap_sink(void *context, const int16_t *samples, size_t s
             _lastTimestamp = micros.value;
             self.frameCallback(self.context, bytes, length, width, height, stride, micros.value);
             [self repointDelivered:owed];
-            [self recordDelivery:arrived_us presented:rdx_host_time_us_of(time, stream.synchronizationClock)];
+            [self recordDelivery:arrived_us presented:presented_us];
         }
         CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
     }
@@ -1788,12 +1789,11 @@ static void rdx_capture_tap_sink(void *context, const int16_t *samples, size_t s
 /* A sample with a pixel callback: the callback sees every sample and decides whether the frame callback runs, which
    it never does for a sample that does not `copies` (420v); the sample counts for the first-frame deadline, the
    monotonic check and the delivery age either way. Returns whether the pixel callback saw it. */
-- (BOOL)deliverPixels:(CVPixelBufferRef)pixels time:(CMTime)time micros:(int64_t)micros length:(size_t)length
-    stride:(size_t)stride clock:(CMClockRef)clock arrived:(int64_t)arrived_us copies:(BOOL)copies {
+- (BOOL)deliverPixels:(CVPixelBufferRef)pixels presented:(int64_t)presented_us micros:(int64_t)micros length:(size_t)length
+    stride:(size_t)stride arrived:(int64_t)arrived_us copies:(BOOL)copies {
     if (!atomic_load(&_acceptFrames)) return NO;
     if (_lastTimestamp == 0) dispatch_async(dispatch_get_main_queue(), ^{ [self cancelFirstDeadline]; });
     _lastTimestamp = micros;
-    int64_t presented_us = rdx_host_time_us_of(time, clock);
     BOOL frame = self.pixelCallback(self.pixelContext, pixels, presented_us > 0 ? presented_us : micros) != 0 &&
         copies;
     if (frame && CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {

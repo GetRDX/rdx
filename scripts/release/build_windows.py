@@ -102,6 +102,31 @@ def compile_stub_media_dll(scratch, env):
     return dll
 
 
+def build_variant_envs(base_env, root=ROOT):
+    target_dir = Path(base_env.get("CARGO_TARGET_DIR", root / "target")).resolve()
+    dynamic_env = dict(base_env)
+    dynamic_env["CARGO_TARGET_DIR"] = str(target_dir)
+
+    crt_static_target_dir = target_dir / "crt-static"
+    crt_static_env = build_remap_env(
+        root,
+        base_env=dynamic_env,
+        extra_rustflags=("-C", "target-feature=+crt-static"),
+        msvc_trim=True,
+    )
+    crt_static_env["CARGO_TARGET_DIR"] = str(crt_static_target_dir)
+
+    interface_target_dir = target_dir / "interface-release"
+    interface_env = dict(crt_static_env)
+    interface_env["CARGO_TARGET_DIR"] = str(interface_target_dir)
+
+    return {
+        "dynamic": (dynamic_env, target_dir),
+        "crt_static": (crt_static_env, crt_static_target_dir),
+        "interface": (interface_env, interface_target_dir),
+    }
+
+
 def build_windows(*, out_dir, base_url):
     if sys.platform != "win32":
         raise ReleaseError("Windows release build requires Windows")
@@ -113,21 +138,16 @@ def build_windows(*, out_dir, base_url):
     require_team_id()
     base = normalize_base_url(base_url or default_release_base_url())
 
-    env = build_remap_env(ROOT, msvc_trim=True)
-    env["RDX_BUILD_CHANNEL"] = "release"
-    env["RDX_AUTO_UPDATE"] = "1"
+    base_env = build_remap_env(ROOT, msvc_trim=True)
+    base_env["RDX_BUILD_CHANNEL"] = "release"
+    base_env["RDX_AUTO_UPDATE"] = "1"
     if base_url or base != DEFAULT_RELEASE_BASE_URL:
-        env["RDX_UPDATE_BASE_URL"] = base
+        base_env["RDX_UPDATE_BASE_URL"] = base
 
-    target_dir = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
-    env["CARGO_TARGET_DIR"] = str(target_dir)
-
-    crt_static_env = build_remap_env(
-        ROOT,
-        base_env=env,
-        extra_rustflags=("-C", "target-feature=+crt-static"),
-        msvc_trim=True,
-    )
+    variants = build_variant_envs(base_env, ROOT)
+    env, target_dir = variants["dynamic"]
+    crt_static_env, crt_static_target_dir = variants["crt_static"]
+    interface_base_env, interface_target_dir = variants["interface"]
 
     with tempfile.TemporaryDirectory(prefix="rdx-release-windows-") as scratch_name:
         scratch = Path(scratch_name)
@@ -229,9 +249,9 @@ def build_windows(*, out_dir, base_url):
             cwd=ROOT,
             env=crt_static_env,
         )
-        app_exe = target_dir / TARGET_TRIPLE / "release" / "rdx-app-windows.exe"
+        app_exe = crt_static_target_dir / TARGET_TRIPLE / "release" / "rdx-app-windows.exe"
 
-        interface_env = dict(crt_static_env)
+        interface_env = dict(interface_base_env)
         interface_env["RDX_WINDOWS_HOST_CATALOG"] = str(host_catalog)
         run_checked(
             [
@@ -251,7 +271,7 @@ def build_windows(*, out_dir, base_url):
             cwd=ROOT,
             env=interface_env,
         )
-        interface_exe = target_dir / TARGET_TRIPLE / "release" / "rdx-interface.exe"
+        interface_exe = interface_target_dir / TARGET_TRIPLE / "release" / "rdx-interface.exe"
 
         app_stage = scratch / "app-stage"
         run_checked(

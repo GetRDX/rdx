@@ -117,7 +117,9 @@ private struct PopoverList: View {
     }
 
     private var maxHeight: CGFloat {
-        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 800
+        let visible = model.screenVisibleHeight.map(CGFloat.init)
+            ?? (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height
+            ?? 800
         return ChromeLayout.popoverMaxHeight(visibleHeight: visible)
     }
 }

@@ -22,6 +22,7 @@ use rdx_words::agent::input as words;
 
 /// Longest text typed key by key; a longer one in `auto` is pasted.
 const MAX_TYPED_CHARS: usize = 2000;
+const AUTO_PASTE_CHARS: usize = 64;
 /// Lets the host take the clipboard before the paste chord reads it.
 const CLIPBOARD_SETTLE: Duration = Duration::from_millis(100);
 /// A drag moves in steps of at most this many image pixels, so the host sees a path.
@@ -440,51 +441,92 @@ impl Tools {
     }
 
     pub(super) fn type_text(&mut self, args: TypeArgs) -> ToolResult {
-        // No message here names the text: it reaches the action log.
         let strokes = keys::strokes(&args.text);
-        let is_typable = |strokes: &Option<Vec<(u16, bool)>>| {
-            strokes.as_ref().is_some_and(|s| s.len() <= MAX_TYPED_CHARS)
-        };
-        let method = match args.method {
-            Method::Auto if is_typable(&strokes) => Method::Keys,
-            Method::Auto => Method::Paste,
-            Method::Keys if !is_typable(&strokes) => {
-                return Err(format!(
-                    "method keys types at most {MAX_TYPED_CHARS} characters of US-layout ASCII, \
-                     newline and tab; use auto or paste for this text."
-                ))
+        let used_method = match args.method {
+            Method::Keys => {
+                let Some(strokes) = strokes.filter(|s| s.len() <= MAX_TYPED_CHARS) else {
+                    return Err(format!(
+                        "method keys types at most {MAX_TYPED_CHARS} characters of US-layout ASCII, \
+                         newline and tab; use auto or paste for this text."
+                    ));
+                };
+                self.type_keys(&strokes)?;
+                "keys"
             }
-            method => method,
+            Method::Paste => {
+                self.paste(args.text)?;
+                "paste"
+            }
+            Method::Auto => match strokes {
+                Some(strokes) if strokes.len() <= AUTO_PASTE_CHARS => {
+                    self.type_keys(&strokes)?;
+                    "keys"
+                }
+                Some(strokes) if strokes.len() <= MAX_TYPED_CHARS => {
+                    if self.has_clipboard_disabled() {
+                        self.type_keys(&strokes)?;
+                        "keys"
+                    } else if self.try_paste_or_unavailable(&args.text)? {
+                        "paste"
+                    } else {
+                        self.type_keys(&strokes)?;
+                        "keys"
+                    }
+                }
+                _ => {
+                    self.paste(args.text)?;
+                    "paste"
+                }
+            },
         };
-        match (method, strokes) {
-            (Method::Keys, Some(strokes)) => self.type_keys(&strokes)?,
-            _ => self.paste(args.text)?,
+        Ok(ToolOutput::json(
+            &json!({"done": true, "method": used_method}),
+        ))
+    }
+
+    fn has_clipboard_disabled(&self) -> bool {
+        let features = self.driver.info().features;
+        !features.is_empty() && !features.iter().any(|feature| feature == "clipboard")
+    }
+
+    fn try_paste_or_unavailable(&mut self, text: &str) -> Result<bool, String> {
+        check_clipboard_size(text)?;
+        match self.driver.clipboard_write(text.to_owned()) {
+            Ok(()) => {
+                self.paste_chord()?;
+                Ok(true)
+            }
+            Err(error) if error.kind == DriverErrorKind::Unavailable => Ok(false),
+            Err(error) => Err(error.message),
         }
-        let method = if method == Method::Keys {
-            "keys"
-        } else {
-            "paste"
+    }
+
+    fn paste_chord(&mut self) -> Result<(), String> {
+        let command = match self.driver.host_platform() {
+            Some(HostPlatformKind::MacOs) => LEFT_GUI,
+            _ => LEFT_CTRL,
         };
-        Ok(ToolOutput::json(&json!({"done": true, "method": method})))
+        self.pacer.wait(CLIPBOARD_SETTLE);
+        self.holding(&[command], |tools| tools.holding(&[keys::V], |_| Ok(())))
     }
 
     fn type_keys(&mut self, strokes: &[(u16, bool)]) -> Result<(), String> {
-        for &(usage, needs_shift) in strokes {
-            let held: &[u16] = if needs_shift { &[LEFT_SHIFT] } else { &[] };
-            self.holding(held, |tools| tools.holding(&[usage], |_| Ok(())))?;
+        for run in strokes.chunk_by(|a, b| a.1 == b.1) {
+            let held: &[u16] = if run[0].1 { &[LEFT_SHIFT] } else { &[] };
+            self.holding(held, |tools| {
+                for &(usage, _) in run {
+                    tools.holding(&[usage], |_| Ok(()))?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
 
     fn paste(&mut self, text: String) -> Result<(), String> {
         check_clipboard_size(&text)?;
-        let command = match self.driver.host_platform() {
-            Some(HostPlatformKind::MacOs) => LEFT_GUI,
-            _ => LEFT_CTRL,
-        };
         self.driver.clipboard_write(text).map_err(message)?;
-        self.pacer.wait(CLIPBOARD_SETTLE);
-        self.holding(&[command], |tools| tools.holding(&[keys::V], |_| Ok(())))
+        self.paste_chord()
     }
 }
 

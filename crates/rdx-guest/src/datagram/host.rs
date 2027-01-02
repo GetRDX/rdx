@@ -13,8 +13,8 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use rdx_datagram::{
-    fec::encode_parity, Feedback, Recover, ShardHeader, FLAG_KEY, FLAG_PARITY, FLAG_RECOVERY,
-    MAX_K, OVERHEAD, SHARD_HEADER_LEN,
+    fec::RsEncoder, Feedback, Recover, ShardHeader, FLAG_KEY, FLAG_PARITY, FLAG_RECOVERY, MAX_K,
+    OVERHEAD, SHARD_HEADER_LEN,
 };
 
 use super::input::{decode_input_body, InputReceiver, INPUT_ACK_BODY};
@@ -486,27 +486,7 @@ struct ShardData {
     m: usize,
     frame_bytes: u32,
     shard: usize,
-    bytes: Arc<[u8]>,
-}
-
-impl ShardData {
-    fn encode_shard(&self, index: usize, now: u64) -> Vec<u8> {
-        let is_parity = index >= self.k;
-        let header = ShardHeader {
-            frame_id: self.id,
-            flags: self.flags | if is_parity { FLAG_PARITY } else { 0 },
-            discarded_before: 0,
-            index: index as u16,
-            k: self.k as u16,
-            m: self.m as u16,
-            frame_bytes: self.frame_bytes,
-            send_us: now as u32,
-        };
-        let mut body = Vec::with_capacity(SHARD_HEADER_LEN + self.shard);
-        body.extend_from_slice(&header.encode());
-        body.extend_from_slice(&self.bytes[index * self.shard..(index + 1) * self.shard]);
-        body
-    }
+    bytes: Arc<Vec<u8>>,
 }
 
 struct RetainedFrame {
@@ -565,6 +545,7 @@ pub struct HostAttempt {
     last_sent_frame_id: u32,
     last_heard: Option<u64>,
     parity: Parity,
+    rs_encoder: RsEncoder,
     last_feedback_pn: Option<u64>,
     last_feedback: Feedback,
     keys_sent: VecDeque<u32>,
@@ -613,6 +594,7 @@ impl HostAttempt {
             last_sent_frame_id: 0,
             last_heard: None,
             parity: Parity::default(),
+            rs_encoder: RsEncoder::new(),
             last_feedback_pn: None,
             last_feedback: Feedback::default(),
             keys_sent: VecDeque::new(),
@@ -936,24 +918,57 @@ impl HostAttempt {
         usize::from(self.size) - OVERHEAD
     }
 
+    fn record_sealed(&mut self, packet_type: u8, len: u64) {
+        self.counts.bytes += len;
+        match packet_type {
+            packet::VIDEO => self.counts.video_bytes += len,
+            packet::VIDEO_RETX => self.counts.retx_bytes += len,
+            packet::PING => self.counts.ping_bytes += len,
+            packet::AUDIO => self.counts.audio_bytes += len,
+            packet::INPUT_ACK => self.counts.input_ack_bytes += len,
+            _ => {}
+        }
+    }
+
     fn seal(&mut self, packet_type: u8, body: &[u8], body_len: usize) -> Option<Vec<u8>> {
         let sealed = self.send.seal(packet_type, body, body_len);
         match &sealed {
-            Some(bytes) => {
-                let len = bytes.len() as u64;
-                self.counts.bytes += len;
-                match packet_type {
-                    packet::VIDEO => self.counts.video_bytes += len,
-                    packet::VIDEO_RETX => self.counts.retx_bytes += len,
-                    packet::PING => self.counts.ping_bytes += len,
-                    packet::AUDIO => self.counts.audio_bytes += len,
-                    packet::INPUT_ACK => self.counts.input_ack_bytes += len,
-                    _ => {}
-                }
-            }
+            Some(bytes) => self.record_sealed(packet_type, bytes.len() as u64),
             None => self.failed = Some(Fallback::Damaged),
         }
         sealed
+    }
+
+    fn seal_parts(&mut self, packet_type: u8, part1: &[u8], part2: &[u8]) -> Option<Vec<u8>> {
+        let sealed = self.send.seal_parts(packet_type, part1, part2);
+        match &sealed {
+            Some(bytes) => self.record_sealed(packet_type, bytes.len() as u64),
+            None => self.failed = Some(Fallback::Damaged),
+        }
+        sealed
+    }
+
+    fn seal_shard(
+        &mut self,
+        packet_type: u8,
+        data: &ShardData,
+        index: usize,
+        now: u64,
+    ) -> Option<Vec<u8>> {
+        let is_parity = index >= data.k;
+        let shard_header = ShardHeader {
+            frame_id: data.id,
+            flags: data.flags | if is_parity { FLAG_PARITY } else { 0 },
+            discarded_before: 0,
+            index: index as u16,
+            k: data.k as u16,
+            m: data.m as u16,
+            frame_bytes: data.frame_bytes,
+            send_us: now as u32,
+        }
+        .encode();
+        let shard_slice = &data.bytes[index * data.shard..(index + 1) * data.shard];
+        self.seal_parts(packet_type, &shard_header, shard_slice)
     }
 
     /// The sound message (tag 11, as [`crate::encode_sound`] makes it) as an AUDIO packet; None,
@@ -992,7 +1007,7 @@ impl HostAttempt {
                 let flags = sound_message[14];
                 (seq, flags & SOUND_RESET != 0, flags & SOUND_PAUSE != 0)
             });
-        let bundled = match (
+        let bundle_prev = match (
             self.should_bundle_audio(now),
             parsed,
             self.last_audio.as_ref(),
@@ -1001,15 +1016,23 @@ impl HostAttempt {
                 if seq == prev_seq.wrapping_add(1)
                     && prev_bytes.len() + sound_message.len() <= self.body_len() =>
             {
-                let mut buf = Vec::with_capacity(prev_bytes.len() + sound_message.len());
-                buf.extend_from_slice(prev_bytes);
-                buf.extend_from_slice(sound_message);
-                Some(buf)
+                Some(prev_bytes.as_slice())
             }
             _ => None,
         };
-        let payload = bundled.as_deref().unwrap_or(sound_message);
-        let sealed = self.seal(packet::AUDIO, payload, payload.len());
+        let sealed = match bundle_prev {
+            Some(prev_bytes) => {
+                let sealed = self
+                    .send
+                    .seal_parts(packet::AUDIO, prev_bytes, sound_message);
+                match &sealed {
+                    Some(bytes) => self.record_sealed(packet::AUDIO, bytes.len() as u64),
+                    None => self.failed = Some(Fallback::Damaged),
+                }
+                sealed
+            }
+            None => self.seal(packet::AUDIO, sound_message, sound_message.len()),
+        };
         if let Some((seq, _, is_pause)) = parsed {
             self.last_audio = Some((seq, is_pause, sound_message.to_vec()));
         }
@@ -1050,8 +1073,10 @@ impl HostAttempt {
         data.extend_from_slice(&prefix.encode());
         data.extend_from_slice(access_unit);
         data.resize(k * shard, 0);
-        let parity = encode_parity(&data, k, m, shard);
-        data.extend_from_slice(&parity);
+        if m > 0 {
+            let parity = self.rs_encoder.encode_parity(&data, k, m, shard);
+            data.extend_from_slice(&parity);
+        }
         let mut flags = if prefix.key { FLAG_KEY } else { 0 };
         if prefix.key {
             if std::mem::take(&mut self.recovery_owed) {
@@ -1069,7 +1094,7 @@ impl HostAttempt {
             m,
             frame_bytes: frame_bytes as u32,
             shard,
-            bytes: Arc::from(data),
+            bytes: Arc::new(data),
         };
         let total_shards = k + m;
         self.retain_frame(RetainedFrame {
@@ -1114,16 +1139,15 @@ impl HostAttempt {
         now: u64,
     ) -> Vec<Vec<u8>> {
         self.last_clock_us = self.last_clock_us.max(now);
-        let mut burst = Vec::new();
         if !self.is_on_datagrams() {
-            return burst;
+            return Vec::new();
         }
         let limit = max_shards.clamp(1, BURST_SHARDS);
         let total = frame.data.k + frame.data.m;
+        let mut burst = Vec::with_capacity(limit.min(total.saturating_sub(frame.next)));
         while frame.next < total && burst.len() < limit {
             let index = frame.next;
-            let body = frame.data.encode_shard(index, now);
-            let Some(sealed) = self.seal(packet::VIDEO, &body, body.len()) else {
+            let Some(sealed) = self.seal_shard(packet::VIDEO, &frame.data, index, now) else {
                 return burst;
             };
             if index >= frame.data.k {
@@ -1289,8 +1313,7 @@ impl HostAttempt {
         };
         let mut packets = Vec::with_capacity(selected.len());
         for idx in selected {
-            let body = data.encode_shard(idx, now);
-            let Some(pkt) = self.seal(packet::VIDEO_RETX, &body, body.len()) else {
+            let Some(pkt) = self.seal_shard(packet::VIDEO_RETX, &data, idx, now) else {
                 break;
             };
             packets.push(pkt);

@@ -315,13 +315,19 @@ function startVideoWorker() {
   }
 }
 
-videoWorker = startVideoWorker();
-if (!videoWorker) {
-  try {
-    renderer = createPictureRenderer(canvas);
-    rendererSupportsSharp = renderer.supportsSharp;
-  } catch (_error) {
-    rendererFailed = true;
+let videoInitStarted = false;
+
+function ensureVideoRenderer() {
+  if (videoInitStarted) return;
+  videoInitStarted = true;
+  videoWorker = startVideoWorker();
+  if (!videoWorker) {
+    try {
+      renderer = createPictureRenderer(canvas);
+      rendererSupportsSharp = renderer.supportsSharp;
+    } catch (_error) {
+      rendererFailed = true;
+    }
   }
 }
 const settingsOf = (settings) => {
@@ -589,6 +595,7 @@ const keys = createKeys({
     void current?.mic?.toggle?.();
   },
 });
+keys.attachMobileInput(chrome.getMobileInput());
 
 function readMicWords() {
   if (micWordsCache) return micWordsCache;
@@ -1205,6 +1212,7 @@ function cancelAsk() {
 // that hands it out, the page asks for a handout first, each time, and dials the direct machine with it; otherwise,
 // and when there is none, the protected relay.
 function connect(replacement) {
+  ensureVideoRenderer();
   if (!isHandoutMode || route !== UNPROXIED) {
     startSession(replacement);
     return;
@@ -1447,6 +1455,8 @@ function codecChain(offer, decodes) {
 function syncPointerLockControl(session) {
   const canLock = Boolean(session && !isOver(session) && session.isGranted && session.tab?.offersPointer?.());
   chrome.setPointerLockAvailable(canLock, pointer.isRelativeMode());
+  const canKeyboard = Boolean(session && !isOver(session) && session.isGranted && session.offersKeys);
+  chrome.setKeyboardAvailable(canKeyboard);
 }
 
 // The host makes its offer once, before its first frame: the video codecs it can send besides
@@ -2193,6 +2203,7 @@ function handle(session, step) {
 // `handout` is the direct machine's, from the relay, for a session on the direct route; without one the session
 // dials its own relay.
 function startSession(replacement = false, handout = null) {
+  ensureVideoRenderer();
   isUserDisconnected = false;
   if (!replacement) {
     hasBeenAdmitted = false;

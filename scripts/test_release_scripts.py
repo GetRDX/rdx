@@ -155,6 +155,35 @@ class ReleaseCommonTests(unittest.TestCase):
         custom_catalog = build_windows.build_windows_host_catalog(report, "https://dl.example.com")
         self.assertEqual(custom_catalog["url"], f"https://dl.example.com/components/archive-{sha}.tar.gz")
 
+    def test_windows_variant_target_dirs_are_isolated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_target = Path(tmp) / "cargo-target"
+            base_env = common.build_remap_env(
+                base_env={"CARGO_TARGET_DIR": str(custom_target)},
+                msvc_trim=True,
+            )
+            variants = build_windows.build_variant_envs(base_env)
+            dynamic_env, dynamic_dir = variants["dynamic"]
+            crt_env, crt_dir = variants["crt_static"]
+            interface_env, interface_dir = variants["interface"]
+
+            self.assertEqual(dynamic_dir, custom_target.resolve())
+            self.assertEqual(crt_dir, custom_target.resolve() / "crt-static")
+            self.assertEqual(interface_dir, custom_target.resolve() / "interface-release")
+            self.assertEqual(len({dynamic_dir, crt_dir, interface_dir}), 3)
+
+            self.assertEqual(dynamic_env["CARGO_TARGET_DIR"], str(dynamic_dir))
+            self.assertEqual(crt_env["CARGO_TARGET_DIR"], str(crt_dir))
+            self.assertEqual(interface_env["CARGO_TARGET_DIR"], str(interface_dir))
+
+            self.assertNotIn("+crt-static", dynamic_env.get("CARGO_ENCODED_RUSTFLAGS", ""))
+            self.assertIn("+crt-static", crt_env.get("CARGO_ENCODED_RUSTFLAGS", ""))
+            self.assertIn("+crt-static", interface_env.get("CARGO_ENCODED_RUSTFLAGS", ""))
+            self.assertEqual(
+                crt_env["CARGO_ENCODED_RUSTFLAGS"],
+                interface_env["CARGO_ENCODED_RUSTFLAGS"],
+            )
+
 
 class PublishGithubTests(unittest.TestCase):
     def _stage_all_targets(self, root, version, *, linux_app_prefix="RDX-App-linux"):

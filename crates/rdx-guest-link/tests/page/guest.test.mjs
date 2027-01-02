@@ -4655,7 +4655,10 @@ test("chrome accessibility & UX polish: fullscreen title sync, micMenuButton tit
   tab.deliver({ kind: STEP.OfferExt, offersMicrophone: true });
   tab.deliver({ kind: STEP.MicState, micState: 0, micAccepts10ms: false });
 
-  assert.equal(tab.byClass("card").attributes["aria-modal"], "true");
+  const card = tab.byClass("card");
+  assert.equal(card.tag, "dialog");
+  assert.equal(card.attributes.role, undefined);
+  assert.equal(card.attributes["aria-modal"], undefined);
 
   const fsButton = tab.byLabel("Fullscreen, off");
   assert.equal(fsButton.attributes.title, "Fullscreen, off");
@@ -4688,9 +4691,167 @@ test("chrome accessibility & UX polish: fullscreen title sync, micMenuButton tit
 
   const css = readFileSync(new URL("../../page/guest.css", import.meta.url), "utf8");
   assert.equal(css.includes("100vh"), false, "no static 100vh units remain in guest.css");
-  assert.match(css, /\.card\s*\{[^}]*max-height:\s*calc\(100dvh - 32px\);[^}]*overflow-y:\s*auto;/s);
+  assert.match(css, /dialog\.card\s*\{[^}]*max-height:\s*calc\(100dvh - 32px\);[^}]*overflow-y:\s*auto;/s);
+  assert.match(css, /dialog\.card\[open\]\s*\{\s*display:\s*block;\s*\}/);
+  assert.match(css, /dialog:modal\s*\{[^}]*overscroll-behavior:\s*contain;/s);
+  assert.match(css, /dialog::backdrop\s*\{[^}]*overflow:\s*hidden;[^}]*overscroll-behavior:\s*contain;/s);
   assert.match(css, /\.quality-presets\s*\{\s*grid-template-columns:\s*repeat\(2,\s*1fr\);/);
   assert.match(css, /select:focus-visible/);
   assert.match(css, /input\[type="range"\]:focus-visible/);
   assert.match(css, /input\[type="checkbox"\]:focus-visible/);
 });
+
+test("startVideoWorker is deferred until an in-browser session starts and never spawns for broken links or password prompts", async () => {
+  const codecs = webCodecs();
+  const workerUrls = [];
+  class CountingWorker {
+    constructor(url) {
+      workerUrls.push(String(url));
+    }
+    postMessage() {}
+    terminate() {}
+  }
+
+  await openTab(nextRun(), {
+    web: { ...WEB_WITH_PASSWORD, broken: true },
+    codecs,
+    open: false,
+    worker: { Worker: CountingWorker, offscreen: { kind: "offscreen" } },
+  });
+  assert.equal(workerUrls.length, 0, "broken link never spawns video worker");
+
+  const granting = site();
+  const pwTab = await openTab(nextRun(), {
+    web: WEB_WITH_PASSWORD,
+    fetch: granting.fetch,
+    codecs,
+    open: false,
+    worker: { Worker: CountingWorker, offscreen: { kind: "offscreen" } },
+  });
+  assert.equal(workerUrls.length, 0, "password prompt does not spawn video worker before submit");
+
+  typePassword(pwTab, "correct horse");
+  await flush();
+  const videoWorkers = workerUrls.filter((u) => u.endsWith("/video-worker.js"));
+  assert.equal(videoWorkers.length, 1, "submitting password starts in-browser session and spawns video worker once");
+});
+
+test("native dialog card calls showModal/close, password prompt supports visibility toggle and aria-busy, and corner consolidates route/P2P into compact status pills", async () => {
+  const gate = deferred();
+  const granting = site();
+  const tab = await openTab(nextRun(), {
+    web: WEB_WITH_PASSWORD,
+    fetch: granting.fetch,
+    init: () => gate.promise,
+    open: false,
+  });
+  const card = tab.byClass("card");
+  assert.equal(card.tag, "dialog");
+  assert.equal(card.attributes.role, undefined);
+  assert.equal(card.attributes["aria-modal"], undefined);
+  assert.equal(card.open, true);
+
+  const pwInput = tab.find((node) => node.tag === "input" && node.attributes["aria-label"] === "Connection password");
+  const pwToggle = tab.byClass("password-toggle");
+  assert.ok(pwInput && pwToggle);
+  assert.equal(pwInput.attributes.type, "password");
+  assert.equal(pwToggle.attributes["aria-pressed"], "false");
+  assert.equal(pwToggle.attributes["aria-label"], "Show password");
+
+  tab.click(pwToggle);
+  assert.equal(pwInput.attributes.type, "text");
+  assert.equal(pwToggle.attributes["aria-pressed"], "true");
+  assert.equal(pwToggle.attributes["aria-label"], "Hide password");
+
+  tab.click(pwToggle);
+  assert.equal(pwInput.attributes.type, "password");
+  assert.equal(pwToggle.attributes["aria-pressed"], "false");
+
+  const form = tab.find((node) => node.tag === "form");
+  let showModalCalls = 0;
+  let closeCalls = 0;
+  card.showModal = () => {
+    showModalCalls += 1;
+    card.open = true;
+  };
+  card.close = () => {
+    closeCalls += 1;
+    card.open = false;
+  };
+
+  pwInput.value = "correct horse";
+  form.dispatch("submit");
+  assert.equal(form.attributes["aria-busy"], "true");
+  assert.equal(card.attributes["aria-busy"], "true");
+  gate.release();
+  await flush();
+  assert.equal(closeCalls, 1, "hideCard invokes native dialog.close()");
+  assert.equal(card.attributes["aria-busy"], undefined);
+
+  tab.click(tab.byLabel("Disconnect"));
+  assert.equal(showModalCalls, 1, "showCard invokes native dialog.showModal()");
+
+  const cornerStatus = tab.byClass("corner-status");
+  const p2pPill = tab.byClass("p2p-pill");
+  const routePill = tab.byClass("route-pill");
+  assert.ok(cornerStatus && p2pPill && routePill);
+  assert.equal(cornerStatus.hidden, true);
+  assert.equal(p2pPill.contains(tab.byClass("p2p-badge")), true);
+  assert.equal(p2pPill.contains(tab.byClass("p2p-action")), true);
+  assert.equal(routePill.contains(tab.byClass("route-on")), true);
+  assert.equal(routePill.contains(tab.byClass("route-switch")), true);
+});
+
+test("mobile keyboard toolbar button focuses hidden input and compositionend forwards composed text on canvas and mobile input", async () => {
+  const tab = await pictureTab({ keys: true, pointer: true });
+  const kbBtn = tab.byClass("keyboard-toggle");
+  const imeInput = tab.byClass("ime-input");
+  assert.ok(kbBtn && imeInput);
+  assert.equal(kbBtn.hidden, false, "keyboard button visible when input and keys are granted");
+  assert.equal(imeInput.tag, "input");
+
+  tab.click(kbBtn);
+  assert.equal(tab.document.activeElement, imeInput);
+  assert.equal(kbBtn.attributes["aria-pressed"], "true");
+
+  imeInput.value = "Hi";
+  imeInput.dispatch("input", { data: "Hi", isComposing: false });
+  assert.equal(imeInput.value, "");
+  assert.deepEqual(tab.page().keyCalls.slice(0, 6), [
+    ["ShiftLeft", true, false],
+    ["KeyH", true, false],
+    ["KeyH", false, false],
+    ["ShiftLeft", false, false],
+    ["KeyI", true, false],
+    ["KeyI", false, false],
+  ]);
+
+  tab.page().keyCalls.length = 0;
+  imeInput.dispatch("keydown", { key: "Backspace", isComposing: false });
+  assert.deepEqual(tab.page().keyCalls, [
+    ["Backspace", true, false],
+    ["Backspace", false, false],
+  ]);
+
+  tab.page().keyCalls.length = 0;
+  imeInput.dispatch("compositionstart");
+  imeInput.dispatch("compositionend", { data: "ok" });
+  assert.deepEqual(tab.page().keyCalls, [
+    ["KeyO", true, false],
+    ["KeyO", false, false],
+    ["KeyK", true, false],
+    ["KeyK", false, false],
+  ]);
+
+  tab.page().keyCalls.length = 0;
+  tab.c.focus();
+  tab.c.dispatch("compositionstart");
+  tab.c.dispatch("compositionend", { data: "a1" });
+  assert.deepEqual(tab.page().keyCalls, [
+    ["KeyA", true, false],
+    ["KeyA", false, false],
+    ["Digit1", true, false],
+    ["Digit1", false, false],
+  ]);
+});
+

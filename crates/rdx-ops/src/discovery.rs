@@ -123,7 +123,7 @@ fn directory_of(is_isolated: bool, lan_root: std::io::Result<PathBuf>) -> Option
 
 /// The external inventory used by both list front-ends. The installed implementation owns
 /// lookup and the pairing store; the library receives only their checked results.
-pub trait Inventory {
+pub trait Inventory: Sync {
     fn state_directory(&self) -> Result<PathBuf, &'static str> {
         state_dir()
     }
@@ -155,24 +155,43 @@ impl Inventory for InstalledInventory {
     }
 }
 
-fn list_without_saved_lan(
+fn list_with_saved_lan(
     inventory: &impl Inventory,
     tracked: &Tracked,
     unasked: &[String],
+    read_saved_lan: impl FnOnce(&[IpAddr]) -> std::io::Result<saved_lan::SavedLan> + Send,
 ) -> Result<DeviceListReport, &'static str> {
     let history = rdx_devices::discovery::read_history(&inventory.state_directory()?)?;
     let own = inventory.own_addresses();
-    let tailscale = inventory.local_tailscale().map(read_once);
-    let probe = status_check(&tailscale);
-    rdx_devices::discovery::list(
-        tracked,
-        unasked,
-        tailscale,
-        &own,
-        inventory.seen_directory().as_deref(),
-        history,
-        probe,
-    )
+    let seen = inventory.seen_directory();
+    let is_isolated = inventory.is_isolated();
+    let (report, saved) = std::thread::scope(|scope| {
+        let lan = (!is_isolated).then(|| scope.spawn(|| read_saved_lan(&own)));
+        let tailscale = inventory.local_tailscale().map(read_once);
+        let probe = status_check(&tailscale);
+        let report = rdx_devices::discovery::list(
+            tracked,
+            unasked,
+            tailscale,
+            &own,
+            seen.as_deref(),
+            history,
+            probe,
+        );
+        let saved = lan.map(|handle| {
+            handle
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+        });
+        (report, saved)
+    });
+    let mut report = report?;
+    match saved {
+        None => report.warnings.push(LAN_ISOLATED.into()),
+        Some(found) => merge_owner_devices(&mut report, found),
+    }
+    rdx_devices::discovery::sort_devices(&mut report.devices);
+    Ok(report)
 }
 
 /// What one status check of a list answers, once it has.
@@ -212,10 +231,7 @@ pub fn list(
     tracked: &Tracked,
     unasked: &[String],
 ) -> Result<DeviceListReport, &'static str> {
-    let mut report = list_without_saved_lan(inventory, tracked, unasked)?;
-    merge_saved_lan(inventory, &mut report, |own| inventory.saved_lan(own));
-    rdx_devices::discovery::sort_devices(&mut report.devices);
-    Ok(report)
+    list_with_saved_lan(inventory, tracked, unasked, |own| inventory.saved_lan(own))
 }
 
 /// The same list, with the saved LAN computers taken from a running viewer owner instead of
@@ -228,30 +244,13 @@ pub fn list_via_owner(
     tracked: &Tracked,
     unasked: &[String],
 ) -> Result<DeviceListReport, &'static str> {
-    let mut report = list_without_saved_lan(inventory, tracked, unasked)?;
-    merge_saved_lan(inventory, &mut report, |own| {
+    list_with_saved_lan(inventory, tracked, unasked, |own| {
         saved_lan::read_via_owner(endpoint, own)
-    });
-    rdx_devices::discovery::sort_devices(&mut report.devices);
-    Ok(report)
+    })
 }
 
 /// What a list says of the saved LAN pairings in a run isolated by `RDX_STATE_DIR`.
 pub const LAN_ISOLATED: &str = "Saved LAN pairings are not checked while RDX_STATE_DIR is set.";
-
-/// Saved LAN pairings live in the installed channel's store, which cannot be pointed at an
-/// isolated state directory, so an isolated run must not read it.
-fn merge_saved_lan(
-    inventory: &impl Inventory,
-    report: &mut DeviceListReport,
-    read: impl FnOnce(&[IpAddr]) -> std::io::Result<saved_lan::SavedLan>,
-) {
-    if inventory.is_isolated() {
-        report.warnings.push(LAN_ISOLATED.into());
-    } else {
-        merge_owner_devices(report, read(&inventory.own_addresses()));
-    }
-}
 
 pub fn merge_owner_devices(
     report: &mut DeviceListReport,
@@ -1235,5 +1234,60 @@ mod tests {
         };
         assert!(words(others).contains(&"Offline".to_owned()), "{table}");
         assert!(words(others).contains(&"2026-09-02".to_owned()), "{table}");
+    }
+
+    #[test]
+    fn list_runs_tailscale_and_saved_lan_concurrently_and_reads_own_addresses_once() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier,
+        };
+
+        struct ConcurrentInventory {
+            state: crate::state_file::test_support::TempDir,
+            own_calls: AtomicUsize,
+            barrier: Barrier,
+        }
+
+        impl Inventory for ConcurrentInventory {
+            fn state_directory(&self) -> Result<PathBuf, &'static str> {
+                Ok(self.state.0.clone())
+            }
+
+            fn local_tailscale(&self) -> Result<Arc<dyn LocalTailscale>, NoProgram> {
+                self.barrier.wait();
+                Err(NoProgram::NotFound)
+            }
+
+            fn own_addresses(&self) -> Vec<IpAddr> {
+                self.own_calls.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            }
+
+            fn seen_directory(&self) -> Option<PathBuf> {
+                None
+            }
+
+            fn is_isolated(&self) -> bool {
+                false
+            }
+
+            fn saved_lan(&self, _own: &[IpAddr]) -> std::io::Result<saved_lan::SavedLan> {
+                self.barrier.wait();
+                Ok(saved_lan::SavedLan {
+                    devices: Vec::new(),
+                    partial: false,
+                })
+            }
+        }
+
+        let inventory = ConcurrentInventory {
+            state: crate::state_file::test_support::TempDir::new(),
+            own_calls: AtomicUsize::new(0),
+            barrier: Barrier::new(2),
+        };
+        let report = list(&inventory, &Tracked::default(), &[]).unwrap();
+        assert!(report.devices.is_empty());
+        assert_eq!(inventory.own_calls.load(Ordering::SeqCst), 1);
     }
 }

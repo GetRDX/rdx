@@ -16,12 +16,10 @@ use rdx_control::client_owner::wire::{ErrorCode, ParentCommand};
 use rdx_control::client_owner::{AttemptKey, WindowBinding};
 use rdx_control::ViewerOutcome;
 use rdx_viewer_core::facade::{
-    AudioState, ClipboardEvent, CursorEvent, EndedReason, FailReason, InputState, PathInfo,
-    QualityNotice, QualityStatus, SessionEvents, SessionState, SessionStats, StartOptions,
-    ViewerSession,
+    AppWindow, AudioState, ClipboardEvent, CursorEvent, DisplayList, DisplaySwitch, EndedReason,
+    FailReason, InputState, MicUiState, PathInfo, QualityNotice, QualityStatus, SessionEvents,
+    SessionState, SessionStats, StartOptions, ViewerSession,
 };
-#[cfg(not(feature = "bindings"))]
-use rdx_viewer_core::facade::{DisplayList, DisplaySwitch, MicUiState};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -309,17 +307,18 @@ impl SessionEvents for Tee {
         self.events.on_audio(state);
     }
 
-    #[cfg(not(feature = "bindings"))]
     fn on_displays(&self, list: DisplayList) {
         self.events.on_displays(list);
     }
 
-    #[cfg(not(feature = "bindings"))]
     fn on_display_switched(&self, switch: DisplaySwitch) {
         self.events.on_display_switched(switch);
     }
 
-    #[cfg(not(feature = "bindings"))]
+    fn on_app_window(&self, window: AppWindow) {
+        self.events.on_app_window(window);
+    }
+
     fn on_mic(&self, state: MicUiState) {
         self.events.on_mic(state);
     }

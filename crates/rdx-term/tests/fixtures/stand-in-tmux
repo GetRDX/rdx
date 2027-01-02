@@ -29,16 +29,14 @@ elif len(args) >= 4 and args[0] == "-S" and args[2] == "-f" and args[3] == "/dev
 else:
     fail("unexpected argv")
 
-if args[:3] == ["display-message", "-p", "#{socket_path}"]:
-    if mode == "fail-then-absent" and os.path.exists(os.path.join(root, "guarded")):
-        fail("no server running on /tmp/tmux-test/default")
-    print(socket)
-    sys.exit(0)
-if "show-options" in args:
-    print("A" * 43)
-    print("B" * 43)
-    sys.exit(0)
-if args[:2] == ["list-panes", "-a"]:
+def read_state(name, default):
+    path = os.path.join(root, name)
+    if os.path.exists(path):
+        return open(path, encoding="utf-8").read().strip()
+    return default
+
+
+def emit_panes():
     if mode == "block" and not os.path.exists(os.path.join(root, "released")):
         open(os.path.join(root, "blocked"), "w").close()
         release = os.path.join(root, "release")
@@ -51,6 +49,30 @@ if args[:2] == ["list-panes", "-a"]:
     print(
         "STDIO_V2|$0|work|0|0|@0|0|shell|1|layout|0|0|%0|0||title|1|80|24|0|0|/tmp|sleep|7||sleep|0"
     )
+
+
+if args[:2] == ["display-message", "-p"] and len(args) >= 3:
+    if mode == "fail-then-absent" and os.path.exists(os.path.join(root, "guarded")):
+        fail("no server running on /tmp/tmux-test/default")
+    if args[2] == "#{socket_path}":
+        print(socket)
+        sys.exit(0)
+    if args[2].startswith("RDX_TERM_SERVER\t"):
+        lifetime = read_state("lifetime", "A" * 43)
+        nonce = read_state("nonce", "B" * 43)
+        pid = read_state("pid", "4242")
+        print(f"RDX_TERM_SERVER\t{socket}\t{pid}\t{lifetime}\t{nonce}")
+        if len(args) >= 6 and args[3] == ";" and args[4:6] == ["list-panes", "-a"]:
+            emit_panes()
+        sys.exit(0)
+if "show-options" in args:
+    print(read_state("lifetime", "A" * 43))
+    print(read_state("nonce", "B" * 43))
+    if "#{pid}" in args:
+        print(read_state("pid", "4242"))
+    sys.exit(0)
+if args[:2] == ["list-panes", "-a"]:
+    emit_panes()
     sys.exit(0)
 if args[:2] == ["if-shell", "-F"]:
     if mode == "mismatch":

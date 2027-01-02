@@ -3,7 +3,7 @@
 //! and `os_log` category the host reads and writes through `video_session.m`.
 
 use super::{DirectCapture, Encoder, Fault, MAX_QP, START_BITRATE_BPS, START_EXPECTED_FPS};
-use rdx_direct_media::host::{EncodedFrame, FrameSink};
+use rdx_direct_media::host::{EncodedFrameMeta, FrameSink};
 use rdx_direct_media::{CodecSet, VideoCodec};
 use rdx_host::direct_encoder::Admission;
 pub(crate) use rdx_host::direct_encoder::{
@@ -112,16 +112,18 @@ fn new_encoder(
         },
         Box::new(move |output| {
             let encoded_bytes = output.data.len() as u64;
-            let accepted = output_sink.submit(EncodedFrame {
-                data: output.data.to_vec(),
-                codec: wire_codec(output.codec),
-                key: output.key,
-                recovery: output.recovery,
-                capture_us: output.capture_us,
-                encoded_us: output.encoded_us,
-                width: output.width,
-                height: output.height,
-            });
+            let accepted = output_sink.submit_slice(
+                output.data,
+                EncodedFrameMeta {
+                    codec: wire_codec(output.codec),
+                    key: output.key,
+                    recovery: output.recovery,
+                    capture_us: output.capture_us,
+                    encoded_us: output.encoded_us,
+                    width: output.width,
+                    height: output.height,
+                },
+            );
             if accepted {
                 output_capture.accepted(rdx_direct_media::now_us(), encoded_bytes);
             }
@@ -183,6 +185,11 @@ extern "C" {
     fn rdx_video_direct_media_allowed() -> i32;
     fn rdx_video_direct_media_fault(out: *mut std::ffi::c_char, capacity: usize) -> usize;
     fn rdx_video_log_direct_media(note: *const std::ffi::c_char);
+    fn rdx_video_notify_capture_controls();
+}
+
+pub(crate) fn notify_capture_controls() {
+    unsafe { rdx_video_notify_capture_controls() };
 }
 
 /// What the host log says once of a fault preference that does not parse. It never repeats

@@ -144,17 +144,10 @@ impl Kit {
         ops
     }
 
-    /// The hint of the control under the pointer, on the surface of a flyout under and right
-    /// of where the pointer stood, kept inside the window. A long hint wraps.
-    fn draw_hint(&self, ops: &mut Vec<DrawOp>) {
-        let Some((id, x, y)) = self.shown_hint else {
-            return;
-        };
-        let Some(text) = self.nodes.get(&id).and_then(|n| n.hint.clone()) else {
-            return;
-        };
+    fn hint_layout(&self) -> Option<(ControlId, String, Rect, f32)> {
+        let (id, x, y) = self.shown_hint?;
+        let text = self.nodes.get(&id).and_then(|n| n.hint.clone())?;
         let style = TextRole::Secondary.style(&self.theme.metrics);
-        // The kit does not measure text; a line of this size takes about this much.
         const WIDEST: f32 = 300.0;
         let line = text.chars().count() as f32 * style.size * 0.55;
         let width = (line + 20.0).min(WIDEST);
@@ -168,7 +161,26 @@ impl Kit {
         } else {
             below
         };
-        let rect = Rect::new(left, top, width, height);
+        Some((id, text, Rect::new(left, top, width, height), lines))
+    }
+
+    fn is_in_subtree(&self, root: ControlId, mut node: ControlId) -> bool {
+        loop {
+            if node == root {
+                return true;
+            }
+            let Some(parent) = self.nodes.get(&node).and_then(|n| n.parent) else {
+                return false;
+            };
+            node = parent;
+        }
+    }
+
+    fn draw_hint(&self, ops: &mut Vec<DrawOp>) {
+        let Some((_, text, rect, lines)) = self.hint_layout() else {
+            return;
+        };
+        let style = TextRole::Secondary.style(&self.theme.metrics);
         ops.push(DrawOp::Fill {
             rect,
             radius: self.theme.metrics.card_radius(),
@@ -193,11 +205,19 @@ impl Kit {
         });
     }
 
-    /// What one control and everything under it paint, for a window that paints parts of its
-    /// tree on surfaces of their own.
+    pub fn subtree_hint_rect(&self, id: ControlId) -> Option<Rect> {
+        let (hint_id, _, rect, _) = self.hint_layout()?;
+        self.is_in_subtree(id, hint_id).then_some(rect)
+    }
+
     pub fn draw_subtree(&self, id: ControlId) -> Vec<DrawOp> {
         let mut ops = Vec::new();
         self.draw_node(id, &mut ops);
+        if let Some((hint_id, ..)) = self.shown_hint {
+            if self.is_in_subtree(id, hint_id) {
+                self.draw_hint(&mut ops);
+            }
+        }
         ops
     }
 

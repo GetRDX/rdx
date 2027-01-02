@@ -862,10 +862,11 @@ bool NvencSession::reconfigure_resolution(uint32_t width, uint32_t height, ID3D1
     return true;
 }
 
-bool NvencSession::encode(uint32_t surface_index, int64_t capture_us, bool force_key, EncodedUnit& out,
+bool NvencSession::encode(uint32_t surface_index, int64_t capture_us, bool force_key,
+                          BitstreamCallback callback, void* callback_ctx,
                           const RECT* dirty_rects, uint32_t dirty_count, NVENCSTATUS* status_out) {
     const Runtime* rt = runtime();
-    if (!rt || !handle_ || !bitstream_ || surface_index >= registered_.size()) {
+    if (!rt || !handle_ || !bitstream_ || !callback || surface_index >= registered_.size()) {
         if (status_out) *status_out = NV_ENC_ERR_INVALID_PARAM;
         return false;
     }
@@ -970,14 +971,13 @@ bool NvencSession::encode(uint32_t surface_index, int64_t capture_us, bool force
         if (status_out) *status_out = NV_ENC_ERR_GENERIC;
         return false;
     }
-    out.bytes.assign(ptr, ptr + lock.bitstreamSizeInBytes);
     // Only true IDR frames clear the DPB and carry parameter sets; non-IDR NV_ENC_PIC_TYPE_I
     // frames must not wipe ref_ring_ or be marked as key frames.
-    out.is_key = (lock.pictureType == NV_ENC_PIC_TYPE_IDR);
+    const bool is_key = (lock.pictureType == NV_ENC_PIC_TYPE_IDR);
 
     int64_t track_us = capture_us;
     bool aliased = false;
-    if (out.is_key) {
+    if (is_key) {
         // An IDR clears the DPB: prior reference frames are no longer valid targets for RPI.
         for (auto& entry : ref_ring_) {
             entry = {};
@@ -1003,8 +1003,23 @@ bool NvencSession::encode(uint32_t surface_index, int64_t capture_us, bool force
     ref_ring_[ref_ring_head_] = {track_us, nvenc_ts, true, false, aliased};
     ref_ring_head_ = (ref_ring_head_ + 1) % kRefRingSize;
 
-    rt->fns.nvEncUnlockBitstream(handle_, bitstream_);
     rt->fns.nvEncUnmapInputResource(handle_, map.mappedResource);
+
+    struct BitstreamUnlockGuard {
+        const Runtime* rt;
+        void* handle;
+        void* bitstream;
+        bool& locked;
+        ~BitstreamUnlockGuard() {
+            locked = false;
+            rt->fns.nvEncUnlockBitstream(handle, bitstream);
+        }
+    };
+    bitstream_locked_ = true;
+    {
+        BitstreamUnlockGuard unlock_guard{rt, handle_, bitstream_, bitstream_locked_};
+        callback(callback_ctx, ptr, static_cast<size_t>(lock.bitstreamSizeInBytes), is_key);
+    }
 
     if (status_out) *status_out = NV_ENC_SUCCESS;
     return true;
@@ -1013,7 +1028,7 @@ bool NvencSession::encode(uint32_t surface_index, int64_t capture_us, bool force
 bool NvencSession::invalidate_after(int64_t acked_capture_us, uint32_t* invalidated_count_out) {
     if (invalidated_count_out) *invalidated_count_out = 0;
     const Runtime* rt = runtime();
-    if (!rt || !handle_ || !rpi_enabled_ || !rt->fns.nvEncInvalidateRefFrames) {
+    if (!rt || !handle_ || !rpi_enabled_ || bitstream_locked_ || !rt->fns.nvEncInvalidateRefFrames) {
         return false;
     }
     auto is_unacked = [acked_capture_us](const RefFrameEntry& entry) {
@@ -1090,6 +1105,7 @@ void NvencSession::close() {
     qp_delta_map_enabled_ = false;
     low_delay_kf_scale_supported_ = true;
     preset_reconfigure_supported_ = true;
+    bitstream_locked_ = false;
 }
 
 uint32_t probe_codecs(IDXGIAdapter1* adapter) {

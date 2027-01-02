@@ -830,6 +830,88 @@ fn type_text_types_ascii_as_keys_and_pastes_the_rest_with_the_hosts_chord() {
 }
 
 #[test]
+fn type_keys_holds_shift_across_consecutive_shifted_characters() {
+    let harness = Harness::new(MAC);
+    let results = harness.call(&[("type_text", json!({"text": "aBCd", "method": "keys"}))]);
+    assert!(!Harness::is_error(&results[0]), "{}", results[0]);
+    let expected = key_events(&[
+        (0x04, true),
+        (0x04, false),
+        (0xe1, true),
+        (0x05, true),
+        (0x05, false),
+        (0x06, true),
+        (0x06, false),
+        (0xe1, false),
+        (0x07, true),
+        (0x07, false),
+    ]);
+    assert_eq!(harness.input_events(), expected);
+}
+
+#[test]
+fn type_text_auto_pastes_long_ascii_when_clipboard_is_available_and_falls_back_otherwise() {
+    let long_ascii = "a".repeat(65);
+    let harness = Harness::new(MAC);
+    harness.set_features(&["video", "input", "clipboard"]);
+    let results = harness.call(&[("type_text", json!({"text": long_ascii}))]);
+    assert!(!Harness::is_error(&results[0]), "{}", results[0]);
+    assert!(
+        Harness::text(&results[0]).contains("paste"),
+        "{}",
+        results[0]
+    );
+    assert_eq!(
+        harness.input_events(),
+        [
+            vec![Event::ClipboardWrite(long_ascii.clone())],
+            key_events(&[(0xe3, true), (0x19, true), (0x19, false), (0xe3, false)]),
+        ]
+        .concat()
+    );
+
+    let without_feature = Harness::new(MAC);
+    without_feature.set_features(&["video", "input"]);
+    let results = without_feature.call(&[("type_text", json!({"text": long_ascii}))]);
+    assert!(!Harness::is_error(&results[0]), "{}", results[0]);
+    assert!(
+        Harness::text(&results[0]).contains("keys"),
+        "{}",
+        results[0]
+    );
+    assert!(!without_feature
+        .input_events()
+        .iter()
+        .any(|event| matches!(event, Event::ClipboardWrite(_))));
+
+    let unavailable = Harness::new(MAC);
+    unavailable.fail_as(
+        |event| matches!(event, Event::ClipboardWrite(_)),
+        1,
+        crate::DriverErrorKind::Unavailable,
+    );
+    let results = unavailable.call(&[("type_text", json!({"text": long_ascii}))]);
+    assert!(!Harness::is_error(&results[0]), "{}", results[0]);
+    assert!(
+        Harness::text(&results[0]).contains("keys"),
+        "{}",
+        results[0]
+    );
+    assert_eq!(unavailable.input_events().len(), 65 * 2);
+
+    let short_ascii = "a".repeat(64);
+    let short_harness = Harness::new(MAC);
+    short_harness.set_features(&["video", "input", "clipboard"]);
+    let results = short_harness.call(&[("type_text", json!({"text": short_ascii}))]);
+    assert!(!Harness::is_error(&results[0]), "{}", results[0]);
+    assert!(
+        Harness::text(&results[0]).contains("keys"),
+        "{}",
+        results[0]
+    );
+}
+
+#[test]
 fn the_action_log_is_private_and_never_holds_typed_or_clipboard_text() {
     let harness = Harness::new(MAC);
     harness.set_clipboard("clip-secret");

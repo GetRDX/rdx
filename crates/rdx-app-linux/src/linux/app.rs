@@ -227,7 +227,8 @@ impl App {
             is_showing_statistics: saved.show_statistics,
             frame_rate_cap: saved.frame_rate_cap,
             codec: saved.codec,
-            has_clipboard_service: self.services.clipboard().is_some(),
+            has_clipboard_service: self.services.clipboard().is_some()
+                && linux_clipboard_available(),
             is_system_shortcuts_on: saved.system_shortcuts,
             is_opening_fullscreen: saved.session_window == SessionOpening::Fullscreen,
         }
@@ -562,5 +563,139 @@ impl Hooks for App {
         let _ = self.open_with(&name, display_target, retry.target, retry.options, decoder);
         previous.mark_replaced();
         previous.finish(false);
+    }
+}
+
+const WAYLAND_TOOL_DIRS: [&str; 4] = [
+    "/usr/bin",
+    "/usr/local/bin",
+    "/bin",
+    "/run/current-system/sw/bin",
+];
+
+fn linux_clipboard_available() -> bool {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY");
+    let x11 = std::env::var_os("DISPLAY");
+    clipboard_available_for(wayland.as_deref(), x11.as_deref(), || {
+        has_wayland_clipboard_tools(&WAYLAND_TOOL_DIRS, effective_uid())
+    })
+}
+
+fn clipboard_available_for(
+    wayland_display: Option<&std::ffi::OsStr>,
+    x11_display: Option<&std::ffi::OsStr>,
+    has_wayland_tools: impl FnOnce() -> bool,
+) -> bool {
+    if wayland_display.is_some_and(|value| !value.is_empty()) {
+        return has_wayland_tools();
+    }
+    x11_display.is_some_and(|value| !value.is_empty())
+}
+
+fn effective_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+fn has_wayland_clipboard_tools<P: AsRef<std::path::Path>>(dirs: &[P], allowed_uid: u32) -> bool {
+    has_safe_tool(dirs, "wl-copy", allowed_uid) && has_safe_tool(dirs, "wl-paste", allowed_uid)
+}
+
+fn has_safe_tool<P: AsRef<std::path::Path>>(dirs: &[P], name: &str, allowed_uid: u32) -> bool {
+    dirs.iter()
+        .any(|dir| is_safe_executable(&dir.as_ref().join(name), allowed_uid))
+}
+
+fn is_safe_dir(path: &std::path::Path, allowed_uid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    meta.is_dir()
+        && (meta.uid() == 0 || meta.uid() == allowed_uid)
+        && (meta.permissions().mode() & 0o022 == 0)
+}
+
+fn is_safe_executable(path: &std::path::Path, allowed_uid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if !is_safe_dir(parent, allowed_uid) {
+        return false;
+    }
+    let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if link_meta.uid() != 0 && link_meta.uid() != allowed_uid {
+        return false;
+    }
+    let target = if link_meta.file_type().is_symlink() {
+        let Ok(resolved) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        let Some(resolved_parent) = resolved.parent() else {
+            return false;
+        };
+        if !is_safe_dir(resolved_parent, allowed_uid) {
+            return false;
+        }
+        resolved
+    } else {
+        path.to_path_buf()
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&target) else {
+        return false;
+    };
+    let mode = meta.permissions().mode();
+    meta.is_file()
+        && (mode & 0o111 != 0)
+        && (meta.uid() == 0 || meta.uid() == allowed_uid)
+        && (mode & 0o022 == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn clipboard_availability_gates_wayland_without_tools_and_headless_sessions() {
+        let wl = Some(OsStr::new("wayland-0"));
+        let x11 = Some(OsStr::new(":0"));
+        let empty = Some(OsStr::new(""));
+        assert!(clipboard_available_for(wl, x11, || true));
+        assert!(!clipboard_available_for(wl, x11, || false));
+        assert!(clipboard_available_for(wl, None, || true));
+        assert!(!clipboard_available_for(wl, None, || false));
+        assert!(clipboard_available_for(None, x11, || false));
+        assert!(clipboard_available_for(empty, x11, || false));
+        assert!(!clipboard_available_for(None, None, || true));
+        assert!(!clipboard_available_for(empty, empty, || true));
+    }
+
+    #[test]
+    fn wayland_tool_check_requires_both_safe_executables() {
+        let dir = std::env::temp_dir().join(format!("rdx-app-clip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let uid = effective_uid();
+
+        let copy = dir.join("wl-copy");
+        let paste = dir.join("wl-paste");
+        std::fs::write(&copy, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!has_wayland_clipboard_tools(&[&dir], uid));
+
+        std::fs::write(&paste, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&paste, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(has_wayland_clipboard_tools(&[&dir], uid));
+        assert!(!has_wayland_clipboard_tools(&[&dir], uid + 1));
+
+        std::fs::set_permissions(&paste, std::fs::Permissions::from_mode(0o757)).unwrap();
+        assert!(!has_wayland_clipboard_tools(&[&dir], uid));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

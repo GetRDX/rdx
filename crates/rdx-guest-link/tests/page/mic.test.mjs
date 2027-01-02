@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  CODEC_OPUS_MONO_10MS,
   CODEC_OPUS_MONO_20MS,
   createMic,
   FLAG_PAUSE,
@@ -18,7 +19,7 @@ import {
   PAUSE_PACKETS,
   WS_MIC_BACKPRESSURE_BYTES,
 } from "../../page/mic.js";
-import { FRAME_20MS_SAMPLES, MicCaptureFramer, WORKLET_NAME } from "../../page/mic-worklet.js";
+import { FRAME_10MS_SAMPLES, FRAME_20MS_SAMPLES, MicCaptureFramer, WORKLET_NAME } from "../../page/mic-worklet.js";
 import { createSound } from "../../page/sound.js";
 import { createDatagramCounts, createLane } from "../../page/datagram.js";
 
@@ -59,6 +60,7 @@ function makeMicTestHarness({
   initialSettings = { echoCancellation: true },
   rejectApplyAll = false,
   rejectBitrateMode = false,
+  reject10ms = false,
   hasAudioEncoder = true,
   canDatagramMic = false,
   soundPlaying = false,
@@ -77,6 +79,7 @@ function makeMicTestHarness({
   const getUserMediaCalls = [];
   const loopbackCalls = [];
   const trackStopped = [];
+  const workletPosted = [];
   let activeWorklet = null;
   let activeTrack = null;
   let activeEncoder = null;
@@ -175,7 +178,12 @@ function makeMicTestHarness({
     constructor(_ctx, name, options) {
       this.name = name;
       this.options = options;
-      this.port = { onmessage: null, postMessage() {} };
+      this.port = {
+        onmessage: null,
+        postMessage(msg, transfer) {
+          workletPosted.push({ msg, transfer });
+        },
+      };
       activeWorklet = this;
     }
     disconnect() {}
@@ -192,6 +200,9 @@ function makeMicTestHarness({
 
   class FakeAudioEncoder {
     static async isConfigSupported(config) {
+      if (reject10ms && config.opus?.frameDuration === 10000) {
+        return { supported: false, config };
+      }
       if (rejectBitrateMode && "bitrateMode" in config) {
         return { supported: false, config };
       }
@@ -258,6 +269,7 @@ function makeMicTestHarness({
     getUserMediaCalls,
     loopbackCalls,
     trackStopped,
+    workletPosted,
     setClock: (ms) => (clockMs = ms),
     setBufferedAmount: (n) => (bufferedAmount = n),
     setSocketOpen: (open) => (socketOpen = open),
@@ -267,6 +279,7 @@ function makeMicTestHarness({
     },
     endTrack: () => activeTrack?.onended?.(),
     getEncoder: () => activeEncoder,
+    getWorklet: () => activeWorklet,
   };
 }
 
@@ -849,3 +862,79 @@ test("noise suppression defaults on, updates active track constraints live, and 
   assert.equal(h.getUserMediaCalls.at(-1).audio.noiseSuppression, false);
   h.mic.stop();
 });
+
+test("mic.js honors micAccepts10ms with 480-sample 10 ms framing and falls back to 20 ms when unsupported", async () => {
+  const h = makeMicTestHarness();
+  h.mic.onOffered(MIC_HOST_READY);
+  h.mic.onHostState(MIC_HOST_READY, true);
+  assert.equal(await h.mic.toggle(), true);
+  assert.equal(h.mic.snapshot().active10ms, true);
+  assert.equal(h.encoderConfigs.at(-1)?.opus?.frameDuration, 10000);
+  assert.equal(h.getWorklet().options.processorOptions.frameSamples, FRAME_10MS_SAMPLES);
+
+  h.mic.onHostState(MIC_HOST_ACTIVE, true);
+  const pcm10 = new Float32Array(FRAME_10MS_SAMPLES).fill(0.3);
+  h.emitWorkletPcm(pcm10, 0.3);
+  assert.equal(h.sealedOpus.length, 1);
+  assert.equal(h.sealedOpus[0].codec, CODEC_OPUS_MONO_10MS);
+  const recycleMsg = h.workletPosted.find((entry) => entry.msg?.type === "recycle");
+  assert.ok(recycleMsg, "mic.js recycles PCM buffer back to mic-worklet");
+  assert.equal(recycleMsg.msg.pcm, pcm10);
+  assert.deepEqual(recycleMsg.transfer, [pcm10.buffer]);
+
+  h.mic.stop();
+  const pausePkts = h.sealedOpus.slice(-PAUSE_PACKETS);
+  assert.equal(pausePkts.length, PAUSE_PACKETS);
+  assert.ok(pausePkts.every((p) => p.codec === CODEC_OPUS_MONO_10MS && p.bytes[0] === 0xf0));
+  assert.equal(pausePkts[1].captureUs - pausePkts[0].captureUs, 10000);
+
+  const fallback = makeMicTestHarness({ reject10ms: true });
+  fallback.mic.onOffered(MIC_HOST_READY);
+  fallback.mic.onHostState(MIC_HOST_READY, true);
+  assert.equal(await fallback.mic.toggle(), true);
+  assert.equal(fallback.mic.snapshot().active10ms, false);
+  assert.equal(fallback.encoderConfigs.at(-1)?.opus?.frameDuration, 20000);
+  assert.equal(fallback.getWorklet().options.processorOptions.frameSamples, FRAME_20MS_SAMPLES);
+  fallback.mic.onHostState(MIC_HOST_ACTIVE, true);
+  fallback.emitWorkletPcm(new Float32Array(FRAME_20MS_SAMPLES).fill(0.2), 0.2);
+  assert.equal(fallback.sealedOpus[0].codec, CODEC_OPUS_MONO_20MS);
+  fallback.mic.stop();
+});
+
+test("MicCaptureFramer and RdxMicCaptureProcessor recycle pooled PCM Float32Arrays without reallocating", async () => {
+  const framer = new MicCaptureFramer({ inputSampleRate: 48000, frameSamples: FRAME_10MS_SAMPLES });
+  const first = framer.push(new Float32Array(FRAME_10MS_SAMPLES).fill(0.5))[0];
+  framer.recycle(first.pcm);
+  const second = framer.push(new Float32Array(FRAME_10MS_SAMPLES).fill(0.25))[0];
+  const third = framer.push(new Float32Array(FRAME_10MS_SAMPLES).fill(0.1))[0];
+  assert.equal(third.pcm.buffer, first.pcm.buffer, "recycled buffer is reused by MicCaptureFramer");
+  assert.notEqual(second.pcm.buffer, first.pcm.buffer);
+
+  let ProcessorClass = null;
+  const prevBase = globalThis.AudioWorkletProcessor;
+  const prevRegister = globalThis.registerProcessor;
+  const prevRate = globalThis.sampleRate;
+  try {
+    globalThis.sampleRate = 48000;
+    globalThis.AudioWorkletProcessor = class AudioWorkletProcessor {
+      constructor() {
+        this.port = { onmessage: null, posted: [], postMessage(msg, transfer) { this.posted.push({ msg, transfer }); } };
+      }
+    };
+    globalThis.registerProcessor = (_name, ctor) => { ProcessorClass = ctor; };
+    await import(`../../page/mic-worklet.js?pool-test=${Date.now()}`);
+    const proc = new ProcessorClass({ processorOptions: { frameSamples: FRAME_10MS_SAMPLES } });
+    const quantum = new Float32Array(FRAME_10MS_SAMPLES).fill(0.2);
+    proc.process([[quantum]]);
+    const out1 = proc.port.posted[0].msg.pcm;
+    proc.port.onmessage({ data: { type: "recycle", pcm: out1 } });
+    proc.process([[quantum]]);
+    proc.process([[quantum]]);
+    assert.equal(proc.port.posted[2].msg.pcm.buffer, out1.buffer, "processor reuses recycled ArrayBuffer via port message");
+  } finally {
+    globalThis.AudioWorkletProcessor = prevBase;
+    globalThis.registerProcessor = prevRegister;
+    globalThis.sampleRate = prevRate;
+  }
+});
+

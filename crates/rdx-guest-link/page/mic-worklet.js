@@ -19,24 +19,52 @@ function normalizeFrameSamples(samples) {
   return samples === FRAME_10MS_SAMPLES ? FRAME_10MS_SAMPLES : FRAME_20MS_SAMPLES;
 }
 
+const MAX_POOL = 16;
+
 export class MicCaptureFramer {
   constructor({ inputSampleRate = TARGET_SAMPLE_RATE, frameSamples = FRAME_20MS_SAMPLES } = {}) {
     this.inputSampleRate =
       Number.isFinite(inputSampleRate) && inputSampleRate > 0 ? inputSampleRate : TARGET_SAMPLE_RATE;
     this.frameSamples = normalizeFrameSamples(frameSamples);
     this.ratio = this.inputSampleRate / TARGET_SAMPLE_RATE;
+    this.pool = [];
     this.frame = new Float32Array(this.frameSamples);
     this.filled = 0;
-    // Fractional read cursor in input-sample space across quanta when inputSampleRate !== 48 kHz.
     this.phase = 0;
     this.prevSample = 0;
     this.hasPrev = false;
+  }
+
+  acquireFrame(samples) {
+    while (this.pool.length > 0) {
+      const candidate = this.pool.pop();
+      if (
+        candidate instanceof Float32Array &&
+        candidate.length === samples &&
+        candidate.buffer.byteLength >= samples * 4
+      ) {
+        return candidate;
+      }
+    }
+    return new Float32Array(samples);
+  }
+
+  recycle(pcm) {
+    if (
+      this.pool.length < MAX_POOL &&
+      pcm instanceof Float32Array &&
+      pcm.length === this.frameSamples &&
+      pcm.buffer.byteLength >= this.frameSamples * 4
+    ) {
+      this.pool.push(pcm);
+    }
   }
 
   setFrameSamples(samples) {
     const next = normalizeFrameSamples(samples);
     if (next === this.frameSamples) return;
     this.frameSamples = next;
+    this.pool.length = 0;
     this.frame = new Float32Array(next);
     this.filled = 0;
   }
@@ -59,7 +87,7 @@ export class MicCaptureFramer {
       sumSq += s * s;
     }
     const rms = Math.min(1, Math.sqrt(sumSq / pcm.length));
-    this.frame = new Float32Array(this.frameSamples);
+    this.frame = this.acquireFrame(this.frameSamples);
     this.filled = 0;
     return { pcm, peak: Math.min(1, peak), rms };
   }
@@ -85,7 +113,6 @@ export class MicCaptureFramer {
       this.hasPrev = true;
     }
 
-    // Input index -1 maps to prevSample, indices 0..len-1 map to input[0..len-1].
     let pos = this.phase;
     while (pos < len) {
       const idx = Math.floor(pos);
@@ -96,7 +123,6 @@ export class MicCaptureFramer {
         const s1 = sanitizeSample(input[idx + 1]);
         sample = s0 + (s1 - s0) * frac;
       } else {
-        // Wait for the next quantum to interpolate past the last sample without boundary steps.
         break;
       }
       this.frame[this.filled] = sanitizeSample(sample);
@@ -122,7 +148,9 @@ if (typeof AudioWorkletProcessor !== "undefined" && typeof registerProcessor ===
       this.stopped = false;
       this.port.onmessage = ({ data }) => {
         if (!data) return;
-        if (data.type === "config") {
+        if (data.type === "recycle") {
+          this.framer.recycle(data.pcm);
+        } else if (data.type === "config") {
           this.framer.setFrameSamples(data.frameSamples);
         } else if (data.type === "reset") {
           this.framer.reset();

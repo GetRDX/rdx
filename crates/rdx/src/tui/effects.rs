@@ -1180,15 +1180,15 @@ mod tests {
         use crate::discovery::{Inventory, NoProgram};
         use rdx_control::client_owner::wire::{SavedDevice, SavedDeviceState};
         use rdx_devices::rows::{group_of, Group};
-        use std::cell::Cell;
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
         use std::path::PathBuf;
+        use std::sync::atomic::AtomicUsize;
         use std::sync::Arc;
 
         struct Fixture {
             state: crate::state_file::test_support::TempDir,
             route: SocketAddr,
-            reads: Cell<usize>,
+            reads: AtomicUsize,
         }
 
         impl Inventory for Fixture {
@@ -1216,7 +1216,7 @@ mod tests {
                 &self,
                 _own: &[IpAddr],
             ) -> std::io::Result<discovery::saved_lan::SavedLan> {
-                self.reads.set(self.reads.get() + 1);
+                self.reads.fetch_add(1, Ordering::SeqCst);
                 let snapshot = rdx_control::HostSnapshot {
                     listener: "listening".into(),
                     screen_capture: "granted".into(),
@@ -1248,11 +1248,11 @@ mod tests {
         let inventory = Fixture {
             state: crate::state_file::test_support::TempDir::new(),
             route: SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), rdx_session::PUBLIC_PORT)),
-            reads: Cell::new(0),
+            reads: AtomicUsize::new(0),
         };
         let report = discovery::list(&inventory, &Tracked::default(), &[]).unwrap();
         let tui = load_devices(&inventory, &OwnerListing::default(), &Unasked::default()).unwrap();
-        assert_eq!(inventory.reads.get(), 2);
+        assert_eq!(inventory.reads.load(Ordering::SeqCst), 2);
         assert_eq!(report.devices.len(), 2);
         assert_eq!(tui.rows.len(), 2);
         assert_eq!(tui.warnings, report.warnings);

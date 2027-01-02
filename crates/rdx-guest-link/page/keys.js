@@ -25,6 +25,67 @@
 // Whether a keyboard event is the local microphone toggle chord (ShortcutKeys + M:
 // Ctrl+Alt+Shift+M on all platforms, or Ctrl+Option+Cmd+M on macOS). Consumed locally and
 // never forwarded to the remote computer.
+const NAMED_KEYS = Object.freeze({
+  Backspace: "Backspace",
+  Enter: "Enter",
+  Tab: "Tab",
+  Escape: "Escape",
+  Delete: "Delete",
+  ArrowLeft: "ArrowLeft",
+  ArrowRight: "ArrowRight",
+  ArrowUp: "ArrowUp",
+  ArrowDown: "ArrowDown",
+});
+
+const CHAR_TO_KEY = (() => {
+  const map = Object.create(null);
+  for (let i = 0; i < 26; i += 1) {
+    const lower = String.fromCharCode(97 + i);
+    const upper = String.fromCharCode(65 + i);
+    const code = `Key${upper}`;
+    map[lower] = { code, shift: false };
+    map[upper] = { code, shift: true };
+  }
+  const shiftedDigits = [")", "!", "@", "#", "$", "%", "^", "&", "*", "("];
+  for (let d = 0; d <= 9; d += 1) {
+    const code = `Digit${d}`;
+    map[String(d)] = { code, shift: false };
+    map[shiftedDigits[d]] = { code, shift: true };
+  }
+  const punctuation = [
+    [" ", "Space", false],
+    ["\n", "Enter", false],
+    ["\r", "Enter", false],
+    ["\t", "Tab", false],
+    ["-", "Minus", false],
+    ["_", "Minus", true],
+    ["=", "Equal", false],
+    ["+", "Equal", true],
+    ["[", "BracketLeft", false],
+    ["{", "BracketLeft", true],
+    ["]", "BracketRight", false],
+    ["}", "BracketRight", true],
+    ["\\", "Backslash", false],
+    ["|", "Backslash", true],
+    [";", "Semicolon", false],
+    [":", "Semicolon", true],
+    ["'", "Quote", false],
+    ['"', "Quote", true],
+    ["`", "Backquote", false],
+    ["~", "Backquote", true],
+    [",", "Comma", false],
+    ["<", "Comma", true],
+    [".", "Period", false],
+    [">", "Period", true],
+    ["/", "Slash", false],
+    ["?", "Slash", true],
+  ];
+  for (const [ch, code, shift] of punctuation) {
+    map[ch] = { code, shift };
+  }
+  return map;
+})();
+
 export function isMicToggleChord(event) {
   if (!event || event.code !== "KeyM") return false;
   const ctrlAltShift = Boolean(event.ctrlKey && event.altKey && event.shiftKey && !event.metaKey);
@@ -32,12 +93,11 @@ export function isMicToggleChord(event) {
   return ctrlAltShift || ctrlOptCmd;
 }
 
-export function createKeys({ canvas, current, isOver, isShowing, onInput = () => {}, beforeKey = () => {}, onMicToggleChord = null }) {
+export function createKeys({ canvas, current, isOver, isShowing, onInput = () => {}, beforeKey = () => {}, onMicToggleChord = null, onText = null }) {
   let isLocked = false;
   const swallowed = new Set();
   canvas.tabIndex = -1;
 
-  // Whether the session's keys are on, apart from where focus is.
   function isOn(session) {
     return Boolean(session?.tab) && session === current() && !isOver(session) && session.isGranted && session.offersKeys === true && isShowing();
   }
@@ -46,7 +106,6 @@ export function createKeys({ canvas, current, isOver, isShowing, onInput = () =>
     return isOn(session) && document.activeElement === canvas;
   }
 
-  // Keyboard Lock follows full screen and typing; a rejected or missing one changes nothing.
   function sync() {
     const wants = Boolean(document.fullscreenElement) && isTyping(current());
     if (wants === isLocked) return;
@@ -56,13 +115,11 @@ export function createKeys({ canvas, current, isOver, isShowing, onInput = () =>
     else keyboard?.unlock?.();
   }
 
-  // Lets go of every key the session's tab holds, each sent if the socket is open.
   function letGo(session) {
     swallowed.clear();
     if (!session?.tab || session.offersKeys !== true) return;
     if (session.lane && !session.retired && typeof session.tab.datagramReleaseKey === "function") {
       while (session.lane.sendReleaseKey()) {
-        // Drains held keys over datagrams (or stream fallback) in sealing order.
       }
       return;
     }
@@ -71,15 +128,10 @@ export function createKeys({ canvas, current, isOver, isShowing, onInput = () =>
     }
   }
 
-  // Browsers on a Mac deliver no keyup for a key pressed while Command is held (Cmd+C sends
-  // Command down, C down, Command up), which would leave C down on the host. So the keys that are
-  // not modifiers are let go just before Command's up, and the host sees C up before Command up.
-  // Where the browser does deliver C's up, it finds C not held and sends nothing.
   function letGoOrdinary(session) {
     swallowed.clear();
     if (session.lane && !session.retired && typeof session.tab.datagramReleaseOrdinaryKey === "function") {
       while (session.lane.sendReleaseOrdinaryKey()) {
-        // Drains non-modifier keys in order before Command's up.
       }
       return;
     }
@@ -102,10 +154,7 @@ export function createKeys({ canvas, current, isOver, isShowing, onInput = () =>
     return (event) => {
       const session = current();
       if (!isTyping(session)) return;
-      // Leave active IME composition events alone so the browser can finish composing text cleanly.
       if (event.isComposing || event.keyCode === 229 || event.key === "Process") return;
-      // Local ShortcutKeys + M microphone toggle: swallowed on down, repeat, and up so no stray
-      // KeyM transition ever reaches the host.
       if (isDown) {
         if (
           typeof onMicToggleChord === "function" &&
@@ -130,11 +179,7 @@ export function createKeys({ canvas, current, isOver, isShowing, onInput = () =>
         event.stopPropagation();
         return;
       }
-      // Flush coalesced pointer/wheel deltas before sending any key transition so modifier chords
-      // (Ctrl+scroll, Shift+drag) and hotkeys can never be reordered ahead of buffered pointer input.
       beforeKey();
-      // Sealed messages must leave in the order they were sealed (the host opens them by nonce),
-      // so the ordinary keys' ups are sealed and sent before Command's up is sealed.
       if (!isDown && (event.code === "MetaLeft" || event.code === "MetaRight" || event.code === "OSLeft" || event.code === "OSRight")) {
         letGoOrdinary(session);
       }
@@ -145,7 +190,6 @@ export function createKeys({ canvas, current, isOver, isShowing, onInput = () =>
     };
   }
 
-  /// Sends a synthesized key chord (e.g. ["ControlLeft", "Space"]) in down-then-reverse-up order.
   function sendChord(codes) {
     const session = current();
     if (!isOn(session) || !Array.isArray(codes) || codes.length === 0) return false;
@@ -161,9 +205,106 @@ export function createKeys({ canvas, current, isOver, isShowing, onInput = () =>
     return pressed.length > 0;
   }
 
+  function sendText(text) {
+    const session = current();
+    if (!isOn(session) || typeof text !== "string" || text.length === 0) return false;
+    if (typeof session.tab.text === "function") {
+      beforeKey();
+      const bytes = session.tab.text(text);
+      if (bytes && session.socket?.readyState === WebSocket.OPEN) {
+        session.socket.send(bytes);
+        onInput();
+        return true;
+      }
+    }
+    let sentAny = false;
+    let flushed = false;
+    let unmapped = "";
+    for (const ch of text) {
+      const mapping = CHAR_TO_KEY[ch];
+      if (!mapping) {
+        unmapped += ch;
+        continue;
+      }
+      if (!flushed) {
+        beforeKey();
+        flushed = true;
+      }
+      if (mapping.shift) {
+        const shiftDown = sendOneKey(session, "ShiftLeft", true, false);
+        const keyDown = sendOneKey(session, mapping.code, true, false);
+        if (keyDown) sendOneKey(session, mapping.code, false, false);
+        if (shiftDown) sendOneKey(session, "ShiftLeft", false, false);
+        if (keyDown) sentAny = true;
+      } else {
+        const keyDown = sendOneKey(session, mapping.code, true, false);
+        if (keyDown) {
+          sendOneKey(session, mapping.code, false, false);
+          sentAny = true;
+        }
+      }
+    }
+    if (sentAny) onInput();
+    if (unmapped.length > 0 && typeof onText === "function") {
+      onText(unmapped);
+    }
+    return sentAny;
+  }
+
+  function attachMobileInput(input) {
+    if (!input || typeof input.addEventListener !== "function") return;
+    let isMobileComposing = false;
+    input.addEventListener("compositionstart", () => {
+      isMobileComposing = true;
+      letGo(current());
+    });
+    input.addEventListener("compositionend", (event) => {
+      isMobileComposing = false;
+      const committed = typeof event?.data === "string" && event.data.length > 0 ? event.data : (input.value ?? "");
+      input.value = "";
+      if (committed) sendText(committed);
+    });
+    input.addEventListener("input", (event) => {
+      if (isMobileComposing || event?.isComposing) return;
+      if (event?.inputType === "deleteContentBackward") {
+        input.value = "";
+        sendChord(["Backspace"]);
+        return;
+      }
+      if (event?.inputType === "insertLineBreak") {
+        input.value = "";
+        sendChord(["Enter"]);
+        return;
+      }
+      const text = typeof event?.data === "string" && event.data.length > 0 ? event.data : (input.value ?? "");
+      input.value = "";
+      if (text) sendText(text);
+    });
+    input.addEventListener("keydown", (event) => {
+      if (event.isComposing || isMobileComposing || event.keyCode === 229 || event.key === "Process") return;
+      const code = NAMED_KEYS[event.key];
+      if (!code) return;
+      if (sendChord([code])) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    });
+    input.addEventListener("blur", () => {
+      isMobileComposing = false;
+      input.value = "";
+      letGo(current());
+    });
+  }
+
   canvas.addEventListener("keydown", onKey(true));
   canvas.addEventListener("keyup", onKey(false));
   canvas.addEventListener("compositionstart", () => letGo(current()));
+  canvas.addEventListener("compositionend", (event) => {
+    const session = current();
+    if (!isTyping(session)) return;
+    const committed = typeof event?.data === "string" ? event.data : "";
+    if (committed.length > 0) sendText(committed);
+  });
   canvas.addEventListener("pointerdown", (event) => {
     if (!event.isPrimary || !current()?.isGranted) return;
     canvas.focus({ preventScroll: true });
@@ -177,15 +318,11 @@ export function createKeys({ canvas, current, isOver, isShowing, onInput = () =>
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") letGo(current());
   });
-  // Keyboard Lock makes the person hold Escape to leave full screen, and the browser may not
-  // deliver that Escape's keyup to the page, so leaving lets go of what is held.
   document.addEventListener("fullscreenchange", () => {
     if (!document.fullscreenElement) letGo(current());
     sync();
   });
 
-  // Auto-focus the picture when nothing else visible (a dialog or toolbar button) holds focus,
-  // so typing works as soon as the picture shows or a password prompt closes.
   function focusIfIdle() {
     const session = current();
     if (!session?.isGranted) return;
@@ -202,5 +339,5 @@ export function createKeys({ canvas, current, isOver, isShowing, onInput = () =>
     sync();
   }
 
-  return { letGo, sync, focusIfIdle, sendChord };
+  return { letGo, sync, focusIfIdle, sendChord, sendText, attachMobileInput };
 }

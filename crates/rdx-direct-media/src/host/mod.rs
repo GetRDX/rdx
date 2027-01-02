@@ -13,9 +13,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-pub(crate) use attempt::AdmitFrame;
 #[cfg(test)]
 pub(crate) use attempt::VideoStep;
+pub(crate) use attempt::{AdmitFrame, HostBufPool, PooledBuf};
 pub use mic::{MicPacket, MicReceiver, MIC_QUEUE_FRAMES};
 pub use quality::{Capture, QualityStats};
 
@@ -158,6 +158,31 @@ pub struct EncodedFrame {
     pub height: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct EncodedFrameMeta {
+    pub codec: crate::VideoCodec,
+    pub key: bool,
+    pub recovery: bool,
+    pub capture_us: i64,
+    pub encoded_us: i64,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl EncodedFrame {
+    pub(crate) fn meta(&self) -> EncodedFrameMeta {
+        EncodedFrameMeta {
+            codec: self.codec,
+            key: self.key,
+            recovery: self.recovery,
+            capture_us: self.capture_us,
+            encoded_us: self.encoded_us,
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
 /// Cloneable handle for the encoder's threads.
 #[derive(Clone)]
 pub struct FrameSink {
@@ -174,6 +199,10 @@ impl FrameSink {
     /// Returns whether it was accepted.
     pub fn submit(&self, frame: EncodedFrame) -> bool {
         self.shared.submit(frame)
+    }
+
+    pub fn submit_slice(&self, data: &[u8], meta: EncodedFrameMeta) -> bool {
+        self.shared.submit_slice(data, meta)
     }
 }
 

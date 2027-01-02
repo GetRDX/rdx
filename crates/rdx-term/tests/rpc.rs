@@ -728,6 +728,59 @@ fn a_failed_guarded_command_rechecks_and_reports_a_server_that_has_gone() {
     );
 }
 
+#[test]
+fn steady_state_refresh_does_not_reinstall_server_options() {
+    let standin = StandIn::new("steady");
+    let mut helper = standin.helper();
+    let snapshot = attach(&mut helper);
+    let epoch = snapshot["server_epoch"].clone();
+    helper.send(json!({"type": "refresh", "request_id": "refresh-1", "server_epoch": epoch}));
+    let refreshed = helper.frame_of("snapshot");
+    assert_eq!(refreshed["request_id"], "refresh-1");
+    assert_eq!(refreshed["server_epoch"], epoch);
+    let log = standin.log();
+    let set_option_calls = log
+        .lines()
+        .filter(|line| line.contains("set-option"))
+        .count();
+    assert_eq!(set_option_calls, 1, "{log}");
+}
+
+#[test]
+fn server_replacement_rotates_epoch_and_announces_server_ended() {
+    let standin = StandIn::new("replace");
+    let mut helper = standin.helper();
+    let snapshot = attach(&mut helper);
+    let epoch = snapshot["server_epoch"].clone();
+    fs::write(standin.path("pid"), "5252").unwrap();
+    fs::write(standin.path("lifetime"), "C".repeat(43)).unwrap();
+    fs::write(standin.path("nonce"), "D".repeat(43)).unwrap();
+    helper.send(json!({"type": "refresh", "request_id": "refresh-1", "server_epoch": epoch}));
+    let ended = helper.frame();
+    assert_eq!(
+        (ended["type"].as_str(), &ended["server_epoch"]),
+        (Some("server_ended"), &epoch),
+        "{}",
+        standin.log()
+    );
+    let refusal = helper.frame_of("error");
+    assert_eq!(
+        refusal["request_id"].as_str(),
+        Some("refresh-1"),
+        "{}",
+        standin.log()
+    );
+    assert!(
+        matches!(
+            refusal["code"].as_str(),
+            Some("server_changed" | "server_epoch_mismatch")
+        ),
+        "{refusal}\n{}",
+        standin.log()
+    );
+    assert_ne!(refusal["server_epoch"], epoch);
+}
+
 fn flood_until_refused(mode_width: usize, count: usize) {
     let standin = StandIn::new("block");
     let mut helper = standin.helper();

@@ -227,7 +227,6 @@ fn microphone_defaults_off_activates_only_after_host_confirms_delivers_pcm_and_f
         let seen = watcher.0.lock().unwrap();
         seen.contains(&MicUiState::Active) && seen.last() == Some(&MicUiState::Off)
     });
-    #[cfg(not(feature = "bindings"))]
     assert!(viewer.seen.mic().contains(&MicUiState::Active));
 }
 

@@ -246,16 +246,11 @@ struct Seen {
     quality: Mutex<Vec<QualityStatus>>,
     notices: Mutex<Vec<Option<QualityNotice>>>,
     audio: Mutex<Vec<AudioState>>,
-    #[cfg(not(feature = "bindings"))]
     mic: Mutex<Vec<MicUiState>>,
-    /// The host's lists and the ends of switches, which a binding's trait does not give.
     displays: Mutex<Vec<DisplayList>>,
     switches: Mutex<Vec<DisplaySwitch>>,
-    /// The application window's states, which a binding's trait does not give either.
     app_windows: Mutex<Vec<AppWindow>>,
-    /// A shell whose callback panics: the panic is the session thread's.
     panics_on_stats: AtomicBool,
-    /// A shell whose `on_input` panics, on whichever thread tells it.
     panics_on_input: AtomicBool,
 }
 
@@ -295,19 +290,15 @@ impl SessionEvents for Seen {
     fn on_audio(&self, state: AudioState) {
         self.audio.lock().unwrap().push(state);
     }
-    #[cfg(not(feature = "bindings"))]
     fn on_mic(&self, state: MicUiState) {
         self.mic.lock().unwrap().push(state);
     }
-    #[cfg(not(feature = "bindings"))]
     fn on_displays(&self, list: DisplayList) {
         self.displays.lock().unwrap().push(list);
     }
-    #[cfg(not(feature = "bindings"))]
     fn on_display_switched(&self, switch: DisplaySwitch) {
         self.switches.lock().unwrap().push(switch);
     }
-    #[cfg(not(feature = "bindings"))]
     fn on_app_window(&self, window: AppWindow) {
         self.app_windows.lock().unwrap().push(window);
     }
@@ -318,7 +309,6 @@ impl Seen {
         self.audio.lock().unwrap().clone()
     }
 
-    #[cfg(not(feature = "bindings"))]
     fn mic(&self) -> Vec<MicUiState> {
         self.mic.lock().unwrap().clone()
     }

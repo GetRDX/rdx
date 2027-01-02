@@ -3,29 +3,25 @@ import CoreAudio
 import Foundation
 import RDXAudio
 
-/// One local macOS microphone capture device listed in the Microphone popover.
-struct MicInputDevice: Identifiable, Equatable {
-    /// Stable CoreAudio device UID (`kAudioDevicePropertyDeviceUID`).
+struct MicInputDevice: Identifiable, Equatable, Sendable {
     let id: String
-    /// User-visible CoreAudio device name (`kAudioObjectPropertyName`).
     let name: String
-    /// CoreAudio `AudioDeviceID` passed to `kAudioOutputUnitProperty_CurrentDevice`.
     let deviceID: UInt32
 }
 
-/// Hardware input change reported by an active duplex VoiceProcessingIO unit.
-struct MicHardwareChange: Equatable {
-    /// Whether the system currently has a usable default input device.
+struct MicHardwareChange: Equatable, Sendable {
     let hasInput: Bool
-    /// True when an explicitly chosen input device disappeared from the system.
     let selectedLost: Bool
-    /// True when the system default input device changed.
     let defaultChanged: Bool
 }
 
-/// Microphone TCC permission check and explicit user-initiated request.
-/// Never called on connect, never in doctor, and never on reconnect: only when the user
-/// explicitly turns the microphone on.
+struct SoundOutputSnapshot: Equatable, Sendable {
+    let hasPlaybackPort: Bool
+    let isPlaybackRunning: Bool
+    let isDuplexActive: Bool
+    let canRecoverPlayback: Bool
+}
+
 enum MicPermission {
     static func requestIfNeeded(_ completion: @escaping @MainActor (Bool) -> Void) {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -43,11 +39,22 @@ enum MicPermission {
     }
 }
 
-/// Read-only CoreAudio input device catalog (never opens capture devices or prompts TCC).
 enum AudioInputDevices {
-    /// Prefix of RDX's own host HAL virtual microphones, excluded from the viewer capture list
-    /// to prevent accidental local self-loopback when hosting and viewing on the same Mac.
     private static let rdxVirtualMicUIDPrefix = "dev.panicisreal.rdx.mic."
+    private static let queryQueue = DispatchQueue(
+        label: "dev.panicisreal.rdx.audio-devices",
+        qos: .userInitiated)
+
+    static func availableAsync(_ completion: @escaping @MainActor ([MicInputDevice]) -> Void) {
+        queryQueue.async {
+            let devices = available()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    completion(devices)
+                }
+            }
+        }
+    }
 
     static func available() -> [MicInputDevice] {
         var address = AudioObjectPropertyAddress(
@@ -78,8 +85,6 @@ enum AudioInputDevices {
         return result
     }
 
-    /// Resolves `uid` to its current `AudioDeviceID` (`0` for system default when `uid == nil`),
-    /// or `nil` when an explicitly chosen device is no longer present.
     static func resolve(uid: String?, in devices: [MicInputDevice]) -> UInt32? {
         guard let uid else { return 0 }
         return devices.first { $0.id == uid }?.deviceID
@@ -129,135 +134,201 @@ enum AudioInputDevices {
     }
 }
 
-/// Observes macOS CoreAudio hardware device list and default input device changes so the
-/// Microphone popover stays up to date even while the microphone is OFF.
-final class AudioInputMonitor {
-    private let queue = DispatchQueue(label: "dev.panicisreal.rdx.mic-devices")
+final class AudioInputMonitor: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "dev.panicisreal.rdx.mic-devices", qos: .utility)
+    private let lock = NSLock()
     private var devicesListener: AudioObjectPropertyListenerBlock?
     private var defaultInputListener: AudioObjectPropertyListenerBlock?
-    private var onChange: (@MainActor () -> Void)?
+    private var isStopped = false
+    private var onChange: (@MainActor ([MicInputDevice]) -> Void)?
 
-    init(onChange: @escaping @MainActor () -> Void) {
+    init(onChange: @escaping @MainActor ([MicInputDevice]) -> Void) {
         self.onChange = onChange
+        queue.async { [weak self] in
+            self?.installListeners()
+        }
+    }
+
+    private func installListeners() {
+        let alreadyStopped = lock.withLock { isStopped }
+        guard !alreadyStopped else { return }
         let notify: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            DispatchQueue.main.async { [weak self] in self?.onChange?() }
+            guard let self else { return }
+            guard !self.lock.withLock({ self.isStopped }) else { return }
+            let devices = AudioInputDevices.available()
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let handler = self?.currentHandler() else { return }
+                    handler(devices)
+                }
+            }
         }
         var devicesAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain)
-        if AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject), &devicesAddr, queue, notify) == noErr {
-            devicesListener = notify
-        }
+        let installedDevices = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &devicesAddr, queue, notify) == noErr
         var defaultAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain)
-        if AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject), &defaultAddr, queue, notify) == noErr {
-            defaultInputListener = notify
+        let installedDefault = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &defaultAddr, queue, notify) == noErr
+
+        let stoppedDuringInstall = lock.withLock { () -> Bool in
+            if isStopped {
+                return true
+            }
+            if installedDevices { devicesListener = notify }
+            if installedDefault { defaultInputListener = notify }
+            return false
+        }
+        if stoppedDuringInstall {
+            if installedDevices {
+                AudioObjectRemovePropertyListenerBlock(
+                    AudioObjectID(kAudioObjectSystemObject), &devicesAddr, queue, notify)
+            }
+            if installedDefault {
+                AudioObjectRemovePropertyListenerBlock(
+                    AudioObjectID(kAudioObjectSystemObject), &defaultAddr, queue, notify)
+            }
         }
     }
 
+    private func currentHandler() -> (@MainActor ([MicInputDevice]) -> Void)? {
+        lock.withLock { isStopped ? nil : onChange }
+    }
+
     func stop() {
-        onChange = nil
-        if let listener = devicesListener {
+        let (dListener, defListener) = lock.withLock {
+            () -> (AudioObjectPropertyListenerBlock?, AudioObjectPropertyListenerBlock?) in
+            isStopped = true
+            onChange = nil
+            let d = devicesListener
+            let def = defaultInputListener
             devicesListener = nil
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDevices,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain)
-            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, listener)
-        }
-        if let listener = defaultInputListener {
             defaultInputListener = nil
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDefaultInputDevice,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain)
-            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, listener)
+            return (d, def)
         }
-        queue.sync {}
+        guard dListener != nil || defListener != nil else { return }
+        let removeQueue = queue
+        removeQueue.async {
+            if let listener = dListener {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwarePropertyDevices,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain)
+                AudioObjectRemovePropertyListenerBlock(
+                    AudioObjectID(kAudioObjectSystemObject), &addr, removeQueue, listener)
+            }
+            if let listener = defListener {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain)
+                AudioObjectRemovePropertyListenerBlock(
+                    AudioObjectID(kAudioObjectSystemObject), &addr, removeQueue, listener)
+            }
+        }
     }
 
     deinit { stop() }
 }
 
-/// Where one output's notices of device changes go. The C side holds it unretained,
-/// and the output keeps it until its unit is stopped, after which none arrives.
-private final class SoundOutputEvents {
-    /// Read and cleared on the main queue only.
-    var outputChanged: (@MainActor (Bool) -> Void)?
-    var inputChanged: (@MainActor (MicHardwareChange) -> Void)?
+private final class SoundOutputEvents: @unchecked Sendable {
+    private let lock = NSLock()
+    private var outputChanged: (@MainActor (Bool) -> Void)?
+    private var inputChanged: (@MainActor (MicHardwareChange) -> Void)?
+
+    func setOutputChanged(_ handler: (@MainActor (Bool) -> Void)?) {
+        lock.withLock { outputChanged = handler }
+    }
+
+    func setInputChanged(_ handler: (@MainActor (MicHardwareChange) -> Void)?) {
+        lock.withLock { inputChanged = handler }
+    }
+
+    func clearAll() {
+        lock.withLock {
+            outputChanged = nil
+            inputChanged = nil
+        }
+    }
+
+    private func currentOutputChanged() -> (@MainActor (Bool) -> Void)? {
+        lock.withLock { outputChanged }
+    }
+
+    private func currentInputChanged() -> (@MainActor (MicHardwareChange) -> Void)? {
+        lock.withLock { inputChanged }
+    }
+
+    @MainActor
+    func invokeOutputChangedOnMain(hasOutput: Bool) {
+        currentOutputChanged()?(hasOutput)
+    }
 
     func deviceChanged(hasOutput: Bool) {
-        DispatchQueue.main.async { [weak self] in self?.outputChanged?(hasOutput) }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                self?.invokeOutputChangedOnMain(hasOutput: hasOutput)
+            }
+        }
     }
 
     func inputDeviceChanged(_ change: MicHardwareChange) {
-        DispatchQueue.main.async { [weak self] in self?.inputChanged?(change) }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let handler = self?.currentInputChanged() else { return }
+                handler(change)
+            }
+        }
     }
 }
 
-/// A session's macOS audio unit:
-/// - Mic OFF (default): output-only AUHAL (`kAudioUnitSubType_DefaultOutput`) preserving AirPods
-///   stereo A2DP with no orange microphone indicator.
-/// - Mic ON: single duplex `kAudioUnitSubType_VoiceProcessingIO` rendering host playback on Bus 0
-///   and capturing 48 kHz mono float32 on Bus 1 into the viewer core's lock-free capture port.
-///
-/// Made, told and stopped on the main thread. The window stops it before letting go of its
-/// session: the unit is stopped and disposed of first, then input and output ports are released.
-final class SoundOutput {
-    private var audioPort: UInt64
+private final class SoundOutputEngine: @unchecked Sendable {
+    private let queue: DispatchQueue
+    private var audioPort: UInt64 = 0
     private var micPort: UInt64 = 0
     private let events = SoundOutputEvents()
     private var unit: OpaquePointer?
-    private(set) var isDuplexActive = false
-    /// Fallback CoreAudio listeners installed only when restarting output-only AUHAL fails
-    /// (e.g. output device temporarily gone), so playback recovers once an output device returns.
-    private var recoveryQueue: DispatchQueue?
+    private var isDuplexActive = false
     private var recoveryDefaultOutputListener: AudioObjectPropertyListenerBlock?
     private var recoveryDevicesListener: AudioObjectPropertyListenerBlock?
+    private var recoveryToken: UInt64 = 0
+    var onRecovered: (@MainActor (SoundOutputSnapshot) -> Void)?
 
-    /// Whether this controller owns a playback audio port (`audio` settled).
-    var hasPlaybackPort: Bool { audioPort != 0 }
-    /// Whether an active CoreAudio unit is currently rendering playback for `audioPort`.
-    var isPlaybackRunning: Bool { unit != nil && audioPort != 0 }
-    /// Whether playback is either running now or observing CoreAudio for an output device to return.
-    var canRecoverPlayback: Bool {
-        isPlaybackRunning || recoveryDefaultOutputListener != nil || recoveryDevicesListener != nil
+    init(queue: DispatchQueue) {
+        self.queue = queue
     }
 
-    /// Starts the output-only unit over `port`, a port of `ViewerSession.audioPort()` or
-    /// `GuestSession.audioPort()` that this output owns from here on. Nil when the unit could
-    /// not start; the port has been given back.
-    init?(port: UInt64, deviceChanged: @escaping @MainActor (Bool) -> Void) {
-        self.audioPort = port
-        guard port != 0 else { return nil }
-        events.outputChanged = deviceChanged
+    func snapshot() -> SoundOutputSnapshot {
+        let hasPlayback = audioPort != 0
+        let playbackRunning = unit != nil && hasPlayback
+        let canRecover = playbackRunning
+            || recoveryDefaultOutputListener != nil
+            || recoveryDevicesListener != nil
+        return SoundOutputSnapshot(
+            hasPlaybackPort: hasPlayback,
+            isPlaybackRunning: playbackRunning,
+            isDuplexActive: isDuplexActive,
+            canRecoverPlayback: canRecover)
+    }
+
+    func startPlayback(port: UInt64, deviceChanged: @escaping @MainActor (Bool) -> Void) -> Bool {
+        stop()
+        guard port != 0 else { return false }
+        audioPort = port
+        events.setOutputChanged(deviceChanged)
         guard startOutputOnly() else {
-            events.outputChanged = nil
+            events.setOutputChanged(nil)
             releaseAudioPort()
-            return nil
+            return false
         }
+        return true
     }
 
-    /// Starts duplex VoiceProcessingIO for a session without host sound (`audioPort == 0`).
-    /// Takes ownership of `micPort`; releases it immediately if startup fails.
-    init?(micPort: UInt64, inputDeviceID: UInt32, inputChanged: @escaping @MainActor (MicHardwareChange) -> Void) {
-        self.audioPort = 0
-        guard micPort != 0 else { return nil }
-        guard enableMicrophone(micPort: micPort, inputDeviceID: inputDeviceID, inputChanged: inputChanged) else {
-            return nil
-        }
-    }
-
-    /// Switches cleanly to a single duplex VoiceProcessingIO unit capturing from `inputDeviceID`
-    /// (`0` = system default input) into `micPort` while rendering `audioPort` (if present).
-    /// Takes ownership of `micPort`. If duplex startup fails, releases `micPort`, restores
-    /// output-only AUHAL (when `audioPort != 0`), and returns `false`.
-    @discardableResult
     func enableMicrophone(
         micPort: UInt64,
         inputDeviceID: UInt32,
@@ -266,12 +337,11 @@ final class SoundOutput {
         guard let inputSession = OpaquePointer(bitPattern: UInt(micPort)) else { return false }
         let outputSession = audioPort == 0 ? nil : OpaquePointer(bitPattern: UInt(audioPort))
 
-        // Stop any running AUHAL, recovery listeners, or previous duplex VPIO unit first.
         stopOutputRecoveryMonitor()
         stopUnitOnly()
         releaseMicPort()
 
-        events.inputChanged = inputChanged
+        events.setInputChanged(inputChanged)
         let context = Unmanaged.passUnretained(events).toOpaque()
         var started: OpaquePointer?
         let status = rdx_app_audio_duplex_start(
@@ -295,11 +365,9 @@ final class SoundOutput {
             &started)
 
         guard status == RDX_APP_AUDIO_OK, let started else {
-            events.inputChanged = nil
+            events.setInputChanged(nil)
             _ = rdx_viewer_session_release_audio_input_port(inputSession)
             isDuplexActive = false
-            // Restore output-only playback when present; if AUHAL cannot restart, install recovery
-            // listeners and leave `isPlaybackRunning == false` so the caller notifies the core.
             if audioPort != 0 {
                 _ = restoreOutputOnly()
             }
@@ -312,24 +380,17 @@ final class SoundOutput {
         return true
     }
 
-    /// Stops duplex VoiceProcessingIO, releases the capture port, and restores output-only AUHAL
-    /// (if this session has playback sound) so AirPods return to stereo A2DP with no orange dot.
-    /// Returns `true` when playback is running (or absent), or `false` when output-only AUHAL
-    /// failed to restart (caller must report `.stopped` / `.failed` to the core).
     func disableMicrophone() -> Bool {
-        guard isDuplexActive else { return !hasPlaybackPort || isPlaybackRunning }
-        events.inputChanged = nil
+        guard isDuplexActive else { return audioPort == 0 || unit != nil }
+        events.setInputChanged(nil)
         stopUnitOnly()
         releaseMicPort()
         isDuplexActive = false
         return restoreOutputOnly()
     }
 
-    /// Stops and disposes of the unit, then gives back both capture and playback ports.
-    /// Once only; later calls do nothing.
     func stop() {
-        events.outputChanged = nil
-        events.inputChanged = nil
+        events.clearAll()
         stopOutputRecoveryMonitor()
         stopUnitOnly()
         isDuplexActive = false
@@ -348,28 +409,25 @@ final class SoundOutput {
     }
 
     private func startOutputRecoveryMonitor() {
-        guard audioPort != 0, recoveryQueue == nil else { return }
-        let queue = DispatchQueue(label: "dev.panicisreal.rdx.sound-recovery")
+        guard audioPort != 0, recoveryDefaultOutputListener == nil, recoveryDevicesListener == nil else { return }
+        recoveryToken &+= 1
+        let token = recoveryToken
         let retry: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            DispatchQueue.main.async { [weak self] in self?.retryOutputRecovery() }
+            guard let self, self.recoveryToken == token else { return }
+            self.retryOutputRecovery()
         }
         recoveryDefaultOutputListener = addSystemListener(
             selector: kAudioHardwarePropertyDefaultOutputDevice, queue: queue, block: retry)
         recoveryDevicesListener = addSystemListener(
             selector: kAudioHardwarePropertyDevices, queue: queue, block: retry)
-        if recoveryDefaultOutputListener != nil || recoveryDevicesListener != nil {
-            recoveryQueue = queue
-        }
     }
 
     private func stopOutputRecoveryMonitor() {
-        guard let queue = recoveryQueue else { return }
-        recoveryQueue = nil
+        recoveryToken &+= 1
         removeSystemListener(
             &recoveryDefaultOutputListener, selector: kAudioHardwarePropertyDefaultOutputDevice, queue: queue)
         removeSystemListener(
             &recoveryDevicesListener, selector: kAudioHardwarePropertyDevices, queue: queue)
-        queue.sync {}
     }
 
     private func addSystemListener(
@@ -400,12 +458,19 @@ final class SoundOutput {
         AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, listener)
     }
 
-    @MainActor
     private func retryOutputRecovery() {
         guard unit == nil, audioPort != 0, !isDuplexActive else { return }
         guard startOutputOnly() else { return }
         stopOutputRecoveryMonitor()
-        events.outputChanged?(true)
+        let snap = snapshot()
+        let notify = onRecovered
+        let events = self.events
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                notify?(snap)
+                events.invokeOutputChangedOnMain(hasOutput: true)
+            }
+        }
     }
 
     private func startOutputOnly() -> Bool {
@@ -441,7 +506,127 @@ final class SoundOutput {
         audioPort = 0
         _ = rdx_viewer_session_release_audio_port(OpaquePointer(bitPattern: UInt(port)))
     }
+}
 
-    /// A window that is gone without stopping its output leaves no unit running or port leaked.
-    deinit { stop() }
+@MainActor
+final class SoundOutput {
+    private let queue: DispatchQueue
+    private let engine: SoundOutputEngine
+    private var opGeneration: UInt64 = 0
+    private var stopGeneration: UInt64 = 0
+    private(set) var snapshot = SoundOutputSnapshot(
+        hasPlaybackPort: false,
+        isPlaybackRunning: false,
+        isDuplexActive: false,
+        canRecoverPlayback: false)
+
+    var hasPlaybackPort: Bool { snapshot.hasPlaybackPort }
+    var isPlaybackRunning: Bool { snapshot.isPlaybackRunning }
+    var isDuplexActive: Bool { snapshot.isDuplexActive }
+    var canRecoverPlayback: Bool { snapshot.canRecoverPlayback }
+
+    init() {
+        let queue = DispatchQueue(label: "dev.panicisreal.rdx.sound-unit", qos: .userInitiated)
+        self.queue = queue
+        self.engine = SoundOutputEngine(queue: queue)
+        let onRecovered: @MainActor (SoundOutputSnapshot) -> Void = { [weak self] snap in
+            self?.snapshot = snap
+        }
+        let engine = self.engine
+        queue.async {
+            engine.onRecovered = onRecovered
+        }
+    }
+
+    func startPlayback(
+        port: UInt64,
+        deviceChanged: @escaping @MainActor (Bool) -> Void,
+        completion: @escaping @MainActor (Bool, SoundOutputSnapshot) -> Void
+    ) {
+        opGeneration &+= 1
+        let opGen = opGeneration
+        let stopGen = stopGeneration
+        let engine = self.engine
+        queue.async {
+            let started = engine.startPlayback(port: port, deviceChanged: deviceChanged)
+            let snap = engine.snapshot()
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.stopGeneration == stopGen else { return }
+                    if self.opGeneration == opGen {
+                        self.snapshot = snap
+                    }
+                    completion(started, snap)
+                }
+            }
+        }
+    }
+
+    func enableMicrophone(
+        micPort: UInt64,
+        inputDeviceID: UInt32,
+        inputChanged: @escaping @MainActor (MicHardwareChange) -> Void,
+        completion: @escaping @MainActor (Bool, SoundOutputSnapshot) -> Void
+    ) {
+        opGeneration &+= 1
+        let opGen = opGeneration
+        let engine = self.engine
+        queue.async {
+            let started = engine.enableMicrophone(
+                micPort: micPort,
+                inputDeviceID: inputDeviceID,
+                inputChanged: inputChanged)
+            let snap = engine.snapshot()
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.opGeneration == opGen else { return }
+                    self.snapshot = snap
+                    completion(started, snap)
+                }
+            }
+        }
+    }
+
+    func disableMicrophone(completion: (@MainActor (Bool, SoundOutputSnapshot) -> Void)? = nil) {
+        opGeneration &+= 1
+        let opGen = opGeneration
+        snapshot = SoundOutputSnapshot(
+            hasPlaybackPort: snapshot.hasPlaybackPort,
+            isPlaybackRunning: snapshot.isPlaybackRunning,
+            isDuplexActive: false,
+            canRecoverPlayback: snapshot.canRecoverPlayback)
+        let engine = self.engine
+        queue.async {
+            let restored = engine.disableMicrophone()
+            let snap = engine.snapshot()
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.opGeneration == opGen else { return }
+                    self.snapshot = snap
+                    completion?(restored, snap)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        opGeneration &+= 1
+        stopGeneration &+= 1
+        snapshot = SoundOutputSnapshot(
+            hasPlaybackPort: false,
+            isPlaybackRunning: false,
+            isDuplexActive: false,
+            canRecoverPlayback: false)
+        let engine = self.engine
+        queue.async {
+            engine.stop()
+        }
+    }
+
+    deinit {
+        let engine = self.engine
+        queue.async {
+            engine.stop()
+        }
+    }
 }

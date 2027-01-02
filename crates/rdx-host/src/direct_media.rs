@@ -41,8 +41,8 @@ use rdx_host::media_primitives::{sender_wait::SenderWake, stage_latency::Latency
 use rdx_input::audio::HostAudioState;
 use rdx_input::quality::SoundPoint;
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, Ordering},
-    Arc, Mutex,
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+    Arc, RwLock,
 };
 use std::time::Duration;
 
@@ -306,7 +306,8 @@ pub(crate) trait Encoder: Send + Sync {
 /// the media worker.
 #[derive(Default)]
 pub(crate) struct DirectCapture {
-    encoder: Mutex<Option<Arc<dyn Encoder>>>,
+    encoder: RwLock<Option<Arc<dyn Encoder>>>,
+    has_encoder: AtomicBool,
     /// Between StartCapture and StopCapture.
     running: AtomicBool,
     /// A display switch closed the feed (the display-switch design, section 5): the encoder
@@ -317,9 +318,8 @@ pub(crate) struct DirectCapture {
     captured_us: AtomicI64,
     /// When the controller last accepted an encoded frame, host clock; 0 before the first.
     accepted_us: AtomicI64,
-    /// Cumulative accepted video `(frames, encoded_bytes)` updated atomically when `FrameSink::submit`
-    /// accepts a video frame, used to measure static-refresh convergence without pacer or audio skew.
-    accepted_encoded: Mutex<(u64, u64)>,
+    accepted_frames: AtomicU64,
+    accepted_bytes: AtomicU64,
     /// Whether this session's active encoder is configured for HEVC 4:4:4 (BGRA capture).
     #[cfg(target_os = "macos")]
     hevc_444: AtomicBool,
@@ -333,24 +333,37 @@ pub(crate) struct DirectCapture {
 
 impl DirectCapture {
     pub fn install(&self, encoder: Arc<dyn Encoder>) {
-        *self.encoder() = Some(encoder);
+        *self
+            .encoder
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(encoder);
+        self.has_encoder.store(true, Ordering::Release);
     }
 
     /// Removes the encoder; it is destroyed once no callback still holds it.
     pub fn uninstall(&self) -> Option<Arc<dyn Encoder>> {
         self.running.store(false, Ordering::Release);
         #[cfg(target_os = "macos")]
-        self.hevc_444.store(false, Ordering::Release);
-        self.encoder().take()
+        if self.hevc_444.swap(false, Ordering::AcqRel) {
+            platform::notify_capture_controls();
+        }
+        self.has_encoder.store(false, Ordering::Release);
+        self.encoder
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
     }
 
-    pub fn encoder(&self) -> std::sync::MutexGuard<'_, Option<Arc<dyn Encoder>>> {
+    pub fn encoder(&self) -> std::sync::RwLockReadGuard<'_, Option<Arc<dyn Encoder>>> {
         self.encoder
-            .lock()
+            .read()
             .unwrap_or_else(|error| error.into_inner())
     }
 
     fn current(&self) -> Option<Arc<dyn Encoder>> {
+        if !self.has_encoder.load(Ordering::Acquire) {
+            return None;
+        }
         self.encoder().clone()
     }
 
@@ -361,7 +374,10 @@ impl DirectCapture {
     /// `pixels` is a buffer [`Encoder::submit`] takes, or null.
     #[cfg(target_os = "macos")]
     pub unsafe fn sample(&self, pixels: *mut std::ffi::c_void, timestamp_us: i64) -> bool {
-        let Some(encoder) = self.current().filter(|_| !pixels.is_null()) else {
+        if pixels.is_null() {
+            return false;
+        }
+        let Some(encoder) = self.current() else {
             return false;
         };
         unsafe { encoder.submit(pixels, timestamp_us) };
@@ -394,14 +410,18 @@ impl DirectCapture {
     pub fn set_codec(&self, codec: VideoCodec) -> bool {
         let Some(encoder) = self.current() else {
             #[cfg(target_os = "macos")]
-            self.hevc_444.store(false, Ordering::Release);
+            if self.hevc_444.swap(false, Ordering::AcqRel) {
+                platform::notify_capture_controls();
+            }
             return true;
         };
         let accepted = encoder.set_codec(codec);
         #[cfg(target_os = "macos")]
         if accepted {
-            self.hevc_444
-                .store(codec == VideoCodec::Hevc444, Ordering::Release);
+            let wants_444 = codec == VideoCodec::Hevc444;
+            if self.hevc_444.swap(wants_444, Ordering::AcqRel) != wants_444 {
+                platform::notify_capture_controls();
+            }
         }
         accepted
     }
@@ -463,20 +483,16 @@ impl DirectCapture {
     /// The controller accepted an encoded video frame of `encoded_bytes` at `at_us`.
     pub fn accepted(&self, at_us: i64, encoded_bytes: u64) {
         self.accepted_us.fetch_max(at_us, Ordering::AcqRel);
-        let mut encoded = self
-            .accepted_encoded
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        encoded.0 = encoded.0.saturating_add(1);
-        encoded.1 = encoded.1.saturating_add(encoded_bytes);
+        self.accepted_bytes
+            .fetch_add(encoded_bytes, Ordering::Relaxed);
+        self.accepted_frames.fetch_add(1, Ordering::Release);
     }
 
     /// Cumulative `(frames, encoded_bytes)` accepted by the controller for this capture.
     pub fn accepted_totals(&self) -> (u64, u64) {
-        *self
-            .accepted_encoded
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        let frames = self.accepted_frames.load(Ordering::Acquire);
+        let bytes = self.accepted_bytes.load(Ordering::Relaxed);
+        (frames, bytes)
     }
 
     /// The encoder failed or stalled; returns true, so the caller wakes the worker.
@@ -1469,6 +1485,7 @@ mod answer_tests {
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     /// The native host reads the channel as the Rust host does: a development host without
     /// preferences answers Direct media, and one built for release, or for no channel at all,
@@ -2426,6 +2443,7 @@ pub(crate) mod tests {
 ))]
 mod sound_opt_in_tests {
     use super::*;
+    use std::sync::Mutex;
 
     struct SimpleLane(Arc<Mutex<Vec<String>>>);
 

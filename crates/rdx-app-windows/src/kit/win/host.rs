@@ -69,6 +69,7 @@ pub struct Host {
     is_tracking_leave: Cell<bool>,
     is_capturing: Cell<bool>,
     is_closed: Cell<bool>,
+    invalidates_window: Cell<bool>,
     notify_error: RefCell<Option<Error>>,
 }
 
@@ -150,12 +151,15 @@ impl Host {
             is_tracking_leave: Cell::new(false),
             is_capturing: Cell::new(false),
             is_closed: Cell::new(false),
+            invalidates_window: Cell::new(true),
             notify_error: RefCell::new(None),
         })
     }
 
-    /// Changes the kit, then does what the change asks of the window. Use it to add and
-    /// change controls.
+    pub fn set_invalidates_window(&self, invalidates: bool) {
+        self.invalidates_window.set(invalidates);
+    }
+
     pub fn update<R>(&self, f: impl FnOnce(&mut Kit) -> R) -> R {
         let value = f(&mut self.kit.borrow_mut());
         self.settle();
@@ -466,21 +470,23 @@ impl Host {
         Handled::default()
     }
 
-    /// Publishes the kit's new state and does what it asks of the window.
     fn settle(&self) {
         let (actions, flush) = {
             let mut kit = self.kit.borrow_mut();
             (kit.take_host_actions(), kit.flush())
         };
-        self.shared.publish(Arc::clone(&flush.snapshot));
-        if let Err(error) = uia::raise(&self.shared, &flush.automation) {
-            *self.notify_error.borrow_mut() = Some(error);
+        if flush.repaint || !flush.automation.is_empty() {
+            self.shared.publish(Arc::clone(&flush.snapshot));
+        }
+        if !flush.automation.is_empty() {
+            if let Err(error) = uia::raise(&self.shared, &flush.automation) {
+                *self.notify_error.borrow_mut() = Some(error);
+            }
         }
         for action in actions {
             self.carry_out(action);
         }
-        if flush.repaint {
-            // SAFETY: asks for a repaint of this host's window; it does not block.
+        if flush.repaint && self.invalidates_window.get() {
             let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
         }
     }

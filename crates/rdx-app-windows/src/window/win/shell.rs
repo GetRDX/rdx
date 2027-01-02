@@ -365,6 +365,7 @@ pub struct Shell {
     is_active: Cell<bool>,
     is_minimised: Cell<bool>,
     client: Cell<Size>,
+    resize_generation: Cell<u64>,
     placement: Cell<Option<Placement>>,
     restore: Cell<Option<Restore>>,
     keys: RefCell<RawKeys>,
@@ -698,6 +699,7 @@ impl Shell {
                 width: 0,
                 height: 0,
             }),
+            resize_generation: Cell::new(0),
             placement: Cell::default(),
             restore: Cell::default(),
             keys: RefCell::default(),
@@ -1475,6 +1477,8 @@ impl Shell {
         self.chrome.escape();
         if self.is_app_look() && self.chrome.unpin(now_ms()) {
             self.refresh_chrome();
+        } else {
+            self.repaint_chrome(now_ms());
         }
         self.focus.borrow_mut().left_pill();
         self.sync_keyboard();
@@ -1658,10 +1662,10 @@ impl Shell {
             return;
         }
         if self.was_over_chrome.replace(false) {
-            // The kit forgets what the pointer was over.
             let _ = self
                 .chrome
                 .pointer(WM_MOUSEMOVE, WPARAM(0), outside_lparam(), now);
+            self.repaint_chrome(now);
         }
         if let (Some(session), Some((x, y))) = (self.session(), self.wire(at)) {
             self.last_point.set((x, y));
@@ -2849,11 +2853,12 @@ impl Shell {
                 height: u32::try_from(client.bottom - client.top).unwrap_or(0),
             };
             self.client.set(size);
+            self.resize_generation
+                .set(self.resize_generation.get().wrapping_add(1));
             self.place();
             self.send_viewport();
             self.app_resized(size);
             let picture = self.placement().map(|placement| {
-                // SAFETY: a plain query of this thread's own window.
                 let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
                 rdx_app_windows::kit::Rect::new(
                     placement.x / scale,
@@ -2880,9 +2885,7 @@ impl Shell {
         self.ask_display(is_moved(event));
     }
 
-    /// The window moved or changed: tells the presenter when it is on another monitor.
     fn moved(&self) {
-        // SAFETY: a plain query of this thread's own window.
         let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
         let is_other = self.monitor.borrow_mut().seen(monitor.0 as isize);
         if is_other {
@@ -2900,21 +2903,9 @@ impl Shell {
 
     fn dpi_changed(&self, wparam: WPARAM, lparam: LPARAM) {
         let dpi = u32::from(wparam.0 as u16);
-        let client = self.client.get();
-        // The kit knows the new scale before the window is resized to it.
-        let rescaled = self.chrome.scale_changed(
-            dpi,
-            (
-                i32::try_from(client.width).unwrap_or(0),
-                i32::try_from(client.height).unwrap_or(0),
-            ),
-            now_ms(),
-        );
-        self.chrome_outcome("scale", rescaled);
-        // SAFETY: for this message the system passes the rectangle it suggests.
+        let before_resize = self.resize_generation.get();
         let suggested = unsafe { *(lparam.0 as *const RECT) };
         let apply_suggested = || {
-            // SAFETY: this thread's own window.
             let _ = unsafe {
                 SetWindowPos(
                     self.hwnd,
@@ -2927,10 +2918,40 @@ impl Shell {
                 )
             };
         };
-        if self.is_app_look() {
-            self.app_rescaled(apply_suggested);
-        } else if !self.is_fullscreen() {
-            apply_suggested();
+        if self.is_fullscreen() {
+            let client = self.client.get();
+            let rescaled = self.chrome.scale_changed(
+                dpi,
+                (
+                    i32::try_from(client.width).unwrap_or(0),
+                    i32::try_from(client.height).unwrap_or(0),
+                ),
+                now_ms(),
+            );
+            self.chrome_outcome("scale", rescaled);
+            self.place();
+            self.repaint_chrome(now_ms());
+        } else {
+            self.chrome.set_scale(dpi);
+            if self.is_app_look() {
+                self.app_rescaled(apply_suggested);
+            } else {
+                apply_suggested();
+            }
+            if self.resize_generation.get() == before_resize {
+                let client = self.client.get();
+                let rescaled = self.chrome.scale_changed(
+                    dpi,
+                    (
+                        i32::try_from(client.width).unwrap_or(0),
+                        i32::try_from(client.height).unwrap_or(0),
+                    ),
+                    now_ms(),
+                );
+                self.chrome_outcome("scale", rescaled);
+                self.place();
+                self.repaint_chrome(now_ms());
+            }
         }
         self.remake_cursors();
         self.display(DisplayEvent::DpiChanged);
@@ -3045,6 +3066,7 @@ impl Shell {
             .fullscreen_entered(is_presenting, self.has_focus.get());
         if is_taken {
             self.chrome.escape();
+            self.repaint_chrome(now_ms());
             self.sync_keyboard();
             self.focus_view(true);
         }

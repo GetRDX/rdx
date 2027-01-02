@@ -496,6 +496,7 @@ struct Session {
     upload: Upload,
     coded_width: u32,
     coded_height: u32,
+    applied_rate: Option<Rate>,
 }
 
 impl Session {
@@ -519,6 +520,7 @@ impl Session {
             upload: Upload::Derive,
             coded_width,
             coded_height,
+            applied_rate: None,
         };
         let mut attributes = vec![
             VAConfigAttrib {
@@ -697,7 +699,10 @@ impl Session {
                 &sequence,
             )?);
         }
-        self.push_rate_control(&mut buffers, plan.rate)?;
+        let send_rate = needs_rate_control(self.applied_rate, plan.rate, plan.idr);
+        if send_rate {
+            self.push_rate_control(&mut buffers, plan.rate)?;
+        }
         if let Some((sps, pps)) = &plan.parameter_sets {
             self.push_packed(&mut buffers, VA_ENC_PACKED_HEADER_TYPE_SEQUENCE, sps, true)?;
             self.push_packed(&mut buffers, VA_ENC_PACKED_HEADER_TYPE_PICTURE, pps, true)?;
@@ -713,7 +718,11 @@ impl Session {
             self.va
                 .buffer(self.context, VA_ENC_SLICE_PARAMETER_BUFFER_TYPE, &slice)?,
         );
-        self.submit_and_read(buffers)
+        let output = self.submit_and_read(buffers)?;
+        if send_rate {
+            self.applied_rate = Some(plan.rate);
+        }
+        Ok(output)
     }
 
     fn encode_hevc(&mut self, plan: &HevcFramePlan, intra_period: u32) -> Result<Vec<u8>, Error> {
@@ -744,7 +753,10 @@ impl Session {
                 &seq,
             )?);
         }
-        self.push_rate_control(&mut buffers, plan.rate)?;
+        let send_rate = needs_rate_control(self.applied_rate, plan.rate, plan.idr);
+        if send_rate {
+            self.push_rate_control(&mut buffers, plan.rate)?;
+        }
         if let Some((vps, sps, pps)) = &plan.parameter_sets {
             self.push_packed(&mut buffers, VA_ENC_PACKED_HEADER_TYPE_SEQUENCE, vps, true)?;
             self.push_packed(&mut buffers, VA_ENC_PACKED_HEADER_TYPE_SEQUENCE, sps, true)?;
@@ -814,7 +826,11 @@ impl Session {
             self.va
                 .buffer(self.context, VA_ENC_SLICE_PARAMETER_BUFFER_TYPE, &slice)?,
         );
-        self.submit_and_read(buffers)
+        let output = self.submit_and_read(buffers)?;
+        if send_rate {
+            self.applied_rate = Some(plan.rate);
+        }
+        Ok(output)
     }
 
     fn encode_av1(
@@ -847,7 +863,10 @@ impl Session {
                 &seq,
             )?);
         }
-        self.push_rate_control(&mut buffers, plan.rate)?;
+        let send_rate = needs_rate_control(self.applied_rate, plan.rate, plan.is_key);
+        if send_rate {
+            self.push_rate_control(&mut buffers, plan.rate)?;
+        }
         if let Some(seq_obu) = &plan.sequence_header_obu {
             let td = write_temporal_delimiter();
             let mut packed_seq = Vec::with_capacity(td.len() + seq_obu.len());
@@ -944,7 +963,11 @@ impl Session {
             self.va
                 .buffer(self.context, VA_ENC_SLICE_PARAMETER_BUFFER_TYPE, &tg)?,
         );
-        self.submit_and_read(buffers)
+        let output = self.submit_and_read(buffers)?;
+        if send_rate {
+            self.applied_rate = Some(plan.rate);
+        }
+        Ok(output)
     }
 
     /// Rate control, frame rate and HRD, sent with every frame so a new rate applies at once.
@@ -1112,6 +1135,10 @@ impl Session {
         }
         Ok(data)
     }
+}
+
+fn needs_rate_control(applied: Option<Rate>, next: Rate, is_key: bool) -> bool {
+    is_key || applied != Some(next)
 }
 
 impl Drop for Session {
@@ -1342,5 +1369,21 @@ mod tests {
                 Err(Error::Driver(_))
             ));
         }
+    }
+
+    #[test]
+    fn needs_rate_control_skips_unchanged_p_frames() {
+        let rate_a = Rate::new(8_000_000, 60, 36).unwrap();
+        let rate_b = Rate::new(12_000_000, 60, 36).unwrap();
+        let rate_fps = Rate::new(8_000_000, 120, 36).unwrap();
+        let rate_qp = Rate::new(8_000_000, 60, 40).unwrap();
+
+        assert!(needs_rate_control(None, rate_a, false));
+        assert!(needs_rate_control(None, rate_a, true));
+        assert!(!needs_rate_control(Some(rate_a), rate_a, false));
+        assert!(needs_rate_control(Some(rate_a), rate_a, true));
+        assert!(needs_rate_control(Some(rate_a), rate_b, false));
+        assert!(needs_rate_control(Some(rate_a), rate_fps, false));
+        assert!(needs_rate_control(Some(rate_a), rate_qp, false));
     }
 }

@@ -3,8 +3,10 @@
 //! context supports DMA-BUF import, surfaces are exported zero-copy via `vaExportSurfaceHandle`
 //! with automatic fallback to CPU NV12 readback.
 
+use std::sync::Arc;
+
 use crate::colour::Colour;
-use crate::decode::{DecodeError, DmabufFrame, DmabufPlane, Picture, VideoDecoder};
+use crate::decode::{DecodeError, DmabufFrame, DmabufPlane, Nv12Pool, Picture, VideoDecoder};
 use rdx_vaapi::{Codec, DecodedPicture, Decoder, Error, StreamError};
 use rdx_viewer_core::frame_sink::{
     RDX_FRAME_CODEC_AV1, RDX_FRAME_CODEC_H264, RDX_FRAME_CODEC_HEVC,
@@ -13,6 +15,7 @@ use rdx_viewer_core::frame_sink::{
 pub struct VaapiDecoder {
     decoder: Decoder,
     dmabuf_output: bool,
+    pool: Arc<Nv12Pool>,
 }
 
 impl VaapiDecoder {
@@ -23,6 +26,7 @@ impl VaapiDecoder {
             .map(|decoder| VaapiDecoder {
                 decoder,
                 dmabuf_output: false,
+                pool: Arc::new(Nv12Pool::default()),
             })
             .map_err(|error| error.to_string())
     }
@@ -66,19 +70,24 @@ fn map_plane(plane: rdx_vaapi::DmabufPlane) -> DmabufPlane {
     }
 }
 
-fn cpu_picture(picture: rdx_vaapi::Nv12Picture) -> Picture {
-    Picture::cpu(
+fn cpu_picture(picture: rdx_vaapi::Nv12Picture, pool: &Arc<Nv12Pool>) -> Picture {
+    Picture::cpu_pooled(
         picture.width,
         picture.height,
         picture.data,
         Colour::from_stream(picture.colour.matrix, picture.colour.full_range),
+        Arc::clone(pool),
     )
 }
 
 impl VideoDecoder for VaapiDecoder {
     fn decode(&mut self, access_unit: &[u8]) -> Result<Option<Picture>, DecodeError> {
+        let pool = &self.pool;
         if self.dmabuf_output {
-            return match self.decoder.decode_dmabuf(access_unit) {
+            return match self
+                .decoder
+                .decode_dmabuf_with_buffer(access_unit, |needed| pool.take(needed))
+            {
                 Ok(Some(DecodedPicture::Dmabuf(picture))) => {
                     Ok(Some(Picture::Dmabuf(DmabufFrame {
                         session_id: picture.session_id,
@@ -99,13 +108,16 @@ impl VideoDecoder for VaapiDecoder {
                         lease: picture.lease,
                     })))
                 }
-                Ok(Some(DecodedPicture::Cpu(picture))) => Ok(Some(cpu_picture(picture))),
+                Ok(Some(DecodedPicture::Cpu(picture))) => Ok(Some(cpu_picture(picture, pool))),
                 Ok(None) => Ok(None),
                 Err(error) => Err(map_error(error)),
             };
         }
-        match self.decoder.decode(access_unit) {
-            Ok(picture) => Ok(picture.map(cpu_picture)),
+        match self
+            .decoder
+            .decode_with_buffer(access_unit, |needed| pool.take(needed))
+        {
+            Ok(picture) => Ok(picture.map(|pic| cpu_picture(pic, pool))),
             Err(error) => Err(map_error(error)),
         }
     }

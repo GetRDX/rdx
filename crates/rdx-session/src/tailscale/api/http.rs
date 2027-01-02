@@ -57,7 +57,7 @@ pub(super) fn whois(proto: Proto, about: Subject) -> String {
 
 /// The path and query of the subscription to Tailscale's notification bus, with `mask` as
 /// the server reads it: a decimal number.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(super) fn watch_bus(mask: u64) -> String {
     format!("/localapi/v0/watch-ipn-bus?mask={mask}")
 }
@@ -117,7 +117,7 @@ where
 
 /// The lines of a reply that does not end: a 200 whose chunked body the server goes on
 /// writing, one line at a time. Nothing here says what a line holds.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(super) struct Lines<'a, S> {
     incoming: Incoming<'a, S>,
     /// How much of the chunk that is being read is still to come.
@@ -126,7 +126,7 @@ pub(super) struct Lines<'a, S> {
     is_between_chunks: bool,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 impl<'a, S> Lines<'a, S>
 where
     S: AsyncRead + Unpin,
@@ -352,7 +352,7 @@ where
 
     /// Moves bytes to `into` up to and with the next line feed, and no more than `most` of
     /// them. Whether the line feed was among them.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     async fn up_to_line_feed(&mut self, most: usize, into: &mut Vec<u8>) -> Result<bool, NoAnswer> {
         if self.at == self.bytes.len() {
             self.more().await?;

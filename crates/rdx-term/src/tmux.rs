@@ -1,9 +1,10 @@
 //! Running tmux: argv only, never a shell; `TMUX` and `TMUX_PANE` removed so an inherited
 //! pane never chooses the server; stdout and stderr bounded; every command timed out.
 
-use std::io::Read;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,6 @@ use crate::error::HelperError;
 const MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 /// One command's stderr that is kept; the rest is read and dropped.
 const MAX_STDERR_BYTES: usize = 64 * 1024;
-const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// What a finished tmux command printed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,83 +80,189 @@ impl Tmux {
     }
 }
 
-/// Runs `command` to its end or its timeout, reading both pipes on their own threads so
-/// neither can fill and stall the child.
+fn set_nonblocking(fd: libc::c_int) -> Result<(), HelperError> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(HelperError::new(
+            "tmux_spawn_failed",
+            "tmux could not be started",
+        ));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0 {
+        return Err(HelperError::new(
+            "tmux_spawn_failed",
+            "tmux could not be started",
+        ));
+    }
+    Ok(())
+}
+
+struct PipeCollector<R> {
+    pipe: Option<R>,
+    kept: Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl<R: Read + AsRawFd> PipeCollector<R> {
+    fn new(pipe: Option<R>, limit: usize) -> Result<Self, HelperError> {
+        if let Some(pipe) = &pipe {
+            set_nonblocking(pipe.as_raw_fd())?;
+        }
+        Ok(Self {
+            pipe,
+            kept: Vec::new(),
+            limit,
+            overflowed: false,
+        })
+    }
+
+    fn fd(&self) -> Option<libc::c_int> {
+        self.pipe.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    fn drain(&mut self, buffer: &mut [u8]) {
+        let Some(pipe) = self.pipe.as_mut() else {
+            return;
+        };
+        loop {
+            match pipe.read(buffer) {
+                Ok(0) => {
+                    self.pipe = None;
+                    return;
+                }
+                Ok(read) => {
+                    let room = self.limit - self.kept.len();
+                    self.kept.extend_from_slice(&buffer[..read.min(room)]);
+                    self.overflowed |= read > room;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                Err(_) => {
+                    self.pipe = None;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn kill_and_reap(child: &mut Child) -> Result<(), HelperError> {
+    let failed_wait = || HelperError::new("tmux_spawn_failed", "tmux could not be waited for");
+    let _ = child.kill();
+    child.wait().map_err(|_| failed_wait())?;
+    Ok(())
+}
+
 fn run_bounded(mut command: Command, timeout: Duration) -> Result<CommandOutput, HelperError> {
     let mut child = command.spawn().map_err(|error| match error.kind() {
-        std::io::ErrorKind::NotFound => {
+        io::ErrorKind::NotFound => {
             HelperError::new("tmux_not_found", "tmux is not installed on this host")
         }
         _ => HelperError::new("tmux_spawn_failed", "tmux could not be started"),
     })?;
-    let stdout = child
-        .stdout
-        .take()
-        .map(read_on_thread::<ChildStdout>(MAX_STDOUT_BYTES));
-    let stderr = child
-        .stderr
-        .take()
-        .map(read_on_thread::<ChildStderr>(MAX_STDERR_BYTES));
-    let finished = wait_until(&mut child, Instant::now() + timeout);
-    let stdout = stdout.map(join_reader).unwrap_or_default();
-    let stderr = stderr.map(join_reader).unwrap_or_default();
-    let success = finished?;
-    if stdout.1 {
+    let mut stdout = match PipeCollector::new(child.stdout.take(), MAX_STDOUT_BYTES) {
+        Ok(collector) => collector,
+        Err(error) => {
+            let _ = kill_and_reap(&mut child);
+            return Err(error);
+        }
+    };
+    let mut stderr = match PipeCollector::new(child.stderr.take(), MAX_STDERR_BYTES) {
+        Ok(collector) => collector,
+        Err(error) => {
+            let _ = kill_and_reap(&mut child);
+            return Err(error);
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    let mut buffer = [0_u8; 16 * 1024];
+    while stdout.fd().is_some() || stderr.fd().is_some() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            kill_and_reap(&mut child)?;
+            return Err(HelperError::new("tmux_timeout", "tmux command timed out"));
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let mut count = 0;
+        let mut stdout_idx = None;
+        let mut stderr_idx = None;
+        if let Some(fd) = stdout.fd() {
+            fds[count].fd = fd;
+            stdout_idx = Some(count);
+            count += 1;
+        }
+        if let Some(fd) = stderr.fd() {
+            fds[count].fd = fd;
+            stderr_idx = Some(count);
+            count += 1;
+        }
+        let millis = remaining.as_millis().min(i32::MAX as u128) as i32;
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, millis.max(1)) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = kill_and_reap(&mut child);
+            return Err(HelperError::new(
+                "tmux_spawn_failed",
+                "tmux could not be waited for",
+            ));
+        }
+        if ready == 0 {
+            kill_and_reap(&mut child)?;
+            return Err(HelperError::new("tmux_timeout", "tmux command timed out"));
+        }
+        if let Some(idx) = stdout_idx {
+            if fds[idx].revents != 0 {
+                stdout.drain(&mut buffer);
+            }
+        }
+        if let Some(idx) = stderr_idx {
+            if fds[idx].revents != 0 {
+                stderr.drain(&mut buffer);
+            }
+        }
+    }
+    let success = wait_until(&mut child, deadline)?;
+    if stdout.overflowed {
         return Err(HelperError::new(
             "tmux_output_too_large",
             "tmux command output exceeded the size limit",
         ));
     }
     Ok(CommandOutput {
-        stdout: stdout.0,
-        stderr: stderr.0,
+        stdout: stdout.kept,
+        stderr: stderr.kept,
         success,
     })
 }
 
-/// The child's success, or `tmux_timeout` after killing it at `deadline`.
 fn wait_until(child: &mut Child, deadline: Instant) -> Result<bool, HelperError> {
     let failed_wait = || HelperError::new("tmux_spawn_failed", "tmux could not be waited for");
+    let mut backoff = Duration::from_micros(250);
     loop {
         if let Some(status) = child.try_wait().map_err(|_| failed_wait())? {
             return Ok(status.success());
         }
-        if Instant::now() >= deadline {
-            // The child may have exited since `try_wait`; either way it is reaped here.
-            let _ = child.kill();
-            child.wait().map_err(|_| failed_wait())?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            kill_and_reap(child)?;
             return Err(HelperError::new("tmux_timeout", "tmux command timed out"));
         }
-        thread::sleep(EXIT_POLL_INTERVAL);
+        thread::sleep(backoff.min(remaining));
+        backoff = (backoff * 2).min(Duration::from_millis(5));
     }
-}
-
-type Reader = thread::JoinHandle<(Vec<u8>, bool)>;
-
-/// Reads a pipe to its end on a new thread, keeping at most `limit` bytes and saying
-/// whether more arrived.
-fn read_on_thread<R: Read + Send + 'static>(limit: usize) -> impl FnOnce(R) -> Reader {
-    move |mut pipe| {
-        thread::spawn(move || {
-            let mut kept = Vec::new();
-            let mut overflowed = false;
-            let mut buffer = [0_u8; 16 * 1024];
-            loop {
-                match pipe.read(&mut buffer) {
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => {
-                        let room = limit - kept.len();
-                        kept.extend_from_slice(&buffer[..read.min(room)]);
-                        overflowed |= read > room;
-                    }
-                }
-            }
-            (kept, overflowed)
-        })
-    }
-}
-
-fn join_reader(reader: Reader) -> (Vec<u8>, bool) {
-    reader.join().unwrap_or_default()
 }

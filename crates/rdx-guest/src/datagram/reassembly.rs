@@ -4,11 +4,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use rdx_datagram::{fec::reconstruct, ShardHeader};
+use rdx_datagram::{fec::RsDecoder, ShardHeader};
 
 use super::packet::{
     coordinated_recovery_frames, observe_frame_interval, recovery_return_margin_us, FramePrefix,
-    MAX_BLOB, NACK_MAX_INDICES, PREFIX_LEN, RECOVERY_FRAMES_MIN,
+    MAX_BLOB, NACK_MAX_INDICES, PREFIX_LEN, RECOVERY_FRAMES_MAX, RECOVERY_FRAMES_MIN,
 };
 
 pub(crate) const REASSEMBLY_FRAMES: usize = RECOVERY_FRAMES_MIN;
@@ -102,9 +102,105 @@ impl Output {
     }
 }
 
+const SLAB_POOL_MAX_SINGLE: usize = 2 * 1024 * 1024;
+const SLAB_POOL_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+struct SlabPool {
+    slabs: Vec<Vec<u8>>,
+    retained_bytes: usize,
+    max_retained: usize,
+}
+
+impl Default for SlabPool {
+    fn default() -> Self {
+        Self {
+            slabs: Vec::new(),
+            retained_bytes: 0,
+            max_retained: SLAB_POOL_MAX_BYTES,
+        }
+    }
+}
+
+impl SlabPool {
+    fn acquire(&mut self, min_bytes: usize, max_bytes: usize) -> Vec<u8> {
+        let pick = self
+            .slabs
+            .iter()
+            .enumerate()
+            .filter(|(_, buf)| {
+                let cap = buf.capacity();
+                cap >= min_bytes && cap <= max_bytes
+            })
+            .min_by_key(|(_, buf)| buf.capacity())
+            .map(|(i, _)| i)
+            .or_else(|| {
+                self.slabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, buf)| buf.capacity() <= max_bytes)
+                    .max_by_key(|(_, buf)| buf.capacity())
+                    .map(|(i, _)| i)
+            });
+        if let Some(index) = pick {
+            let buf = self.slabs.swap_remove(index);
+            self.retained_bytes = self.retained_bytes.saturating_sub(buf.capacity());
+            buf
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn release(&mut self, buf: Vec<u8>) {
+        let cap = buf.capacity();
+        if cap == 0 || cap > SLAB_POOL_MAX_SINGLE {
+            return;
+        }
+        if self.slabs.len() >= RECOVERY_FRAMES_MAX
+            || self.retained_bytes.saturating_add(cap) > self.max_retained
+        {
+            return;
+        }
+        self.retained_bytes += cap;
+        self.slabs.push(buf);
+    }
+
+    fn set_max_retained(&mut self, max_retained: usize) {
+        self.max_retained = max_retained.min(SLAB_POOL_MAX_BYTES);
+        while self.retained_bytes > self.max_retained {
+            let Some(buf) = self.slabs.pop() else {
+                self.retained_bytes = 0;
+                break;
+            };
+            self.retained_bytes = self.retained_bytes.saturating_sub(buf.capacity());
+        }
+    }
+}
+
+#[inline]
+fn bitset(bits: usize) -> Vec<u64> {
+    vec![0u64; bits.div_ceil(64)]
+}
+
+#[inline]
+fn has_bit(bits: &[u64], index: usize) -> bool {
+    let (word, bit) = (index / 64, 1u64 << (index % 64));
+    bits.get(word).is_some_and(|w| w & bit != 0)
+}
+
+#[inline]
+fn set_bit(bits: &mut [u64], index: usize) {
+    let (word, bit) = (index / 64, 1u64 << (index % 64));
+    if let Some(w) = bits.get_mut(word) {
+        *w |= bit;
+    }
+}
+
 struct Asm {
     first: ShardHeader,
-    shards: Vec<Option<Box<[u8]>>>,
+    slab: Vec<u8>,
+    present: Vec<u64>,
+    shard_indices: Vec<u16>,
+    in_order_data: bool,
     received: usize,
     /// Unique non-retransmitted (`VIDEO`) shards received, reported in `FEEDBACK` so `Parity`
     /// adapts to real pre-FEC packet loss instead of being blinded by `VIDEO_RETX` shards.
@@ -123,10 +219,22 @@ struct Asm {
 }
 
 impl Asm {
-    fn new(first: ShardHeader, now: u64, newer_at: Option<u64>) -> Self {
+    fn new(
+        first: ShardHeader,
+        now: u64,
+        newer_at: Option<u64>,
+        shard_size: usize,
+        pool: &mut SlabPool,
+    ) -> Self {
+        let total = usize::from(first.k) + usize::from(first.m);
+        let expected_bytes = usize::from(first.k).saturating_mul(shard_size);
+        let max_slab = expected_bytes.saturating_mul(2).max(64 * 1024);
         Self {
             first,
-            shards: vec![None; usize::from(first.k) + usize::from(first.m)],
+            slab: pool.acquire(expected_bytes, max_slab),
+            present: bitset(total),
+            shard_indices: Vec::new(),
+            in_order_data: true,
             received: 0,
             original_received: 0,
             highest_index: 0,
@@ -139,6 +247,87 @@ impl Asm {
             last_send_us: first.send_us,
             excesses: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn has_shard(&self, index: usize) -> bool {
+        has_bit(&self.present, index)
+    }
+
+    fn write_shard(&mut self, index: usize, shard_size: usize, shard: &[u8]) {
+        let slot = self.shard_indices.len();
+        let end = (slot + 1) * shard_size;
+        let cap = self.slab.capacity();
+        if cap < end {
+            let max_needed = usize::from(self.first.k)
+                .saturating_mul(shard_size)
+                .max(end);
+            let target_cap = if cap == 0 {
+                end
+            } else {
+                cap.saturating_mul(2).max(end).min(max_needed)
+            };
+            let additional = target_cap.saturating_sub(self.slab.len());
+            self.slab.reserve_exact(additional);
+        }
+        if self.slab.len() < end {
+            self.slab.resize(end, 0);
+        }
+        if index != slot || index >= usize::from(self.first.k) {
+            self.in_order_data = false;
+        }
+        self.shard_indices.push(index as u16);
+        set_bit(&mut self.present, index);
+        let start = slot * shard_size;
+        let copy_len = shard.len().min(shard_size);
+        self.slab[start..start + copy_len].copy_from_slice(&shard[..copy_len]);
+        if copy_len < shard_size {
+            self.slab[start + copy_len..end].fill(0);
+        }
+    }
+
+    fn has_all_data_shards(&self) -> bool {
+        let k = usize::from(self.first.k);
+        let full_words = k / 64;
+        if self.present[..full_words].iter().any(|&w| w != u64::MAX) {
+            return false;
+        }
+        let rem = k % 64;
+        if rem != 0 {
+            let mask = (1u64 << rem) - 1;
+            if self.present[full_words] & mask != mask {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn reorder_data_in_place(&mut self, shard_size: usize) {
+        let k = usize::from(self.first.k);
+        if self.shard_indices.len() != k || self.slab.len() < k.saturating_mul(shard_size) {
+            return;
+        }
+        for slot in 0..k {
+            loop {
+                let target = usize::from(self.shard_indices[slot]);
+                if target == slot || target >= k {
+                    break;
+                }
+                if usize::from(self.shard_indices[target]) == target {
+                    break;
+                }
+                let (lo, hi) = if slot < target {
+                    (slot, target)
+                } else {
+                    (target, slot)
+                };
+                let (left, right) = self.slab.split_at_mut(hi * shard_size);
+                left[lo * shard_size..(lo + 1) * shard_size]
+                    .swap_with_slice(&mut right[..shard_size]);
+                self.shard_indices.swap(slot, target);
+            }
+        }
+        self.in_order_data = true;
     }
 
     /// Whether this frame is eligible for a 1-round shard NACK (incomplete and missing at most
@@ -157,15 +346,11 @@ impl Asm {
             return None;
         }
         let indices: Vec<u16> = (0..k)
-            .filter(|&i| self.shards[i].is_none())
+            .filter(|&i| !self.has_shard(i))
             .take(need)
             .map(|i| i as u16)
             .collect();
         (!indices.is_empty()).then_some(indices)
-    }
-
-    fn seen(&self) -> Vec<bool> {
-        self.shards.iter().map(Option::is_some).collect()
     }
 
     /// Direct §5.11: the arrival spread to `last_arrival` less the frame's stall time, at least 1.
@@ -221,7 +406,7 @@ struct Retiring {
     id: u32,
     /// The frame's first shard header, which every late shard must agree with (§5.4).
     first: ShardHeader,
-    seen: Vec<bool>,
+    seen: Vec<u64>,
     received: u32,
     expected: u32,
     highest_index: usize,
@@ -251,6 +436,8 @@ pub(crate) struct Counts {
 
 pub(crate) struct Reassembly {
     shard_size: usize,
+    slab_pool: SlabPool,
+    rs_decoder: RsDecoder,
     /// The SWITCH's F once read; before it frames are held and nothing is lost or delivered (§12.2).
     from: Option<u32>,
     next_expected: u32,
@@ -286,6 +473,8 @@ impl Reassembly {
     pub(crate) fn new(shard_size: usize) -> Self {
         Self {
             shard_size,
+            slab_pool: SlabPool::default(),
+            rs_decoder: RsDecoder::new(),
             from: None,
             next_expected: 0,
             exhausted: false,
@@ -478,7 +667,13 @@ impl Reassembly {
         self.exhausted = false;
         self.known_upto = from.saturating_sub(1);
         self.host_sent = self.host_sent.map(|(id, at)| (id, at.max(now)));
-        self.slots = self.slots.split_off(&from);
+        let kept = self.slots.split_off(&from);
+        let dropped = std::mem::replace(&mut self.slots, kept);
+        for (_, slot) in dropped {
+            if let Slot::Tracking(asm) = slot {
+                self.slab_pool.release(asm.slab);
+            }
+        }
         for slot in self.slots.values_mut() {
             if let Slot::Tracking(asm) = slot {
                 asm.first_arrival = asm.first_arrival.max(now);
@@ -545,6 +740,8 @@ impl Reassembly {
             let (frames, bytes) = self.held();
             let has_frame_room = !is_new_frame || frames < max_frames;
             if has_frame_room && bytes + self.shard_size <= REASSEMBLY_BYTES {
+                self.slab_pool
+                    .set_max_retained(REASSEMBLY_BYTES.saturating_sub(bytes + self.shard_size));
                 return true;
             }
             let oldest = self
@@ -620,10 +817,8 @@ impl Reassembly {
                     return Ok(());
                 }
                 let newer_at = self.newer_at_for(id, now);
-                self.slots.insert(
-                    id,
-                    Slot::Tracking(Box::new(Asm::new(header, now, newer_at))),
-                );
+                let asm = Asm::new(header, now, newer_at, self.shard_size, &mut self.slab_pool);
+                self.slots.insert(id, Slot::Tracking(Box::new(asm)));
             }
         }
         self.add_shard(now, header, shard, is_retx, output)?;
@@ -657,7 +852,7 @@ impl Reassembly {
         let id = header.frame_id;
         let index = usize::from(header.index);
         let is_duplicate =
-            matches!(self.slots.get(&id), Some(Slot::Tracking(asm)) if asm.shards[index].is_some());
+            matches!(self.slots.get(&id), Some(Slot::Tracking(asm)) if asm.has_shard(index));
         if is_duplicate || !self.make_room(now, false, output) {
             return Ok(());
         }
@@ -680,7 +875,7 @@ impl Reassembly {
         asm.last_send_us = header.send_us;
         asm.last_arrival = now;
         asm.highest_index = asm.highest_index.max(index);
-        asm.shards[index] = Some(shard.into());
+        asm.write_shard(index, self.shard_size, shard);
         asm.received += 1;
         if asm.received >= usize::from(asm.first.k) {
             return self.complete(now, id, header, output);
@@ -695,17 +890,72 @@ impl Reassembly {
         last: ShardHeader,
         output: &mut Output,
     ) -> Result<(), Damaged> {
-        let Some(Slot::Tracking(asm)) = self.slots.remove(&id) else {
+        let Some(Slot::Tracking(mut asm)) = self.slots.remove(&id) else {
             return Ok(());
         };
         let (k, m) = (usize::from(asm.first.k), usize::from(asm.first.m));
         let key = asm.first.is_key();
-        let mut blob = reconstruct(k, m, self.shard_size, &asm.shards).ok_or(Damaged)?;
-        blob.truncate(asm.first.frame_bytes as usize);
-        debug_assert!(blob.len() <= MAX_BLOB);
-        let prefix = FramePrefix::decode(&blob, key).ok_or(Damaged)?;
+        let data_bytes = k.checked_mul(self.shard_size).ok_or(Damaged)?;
+        let recovered_from_parity = !asm.has_all_data_shards();
+        let mut blob = if !recovered_from_parity {
+            if !asm.in_order_data {
+                asm.reorder_data_in_place(self.shard_size);
+            }
+            if asm.slab.len() < data_bytes {
+                self.slab_pool.release(asm.slab);
+                return Err(Damaged);
+            }
+            std::mem::take(&mut asm.slab)
+        } else {
+            let max_index = asm
+                .shard_indices
+                .iter()
+                .copied()
+                .max()
+                .map(usize::from)
+                .ok_or(Damaged)?;
+            let scratch_shards = max_index.checked_add(1).map(|n| n.max(k)).ok_or(Damaged)?;
+            let scratch_bytes = scratch_shards.checked_mul(self.shard_size).ok_or(Damaged)?;
+            let max_scratch = scratch_bytes.saturating_mul(2).max(64 * 1024);
+            let mut scratch = self.slab_pool.acquire(scratch_bytes, max_scratch);
+            if scratch.len() < scratch_bytes {
+                scratch.resize(scratch_bytes, 0);
+            }
+            for (slot, &index) in asm.shard_indices.iter().enumerate() {
+                let src_start = slot * self.shard_size;
+                let src_end = src_start + self.shard_size;
+                let dst_start = usize::from(index) * self.shard_size;
+                let dst_end = dst_start + self.shard_size;
+                if src_end > asm.slab.len() || dst_end > scratch.len() {
+                    self.slab_pool.release(std::mem::take(&mut asm.slab));
+                    self.slab_pool.release(scratch);
+                    return Err(Damaged);
+                }
+                scratch[dst_start..dst_end].copy_from_slice(&asm.slab[src_start..src_end]);
+            }
+            self.slab_pool.release(std::mem::take(&mut asm.slab));
+            if self
+                .rs_decoder
+                .reconstruct_in_place(k, m, self.shard_size, &mut scratch, &asm.present)
+                .is_none()
+            {
+                self.slab_pool.release(scratch);
+                return Err(Damaged);
+            }
+            scratch
+        };
+        let frame_bytes = (asm.first.frame_bytes as usize).min(data_bytes);
+        debug_assert!(frame_bytes <= MAX_BLOB);
+        let Some(prefix) = FramePrefix::decode(&blob[..frame_bytes], key) else {
+            self.slab_pool.release(blob);
+            return Err(Damaged);
+        };
+        if frame_bytes <= PREFIX_LEN {
+            self.slab_pool.release(blob);
+            return Err(Damaged);
+        }
         self.counts.frames_complete = self.counts.frames_complete.wrapping_add(1);
-        if asm.shards[..k].iter().any(Option::is_none) || asm.had_retx {
+        if recovered_from_parity || asm.had_retx {
             self.counts.frames_recovered = self.counts.frames_recovered.wrapping_add(1);
         }
         self.counts.last_complete_frame_id = self.counts.last_complete_frame_id.max(id);
@@ -725,17 +975,23 @@ impl Reassembly {
         self.retiring.push_back(Retiring {
             id,
             first: asm.first,
-            seen: asm.seen(),
+            seen: asm.present,
             received: asm.original_received as u32,
             expected: (k + m) as u32,
             highest_index: asm.highest_index,
             retire_at: now + RETIRE_AFTER_COMPLETE,
             lost: false,
         });
-        let access_unit = blob.split_off(PREFIX_LEN);
-        if access_unit.is_empty() {
-            return Err(Damaged);
-        }
+        let access_len = frame_bytes - PREFIX_LEN;
+        let access_unit = if blob.capacity() <= access_len.saturating_mul(2).max(64 * 1024) {
+            blob.copy_within(PREFIX_LEN..frame_bytes, 0);
+            blob.truncate(access_len);
+            blob
+        } else {
+            let out = blob[PREFIX_LEN..frame_bytes].to_vec();
+            self.slab_pool.release(blob);
+            out
+        };
         let frame = Delivered {
             id,
             prefix,
@@ -750,7 +1006,9 @@ impl Reassembly {
     /// the SWITCH no frame is lost (§12.2): one that makes room is dropped, and nothing is kept of it.
     fn lose(&mut self, id: u32, now: u64, output: &mut Output) {
         if self.from.is_none() {
-            self.slots.remove(&id);
+            if let Some(Slot::Tracking(asm)) = self.slots.remove(&id) {
+                self.slab_pool.release(asm.slab);
+            }
             return;
         }
         let Some(slot) = self.slots.get_mut(&id) else {
@@ -766,13 +1024,14 @@ impl Reassembly {
                 let entry = Retiring {
                     id,
                     first: asm.first,
-                    seen: asm.seen(),
+                    seen: std::mem::take(&mut asm.present),
                     received: asm.original_received as u32,
                     expected: (usize::from(asm.first.k) + usize::from(asm.first.m)) as u32,
                     highest_index: asm.highest_index,
                     retire_at: now + LOST_RETIRE_AFTER,
                     lost: true,
                 };
+                self.slab_pool.release(std::mem::take(&mut asm.slab));
                 self.counts.shards_received =
                     self.counts.shards_received.wrapping_add(entry.received);
                 self.counts.shards_expected = self
@@ -799,10 +1058,10 @@ impl Reassembly {
         if !entry.first.same_frame(header) {
             return Err(Damaged);
         }
-        if is_retx || index >= entry.seen.len() || entry.seen[index] {
+        if is_retx || index >= entry.expected as usize || has_bit(&entry.seen, index) {
             return Ok(());
         }
-        entry.seen[index] = true;
+        set_bit(&mut entry.seen, index);
         let before = entry.counted_expected();
         entry.received += 1;
         entry.highest_index = entry.highest_index.max(index);

@@ -52,6 +52,21 @@ const ICONS = {
   ],
   micMenu: ["M5 6.5L8 9.5L11 6.5"],
   pointerLock: ["M8 2.5V5", "M8 11V13.5", "M2.5 8H5", "M11 8H13.5", "M6.5 8A1.5 1.5 0 1 0 9.5 8A1.5 1.5 0 1 0 6.5 8"],
+  keyboard: [
+    "M2 4.5H14V11.5H2Z",
+    "M4.5 7H5.5",
+    "M7.5 7H8.5",
+    "M10.5 7H11.5",
+    "M5.5 9.5H10.5",
+  ],
+  eye: [
+    "M1.5 8C3 5 5.3 3.5 8 3.5C10.7 3.5 13 5 14.5 8C13 11 10.7 12.5 8 12.5C5.3 12.5 3 11 1.5 8Z",
+    "M6.5 8A1.5 1.5 0 1 0 9.5 8A1.5 1.5 0 1 0 6.5 8",
+  ],
+  eyeOff: [
+    "M1.5 8C3 5 5.3 3.5 8 3.5C10.7 3.5 13 5 14.5 8C13 11 10.7 12.5 8 12.5C5.3 12.5 3 11 1.5 8Z",
+    "M2.5 2.5L13.5 13.5",
+  ],
 };
 
 function icon(name) {
@@ -87,9 +102,6 @@ function figure(value, digits, unit = "") {
   return value === null ? NO_FIGURE : `${value.toFixed(digits)}${unit}`;
 }
 
-/// `onDisconnect()` runs when the person presses Disconnect; `getStats(now)` gives the figures
-/// of the session now, or null before there is one; `onCopyDiagnostics()` returns the
-/// privacy-safe diagnostics text snapshot to copy.
 export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundToggle, onCopyDiagnostics = null, onStatsOpenChange = null }) {
   let quality = null;
   let qualityWords = null;
@@ -110,16 +122,47 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
   pill.setAttribute("aria-label", "Session controls");
   const hint = make("p", "hint");
   const popover = make("div", "stats");
-  const card = make("div", "card");
-  card.setAttribute("role", "dialog");
-  card.setAttribute("aria-modal", "true");
-  // What Escape runs on the current card: its `isCancel` action, if it has one.
+  const card = make("dialog", "card");
   let cancelAction = null;
-  // Each card shown has its own number, so that a card shown over another is not hidden for the one it
-  // replaced.
   let cardShown = 0;
+
+  function openCard() {
+    card.hidden = false;
+    if (typeof card.showModal === "function") {
+      if (!card.open) {
+        try {
+          card.showModal();
+        } catch (_error) {
+          card.setAttribute("open", "");
+          card.open = true;
+        }
+      }
+    } else {
+      card.setAttribute("open", "");
+      card.open = true;
+    }
+  }
+
+  function closeCard() {
+    if (typeof card.close === "function" && card.open) {
+      try {
+        card.close();
+      } catch (_error) {
+      }
+    }
+    card.removeAttribute("open");
+    card.open = false;
+    card.hidden = true;
+  }
+
+  card.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    if (cancelAction !== null) {
+      cancelAction.run();
+    }
+  });
   card.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && cancelAction !== null) {
+    if (event.key === "Escape" && !event.defaultPrevented && cancelAction !== null) {
       event.preventDefault();
       cancelAction.run();
     }
@@ -142,13 +185,25 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
   micMenuButton.setAttribute("aria-haspopup", "true");
   micMenuButton.setAttribute("aria-expanded", "false");
   micMenuButton.hidden = true;
+  const keyboardButton = button("keyboard-toggle", "Keyboard", "keyboard");
+  keyboardButton.setAttribute("aria-pressed", "false");
+  keyboardButton.hidden = true;
+  const imeInput = make("input", "ime-input");
+  imeInput.setAttribute("type", "text");
+  imeInput.setAttribute("autocomplete", "off");
+  imeInput.setAttribute("autocorrect", "off");
+  imeInput.setAttribute("autocapitalize", "off");
+  imeInput.setAttribute("spellcheck", "false");
+  imeInput.setAttribute("enterkeyhint", "send");
+  imeInput.setAttribute("aria-label", "Remote keyboard");
+  imeInput.tabIndex = -1;
   const pointerLockButton = button("", "Pointer lock, off", "pointerLock");
   pointerLockButton.setAttribute("title", POINTER_LOCK_TITLE_OFF);
   pointerLockButton.setAttribute("aria-pressed", "false");
   pointerLockButton.hidden = true;
   let isPointerLockOn = false;
   const disconnect = button("disconnect", "Disconnect", "disconnect");
-  pill.append(qualityButton, soundToggle, micToggle, micMenuButton, pointerLockButton, statistics);
+  pill.append(qualityButton, soundToggle, micToggle, micMenuButton, keyboardButton, pointerLockButton, statistics);
   let fullscreen = null;
   if (document.fullscreenEnabled) {
     fullscreen = button("", "Fullscreen, off", "enterFullscreen");
@@ -204,8 +259,6 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
   micRows.append(micActions, micModeRow, micDeviceRow, micNoiseRow, micNoiseNote, micNote);
   micPanel.append(micHeader, micRows);
   document.body.append(qualityPanel, micPanel);
-  // A browser plays no sound before the person asks, so sound the host offers waits behind this,
-  // in plain sight rather than in the pill that hides.
   const sound = make("button", "sound");
   const soundLabel = make("span");
   soundLabel.textContent = SOUND_LABEL;
@@ -214,42 +267,41 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
   sound.append(icon("sound"), soundLabel);
   sound.hidden = true;
   let onSound = null;
-  // The offer of the route without the proxy in mid-session: a control in plain sight that the person
-  // presses, never a card that opens by itself and would take the keys typed into the picture. It belongs to
-  // the page load, so a new stream connection keeps it.
   const routeOffer = make("button", "route-offer");
   routeOffer.setAttribute("type", "button");
   routeOffer.setAttribute("aria-haspopup", "dialog");
   routeOffer.hidden = true;
   let onRoute = null;
-  // While a session is on the direct route: a line that says so, and the control that leaves it for the
-  // protected route, pressed once.
+  const routePill = make("div", "status-pill route-pill");
+  routePill.hidden = true;
   const routeOn = make("p", "route-on");
   routeOn.setAttribute("role", "status");
   routeOn.hidden = true;
   const routeSwitch = make("button", "route-switch");
   routeSwitch.setAttribute("type", "button");
   routeSwitch.hidden = true;
+  routePill.append(routeOn, routeSwitch);
   let onSwitch = null;
-  // Bilateral WebRTC P2P route indicator ("Direct (P2P)" vs "P2P: …") and toggle/revoke control,
-  // shown only when the host advertises WebRTC P2P support.
+  const p2pPill = make("div", "status-pill p2p-pill");
+  p2pPill.hidden = true;
   const p2pBadge = make("p", "p2p-badge");
   p2pBadge.setAttribute("role", "status");
   p2pBadge.hidden = true;
   const p2pAction = make("button", "p2p-action");
   p2pAction.setAttribute("type", "button");
   p2pAction.hidden = true;
+  p2pPill.append(p2pBadge, p2pAction);
   let onP2pAction = null;
-  // A line the page says once, politely, and takes away a while later (`notify`). The region stays in place and
-  // only its line comes and goes, so a screen reader hears each new line.
+  const cornerStatus = make("div", "corner-status");
+  cornerStatus.hidden = true;
+  cornerStatus.append(routePill, p2pPill);
   const notice = make("div", "notice");
   notice.setAttribute("role", "status");
   let noticeTimer = null;
-  // Sound and the route stack in the top-right corner, any or all of them, with the page's line under them.
   const corner = make("div", "corner");
-  corner.append(sound, routeOffer, routeOn, routeSwitch, p2pBadge, p2pAction, notice);
+  corner.append(sound, routeOffer, cornerStatus, notice);
   root.append(anchor, micAnchorDot, dock, corner);
-  document.body.append(root, card);
+  document.body.append(root, card, imeInput);
 
   const values = {};
   let lossRow = null;
@@ -993,6 +1045,29 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
     if (!micState?.canSendVoiceTrigger) return;
     micTools?.onVoiceTrigger?.();
   });
+  function syncCornerStatus() {
+    routePill.hidden = routeOn.hidden && routeSwitch.hidden;
+    p2pPill.hidden = p2pBadge.hidden && p2pAction.hidden;
+    cornerStatus.hidden = routePill.hidden && p2pPill.hidden;
+  }
+
+  function renderKeyboardButton(isActive) {
+    const active = Boolean(isActive);
+    keyboardButton.setAttribute("aria-pressed", String(active));
+    keyboardButton.classList.toggle("is-active", active);
+  }
+
+  keyboardButton.addEventListener("click", () => {
+    if (document.activeElement === imeInput) {
+      imeInput.blur?.();
+      renderKeyboardButton(false);
+    } else {
+      imeInput.focus?.({ preventScroll: true });
+      renderKeyboardButton(true);
+    }
+  });
+  imeInput.addEventListener("focus", () => renderKeyboardButton(true));
+  imeInput.addEventListener("blur", () => renderKeyboardButton(false));
   pointerLockButton.addEventListener("click", () => {
     isPointerLockOn = !isPointerLockOn;
     renderPointerLock();
@@ -1016,7 +1091,6 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
     const change = document.fullscreenElement
       ? document.exitFullscreen()
       : document.documentElement.requestFullscreen();
-    // A refusal leaves the page as it was, and the button's label follows the page's state.
     change.catch(() => {});
   });
   document.addEventListener("fullscreenchange", () => {
@@ -1089,7 +1163,7 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
       micMeter.value = meterPct;
       micMeter.setAttribute("value", String(meterPct));
     },
-    /// Whether the session shows a picture: the first time, the pill peeks.
+
     setPresenting(is) {
       isPresenting = is;
       invalidatePillBounds();
@@ -1101,7 +1175,6 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
       hint.textContent = isGranted ? CONTROLLING : VIEW_ONLY;
     },
 
-    /// Shows or hides the pill and its anchor: they are for a link that is not over.
     setVisible(isVisible) {
       root.hidden = !isVisible;
       if (isVisible) {
@@ -1121,14 +1194,11 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
       if (quality && qualityOpen) renderQuality();
     },
 
-    /// Shows the control that turns the host's sound on: `run()` is called from the person's
-    /// press, once, and the control goes.
     offerSound(run) {
       onSound = run;
       sound.hidden = false;
     },
 
-    /// Shows or hides the toolbar mute toggle (used by Web Connect's seamless audio).
     setSoundToggle(isAvailable, muted = isSoundMuted) {
       isSoundMuted = Boolean(muted);
       renderSoundToggle();
@@ -1136,7 +1206,6 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
       invalidatePillBounds();
     },
 
-    /// Shows or hides the opt-in relative pointer-lock toggle in the toolbar.
     setPointerLockAvailable(isAvailable, isOn = isPointerLockOn) {
       isPointerLockOn = Boolean(isOn);
       renderPointerLock();
@@ -1144,8 +1213,20 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
       invalidatePillBounds();
     },
 
-    /// Shows the control that offers the route without the proxy: `run()` is called from each press, and the
-    /// control stays until `withdrawRoute()`.
+    setKeyboardAvailable(isAvailable) {
+      const visible = Boolean(isAvailable);
+      keyboardButton.hidden = !visible;
+      if (!visible && document.activeElement === imeInput) {
+        imeInput.blur?.();
+        renderKeyboardButton(false);
+      }
+      invalidatePillBounds();
+    },
+
+    getMobileInput() {
+      return imeInput;
+    },
+
     offerRoute(label, run) {
       onRoute = run;
       routeOffer.textContent = label;
@@ -1157,47 +1238,51 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
       routeOffer.hidden = true;
     },
 
-    /// Shows that the session is on the direct route, in `label`, with the control `switchLabel` beside it:
-    /// `run()` is called from its first press. Both stay until `hideRoute()`.
     showRoute(label, switchLabel, run) {
       onSwitch = run;
       routeOn.textContent = label;
       routeSwitch.textContent = switchLabel;
       routeOn.hidden = false;
       routeSwitch.hidden = false;
+      syncCornerStatus();
     },
 
     hideRoute() {
       onSwitch = null;
       routeOn.hidden = true;
       routeSwitch.hidden = true;
+      syncCornerStatus();
     },
 
-    /// Shows or updates the live WebRTC P2P route badge and its toggle/revoke action.
     setP2p({ visible, badge = "", isDirect = false, actionLabel = "", onAction = null }) {
       if (!visible) {
         onP2pAction = null;
         p2pBadge.hidden = true;
         p2pBadge.classList.remove("is-direct");
+        p2pPill.classList.remove("is-direct");
         p2pAction.hidden = true;
+        syncCornerStatus();
         return;
       }
       p2pBadge.textContent = badge;
       p2pBadge.classList.toggle("is-direct", Boolean(isDirect));
+      p2pPill.classList.toggle("is-direct", Boolean(isDirect));
       p2pBadge.hidden = !badge;
       onP2pAction = onAction;
       p2pAction.textContent = actionLabel;
       p2pAction.hidden = !actionLabel || !onAction;
+      syncCornerStatus();
     },
 
     hideP2p() {
       onP2pAction = null;
       p2pBadge.hidden = true;
       p2pBadge.classList.remove("is-direct");
+      p2pPill.classList.remove("is-direct");
       p2pAction.hidden = true;
+      syncCornerStatus();
     },
 
-    /// Says `text` in the page's line, as a new line each time, and takes it away `ms` later.
     notify(text, ms) {
       clearTimeout(noticeTimer);
       const line = make("p");
@@ -1215,7 +1300,6 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
       notice.replaceChildren();
     },
 
-    /// A new session: the pill is shown again until its first picture.
     reset() {
       onSound = null;
       sound.hidden = true;
@@ -1228,11 +1312,17 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
       isPttHeld = false;
       micMeter.value = 0;
       micMeter.setAttribute("value", "0");
+      keyboardButton.hidden = true;
+      renderKeyboardButton(false);
+      imeInput.value = "";
+      if (document.activeElement === imeInput) imeInput.blur?.();
       pointerLockButton.hidden = true;
       onP2pAction = null;
       p2pBadge.hidden = true;
       p2pBadge.classList.remove("is-direct");
+      p2pPill.classList.remove("is-direct");
       p2pAction.hidden = true;
+      syncCornerStatus();
       setPopover(false);
       setQualityOpen(false);
       setMicOpen(false);
@@ -1242,14 +1332,10 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
       startMachine();
     },
 
-    /// A press reached the picture.
     pictureTouched() {
       step(() => bar.desktopClick(now()));
     },
 
-    /// `actions` are `{ label, isPrimary, isCancel, run }`; `details` are further paragraphs shown under the
-    /// message, which describe the card to a screen reader. Escape runs the `isCancel` action. Answers the
-    /// card's number, for `hideCard`.
     showCard(text, actions, details = []) {
       const message = make("p");
       message.textContent = text;
@@ -1274,50 +1360,94 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
       } else {
         card.removeAttribute("aria-describedby");
       }
+      if (actions.length === 0) {
+        card.setAttribute("aria-busy", "true");
+      } else {
+        card.removeAttribute("aria-busy");
+      }
       cancelAction = actions.find((action) => action.isCancel) ?? null;
       card.replaceChildren(message, ...lines, row);
-      card.hidden = false;
+      openCard();
       (buttons.find((_, at) => actions[at].isPrimary) ?? buttons[0])?.focus();
       cardShown += 1;
       return cardShown;
     },
 
-    /// A card that asks for a password: `submit(text)` is called with what was typed when the
-    /// person presses Connect or Enter.
     askPassword(text, submit) {
       const message = make("p");
       message.textContent = text;
       const form = make("form", "actions");
+      const fieldWrap = make("div", "password-field");
       const field = make("input");
       field.setAttribute("type", "password");
+      field.type = "password";
       field.setAttribute("autocomplete", "current-password");
       field.setAttribute("aria-label", "Connection password");
       field.setAttribute("maxlength", "256");
+      const toggle = make("button", "password-toggle");
+      toggle.setAttribute("type", "button");
+      toggle.setAttribute("aria-label", "Show password");
+      toggle.setAttribute("aria-pressed", "false");
+      toggle.setAttribute("title", "Show password");
+      toggle.append(icon("eye"));
+      let isPasswordShown = false;
+      toggle.addEventListener("click", () => {
+        isPasswordShown = !isPasswordShown;
+        const nextType = isPasswordShown ? "text" : "password";
+        field.setAttribute("type", nextType);
+        field.type = nextType;
+        const label = isPasswordShown ? "Hide password" : "Show password";
+        toggle.setAttribute("aria-label", label);
+        toggle.setAttribute("aria-pressed", String(isPasswordShown));
+        toggle.setAttribute("title", label);
+        toggle.replaceChildren(icon(isPasswordShown ? "eyeOff" : "eye"));
+        field.focus?.();
+      });
+      fieldWrap.append(field, toggle);
       const connect = make("button", "primary");
       connect.setAttribute("type", "submit");
       connect.textContent = "Connect";
+      let isSubmitting = false;
+      const thisCard = cardShown + 1;
       form.addEventListener("submit", (event) => {
         event.preventDefault();
+        if (isSubmitting) return;
+        isSubmitting = true;
         const typed = field.value;
         field.value = "";
-        submit(typed);
+        field.disabled = true;
+        toggle.disabled = true;
+        connect.disabled = true;
+        form.setAttribute("aria-busy", "true");
+        card.setAttribute("aria-busy", "true");
+        Promise.resolve(submit(typed)).finally(() => {
+          isSubmitting = false;
+          if (cardShown === thisCard) {
+            form.removeAttribute("aria-busy");
+            card.removeAttribute("aria-busy");
+            field.disabled = false;
+            toggle.disabled = false;
+            connect.disabled = false;
+          }
+        });
       });
-      form.append(field, connect);
+      form.append(fieldWrap, connect);
       card.setAttribute("aria-label", text);
       card.removeAttribute("aria-describedby");
+      card.removeAttribute("aria-busy");
       cancelAction = null;
-      cardShown += 1;
+      cardShown = thisCard;
       card.replaceChildren(message, form);
-      card.hidden = false;
+      openCard();
       field.focus();
     },
 
-    /// Hides the card shown, or, given a card's number, that card only while it is the one shown.
     hideCard(shown) {
       if (shown !== undefined && shown !== cardShown) return;
       card.removeAttribute("aria-describedby");
+      card.removeAttribute("aria-busy");
       cancelAction = null;
-      card.hidden = true;
+      closeCard();
       card.replaceChildren();
     },
   };

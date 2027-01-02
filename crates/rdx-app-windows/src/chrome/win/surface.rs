@@ -171,10 +171,9 @@ impl PartVisual {
             return Ok(false);
         };
         let mut offset = POINT::default();
-        // SAFETY: the whole surface is drawn; the update is ended below, whatever happens.
         let dxgi: IDXGISurface = unsafe { surface.BeginDraw(None, &mut offset)? };
-        let drawn = draw(renderer, host, control, &dxgi, offset, self.origin);
-        // SAFETY: ends the update begun above.
+        let scale = host.view(|kit| kit.scale());
+        let drawn = draw_ops(renderer, scale, &ops, &dxgi, offset, self.origin);
         let ended = unsafe { surface.EndDraw() };
         let result = drawn.and(ended);
         if result.is_ok() {
@@ -183,20 +182,15 @@ impl PartVisual {
         result.map(|()| true)
     }
 
-    /// Lets go of the surface of a part that is gone, which would otherwise hold its pixels
-    /// for as long as the window lives.
     pub fn release(&mut self) -> Result<bool> {
         self.drawn = None;
         if self.surface.take().is_none() {
             return Ok(false);
         }
-        // SAFETY: takes the content off this visual, on the window's thread.
         unsafe { self.visual.SetContent(None::<&windows::core::IUnknown>)? };
         Ok(true)
     }
 
-    /// Where the visual stands, how opaque it is and how far it is moved down from there: a
-    /// part that slides in is above its place.
     pub fn show(&mut self, opacity: f32, slide_px: f32) -> Result<bool> {
         let offset_x = self.origin.0 as f32;
         let offset_y = self.origin.1 as f32 - slide_px;
@@ -204,7 +198,6 @@ impl PartVisual {
         if self.shown == Some(next) {
             return Ok(false);
         }
-        // SAFETY: property writes on this visual, on the window's thread.
         unsafe {
             self.visual.SetOffsetX2(offset_x)?;
             self.visual.SetOffsetY2(offset_y)?;
@@ -215,11 +208,22 @@ impl PartVisual {
     }
 }
 
-/// Draws one control's subtree on the surface that `begin_draw` gave.
 pub(super) fn draw(
     renderer: &Renderer,
     host: &Host,
     control: ControlId,
+    dxgi: &IDXGISurface,
+    offset: POINT,
+    origin: (i32, i32),
+) -> Result<()> {
+    let (scale, ops) = host.view(|kit| (kit.scale(), kit.draw_subtree(control)));
+    draw_ops(renderer, scale, &ops, dxgi, offset, origin)
+}
+
+fn draw_ops(
+    renderer: &Renderer,
+    scale: rdx_app_windows::kit::Scale,
+    ops: &[DrawOp],
     dxgi: &IDXGISurface,
     offset: POINT,
     origin: (i32, i32),
@@ -230,18 +234,15 @@ pub(super) fn draw(
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
             alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
         },
-        // The kit has applied the window's scale to what it draws.
         dpiX: 96.0,
         dpiY: 96.0,
         usage: D2D1_RENDER_TARGET_USAGE_NONE,
         minLevel: Default::default(),
     };
-    // SAFETY: a render target over a surface that is being drawn on; drawn and ended here.
     unsafe {
         let target = renderer
             .d2d
             .CreateDxgiSurfaceRenderTarget(dxgi, &properties)?;
-        // Cleartype needs an opaque background.
         target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         target.BeginDraw();
         target.Clear(Some(&D2D1_COLOR_F {
@@ -250,10 +251,10 @@ pub(super) fn draw(
             b: 0.0,
             a: 0.0,
         }));
-        let painted = host.paint_subtree(
-            &renderer.painter,
+        let painted = renderer.painter.paint_at(
             &target,
-            control,
+            scale,
+            ops,
             (origin.0 - offset.x, origin.1 - offset.y),
         );
         let ended = target.EndDraw(None, None);

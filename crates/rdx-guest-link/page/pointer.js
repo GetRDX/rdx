@@ -28,12 +28,13 @@ const LOCK_SPIKE_LIMIT = 250;
 const PIXELS_PER_LINE = 40;
 // The wire's buttons, the low three of the DOM's `buttons`: primary, secondary, middle.
 const WIRE_BUTTONS = 0x07;
+const SECONDARY_BUTTON = 0x02;
 const SECONDARY_AND_MIDDLE = 0x06;
 const MIDDLE_BUTTON = 1;
-// The wire bit of the DOM's `button` index; the back and forward buttons have none.
 const WIRE_BUTTON_OF = [0x01, 0x04, 0x02];
-// A float sum is whole counts of one step plus error; this keeps 0.1 added ten times a whole one.
 const COUNT_TOLERANCE = 1e-9;
+const LONG_PRESS_MS = 500;
+const LONG_PRESS_SLOP_PX = 10;
 
 // The picture's own pixels under a pointer event: the canvas is drawn at the window's size, so its
 // cached box maps them back without forcing synchronous layout on hot pointer events.
@@ -95,35 +96,20 @@ export function createPointer({
   maxWheel,
   hasLocalCursor,
   onInput = () => {},
+  longPressMs = LONG_PRESS_MS,
 }) {
-  // The buttons the page last told the host are held, and those that are down but were let go of
-  // by the page (an Esc, a blur, a session's end): their coming up is ignored.
   let held = 0;
   let masked = 0;
-  // Pointer lock / relative mode is strictly opt-in so ordinary desktop right-drags never flash
-  // the browser's "Press Esc to show your cursor" overlay.
   let isRelativeEnabled = false;
   let isRelative = false;
   let wantsLock = false;
-  // The page called exitPointerLock and the pointerlockchange that follows is its own doing.
   let hasAskedToExit = false;
   let lockEndedAt = null;
   let lockAcquiredAt = null;
   let discardFirstLockedMove = false;
   let queuedMove = null;
-  // The browser reported raw moves since the last pointermove: in absolute mode that move's
-  // position is taken already.
   let hasRawMove = false;
-  // The browser has fired a raw move of the primary pointer at all. From then on the raw moves
-  // carry every movement in relative mode, since a pointermove can come before the raw moves it
-  // covers as well as after them, so that whether one came just before it says nothing. A page
-  // whose very first raw move comes after a pointermove sums that one pointermove too.
   let hasSeenRaw = false;
-  // Chrome counts a raw move's movement from the raw move before it, so the first one after a press
-  // or a release can come short of the move it reports. The first pointermove after the change
-  // carries that move in its first coalesced entry, and the difference is made up once both are
-  // known, whichever came first. Without a coalesced list the pointermove's own movement less the
-  // raw moves summed since the change stands in for it.
   const makeUp = { isOpen: false, raw: null, entry: null, rawX: 0, rawY: 0, rawCount: 0 };
   const moved = { x: 0, y: 0 };
   const scrolled = { x: 0, y: 0 };
@@ -131,6 +117,41 @@ export function createPointer({
   let lastSentAt = null;
   let lastPoint = null;
   let cachedRect = null;
+  const activeTouches = new Map();
+  let isTouchScrolling = false;
+  let touchScrollCentroid = null;
+  let longPressTimer = null;
+  let longPressPointerId = null;
+  let longPressStart = null;
+  let longPressTriggered = false;
+
+  function cancelLongPress() {
+    if (longPressTimer !== null) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+    longPressPointerId = null;
+    longPressStart = null;
+  }
+
+  function clearTouchState() {
+    cancelLongPress();
+    activeTouches.clear();
+    isTouchScrolling = false;
+    touchScrollCentroid = null;
+    longPressTriggered = false;
+  }
+
+  function centroidOfTouches() {
+    if (activeTouches.size < 2) return null;
+    let sumX = 0;
+    let sumY = 0;
+    for (const pt of activeTouches.values()) {
+      sumX += pt.x;
+      sumY += pt.y;
+    }
+    return { x: sumX / activeTouches.size, y: sumY / activeTouches.size };
+  }
 
   function rectOf() {
     if (cachedRect === null) {
@@ -495,11 +516,105 @@ export function createPointer({
     return isPress ? held | bit : held & ~bit;
   }
 
+  function handleTouchPointer(event) {
+    const touchId = event.pointerId ?? 0;
+    const x = Number(event.clientX) || 0;
+    const y = Number(event.clientY) || 0;
+    if (event.type === "pointerdown") {
+      activeTouches.set(touchId, { x, y });
+      if (activeTouches.size >= 2) {
+        cancelLongPress();
+        longPressTriggered = false;
+        if (!isTouchScrolling) {
+          isTouchScrolling = true;
+          const session = sendableSession();
+          if (held !== 0 && session && document.visibilityState === "visible") {
+            sendPendingBeforeChange(session);
+            const pt = canvasPoint(pictureSize, event, rectOf());
+            sendButtons(session, pt.x, pt.y, 0);
+            held = 0;
+          }
+        }
+        touchScrollCentroid = centroidOfTouches();
+        return true;
+      }
+      if (event.isPrimary) {
+        cancelLongPress();
+        longPressTriggered = false;
+        longPressPointerId = touchId;
+        longPressStart = { x, y };
+        if (longPressMs > 0) {
+          const startedId = touchId;
+          const startPos = { x, y };
+          longPressTimer = setTimeout(() => {
+            longPressTimer = null;
+            if (isTouchScrolling || activeTouches.size !== 1 || !activeTouches.has(startedId)) return;
+            const session = sendableSession();
+            if (!session || document.visibilityState !== "visible") return;
+            longPressTriggered = true;
+            sendPendingBeforeChange(session);
+            const pt = canvasPoint(pictureSize, { clientX: startPos.x, clientY: startPos.y }, rectOf());
+            if (held !== 0) {
+              sendButtons(session, pt.x, pt.y, 0);
+              held = 0;
+            }
+            sendButtons(session, pt.x, pt.y, SECONDARY_BUTTON);
+            sendButtons(session, pt.x, pt.y, 0);
+            onInput();
+          }, longPressMs);
+        }
+      }
+      return false;
+    }
+    if (event.type === "pointermove") {
+      if (activeTouches.has(touchId)) {
+        activeTouches.set(touchId, { x, y });
+      }
+      if (isTouchScrolling) {
+        const nextCentroid = centroidOfTouches();
+        if (touchScrollCentroid && nextCentroid) {
+          const dx = touchScrollCentroid.x - nextCentroid.x;
+          const dy = touchScrollCentroid.y - nextCentroid.y;
+          touchScrollCentroid = nextCentroid;
+          const session = sendableSession();
+          if (session && session.tab.offersPointer() && document.visibilityState === "visible" && (dx !== 0 || dy !== 0)) {
+            onInput();
+            if (reverses(scrolled, dx, dy) && canFlushImmediate(session)) {
+              flushPendingFor(session);
+            }
+            scrolled.x += dx;
+            scrolled.y += dy;
+            if (timer === null) pump();
+          }
+        }
+        return true;
+      }
+      if (longPressTriggered) return true;
+      if (longPressTimer !== null && touchId === longPressPointerId && longPressStart) {
+        if (Math.hypot(x - longPressStart.x, y - longPressStart.y) > LONG_PRESS_SLOP_PX) {
+          cancelLongPress();
+        }
+      }
+      return false;
+    }
+    activeTouches.delete(touchId);
+    if (touchId === longPressPointerId) cancelLongPress();
+    if (isTouchScrolling) {
+      if (activeTouches.size < 2) touchScrollCentroid = null;
+      if (activeTouches.size === 0) isTouchScrolling = false;
+      return true;
+    }
+    if (longPressTriggered) {
+      if (activeTouches.size === 0) longPressTriggered = false;
+      return true;
+    }
+    return false;
+  }
+
   function onPointer(event) {
+    if (event.pointerType === "touch" && handleTouchPointer(event)) return;
     if (!event.isPrimary) return;
     const move = event.type === "pointermove" ? claimMove() : null;
-    // A chorded press or release arrives as a pointermove whose `button` names the one that
-    // changed; a plain move has -1.
     const isChange = event.type !== "pointermove" || event.button >= 0;
     const next = isRelative ? relativeNext(event, isChange) : absoluteNext(event, isChange);
     const session = sendableSession();
@@ -507,7 +622,6 @@ export function createPointer({
     onInput();
     if (event.type === "pointerdown") {
       canvas.setPointerCapture(event.pointerId);
-      // So the browser starts no middle-click autoscroll or paste on the picture (not probed).
       if (event.button === MIDDLE_BUTTON) event.preventDefault();
     }
     if (next !== held) {
@@ -517,18 +631,12 @@ export function createPointer({
     if (move) sumMove(event, move);
   }
 
-  // What the page knew of a pointermove before it looked at its buttons: whether a raw move came
-  // since the last one, which this one spends.
   function claimMove() {
     const move = { isCovered: hasRawMove };
     hasRawMove = false;
     return move;
   }
 
-  // In absolute mode a move a raw move came before is taken already. In relative mode the raw moves
-  // carry all the movement, before their pointermove or after it, bar what the first one after a
-  // change lacked; until the browser has fired one (a browser without them) the pointermove is
-  // summed here.
   function sumMove(event, move) {
     if (!isRelative) {
       if (!move.isCovered) takeMove(event, movementOf(event));
@@ -544,20 +652,16 @@ export function createPointer({
         makeUp.isOpen = false;
         return;
       }
-      // Only the first pointermove after a change: the first raw move reported that one's move.
       noteFirstMove(event);
       if (timer === null) pump();
     }
   }
 
-  // A raw move is summed as the browser reports it, which is before its pointermove or after it,
-  // and does nothing else: a fast mouse calls this a thousand times a second.
   function onRawMove(event) {
     if (!event.isPrimary) return;
+    if (event.pointerType === "touch" && (isTouchScrolling || longPressTriggered)) return;
     hasRawMove = true;
     hasSeenRaw = true;
-    // Outside relative mode a move that shows a held button is no longer down adds nothing: the
-    // pointermove after it lets the button go. While relative a move's `buttons` is not read (#784).
     if (!isRelative && (held & event.buttons & WIRE_BUTTONS) !== held) return;
     const session = sendableSession();
     if (!session || document.visibilityState !== "visible") return;
@@ -590,8 +694,6 @@ export function createPointer({
     if (timer === null) pump();
   }
 
-  // The window lost focus or the page was hidden: whatever is held is let go at once, since the
-  // release may not reach the page.
   function leave() {
     const session = sendableSession();
     if (held !== 0 && session) {
@@ -605,9 +707,6 @@ export function createPointer({
     reset();
   }
 
-  // The route changed under the session (the datagram lane's offer in mid-session): the buttons held
-  // are let go on the open socket, after everything pending, and their coming up is ignored. With
-  // nothing held nothing changes, and what is pending goes on its own pacing.
   function letGo() {
     const session = sendableSession();
     if (held === 0 || !session) return;
@@ -623,9 +722,8 @@ export function createPointer({
     if (isRelative) leaveRelative();
   }
 
-  // The session is over or another begins. Nothing is sent: the host lets go of every button it
-  // holds when a session ends, and the socket may be closed already.
   function reset() {
+    clearTouchState();
     clearPending();
     masked |= held;
     held = 0;

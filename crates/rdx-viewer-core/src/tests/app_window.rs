@@ -87,10 +87,8 @@ fn an_app_session_names_the_app_reports_its_window_and_ends_with_it() {
     wait_for("the window's state", || {
         viewer.session.app_window().as_ref() == Some(&expected)
     });
-    if cfg!(not(feature = "bindings")) {
-        let told = viewer.seen.app_windows.lock().unwrap().clone();
-        assert_eq!(told.last(), Some(&expected));
-    }
+    let told = viewer.seen.app_windows.lock().unwrap().clone();
+    assert_eq!(told.last(), Some(&expected));
 
     assert_eq!(
         viewer.session.request_app_window_size(0, 700),

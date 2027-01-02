@@ -546,3 +546,40 @@ fn a_same_size_new_picture_leaves_the_size_switch_cap_to_the_new_size() {
         "the new size's key frame releases the cap"
     );
 }
+
+#[test]
+fn submit_slice_delivers_borrowed_frames_without_vec_copy() {
+    let mut streaming = Streaming::start();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut payload = vec![0x3c; 2_000];
+    for phase in 1u8..=4 {
+        payload[..5].copy_from_slice(&[0, 0, 0, 1, phase]);
+        loop {
+            streaming.relay();
+            if streaming.capturing && streaming.sink.ready() {
+                let now = crate::time::now_us();
+                let meta = crate::host::EncodedFrameMeta {
+                    codec: crate::VideoCodec::H264,
+                    key: true,
+                    recovery: false,
+                    capture_us: now - 1_000,
+                    encoded_us: now,
+                    width: 1280,
+                    height: 800,
+                };
+                if streaming.sink.submit_slice(&payload, meta) {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "phase {phase}: no slice taken");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let phases = streaming.delivered_through(4);
+    for phase in 1u8..=4 {
+        assert!(
+            phases.contains_key(&phase),
+            "missing phase {phase}: {phases:?}"
+        );
+    }
+}

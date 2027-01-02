@@ -285,8 +285,8 @@ pub(super) fn tools() -> Vec<Value> {
         tool(
             "type_text",
             "Type text. keys types US-layout ASCII key by key; paste sends it through the \
-             clipboard and the host's paste chord; auto types ASCII and pastes anything else. \
-             Says which method ran.",
+             clipboard and the host's paste chord; auto types short ASCII and pastes long or \
+             non-ASCII text when the clipboard is available. Says which method ran.",
             action(
                 json!({
                     "text": {"type": "string"},

@@ -57,74 +57,46 @@ macro_rules! session_events {
     };
 }
 
-// UniFFI takes no default body in a callback trait, and a `cfg` on one method is not seen by
-// its macro: the generated Swift's trait is the one without the two display callbacks (nor the
-// application window's, which the macOS app reads through `ViewerSession::app_window`), which
-// keep their defaults for every Rust shell. The macOS app reads `ViewerSession::displays`
-// until its bridge implements them, and the trait under `bindings` then gains them as required
-// methods (the display-switch design, section 6).
 #[cfg(feature = "bindings")]
 session_events!(
     #[uniffi::export(foreign)]
-    {}
+    {
+        fn on_displays(&self, list: DisplayList);
+        fn on_display_switched(&self, switch: DisplaySwitch);
+        fn on_app_window(&self, window: AppWindow);
+        fn on_mic(&self, state: MicUiState);
+    }
 );
 #[cfg(not(feature = "bindings"))]
 session_events!({
-    /// The host's displays changed: its list, the display shown, or whether a switch is under
-    /// way ([`ViewerSession::displays`](super::ViewerSession::displays)). Given once when the
-    /// host answered, whether or not it settled `displays`. The default does nothing.
     fn on_displays(&self, list: DisplayList) {
         let _ = list;
     }
-    /// A switch ended: the first frame of the new picture was shown, or the host refused
-    /// the display asked for. Also given for the session's first picture, as `Start`. The
-    /// default does nothing.
     fn on_display_switched(&self, switch: DisplaySwitch) {
         let _ = switch;
     }
-    /// The application's window changed
-    /// ([`ViewerSession::app_window`](super::ViewerSession::app_window)): each state the host
-    /// sends of it, in a session started for an application. The default does nothing.
     fn on_app_window(&self, window: AppWindow) {
         let _ = window;
     }
-    /// Each change of where the session's microphone forwarding stands
-    /// ([`ViewerSession::mic_state`](super::ViewerSession::mic_state)). The default does nothing.
     fn on_mic(&self, state: MicUiState) {
         let _ = state;
     }
 });
 
-/// Gives the shell the host's displays, where the trait has the callback.
 pub(crate) fn give_displays(events: &dyn SessionEvents, list: DisplayList) {
-    #[cfg(not(feature = "bindings"))]
     events.on_displays(list);
-    #[cfg(feature = "bindings")]
-    let _ = (events, list);
 }
 
-/// Gives the shell the end of a switch, where the trait has the callback.
 pub(crate) fn give_display_switch(events: &dyn SessionEvents, switch: DisplaySwitch) {
-    #[cfg(not(feature = "bindings"))]
     events.on_display_switched(switch);
-    #[cfg(feature = "bindings")]
-    let _ = (events, switch);
 }
 
-/// Gives the shell the application's window, where the trait has the callback.
 pub(crate) fn give_app_window(events: &dyn SessionEvents, window: AppWindow) {
-    #[cfg(not(feature = "bindings"))]
     events.on_app_window(window);
-    #[cfg(feature = "bindings")]
-    let _ = (events, window);
 }
 
-/// Gives the shell the microphone state, where the trait has the callback.
 pub(crate) fn give_mic(events: &dyn SessionEvents, state: MicUiState) {
-    #[cfg(not(feature = "bindings"))]
     events.on_mic(state);
-    #[cfg(feature = "bindings")]
-    let _ = (events, state);
 }
 
 /// A cursor shape as pixels: `width` by `height` of RGBA, four bytes a pixel with the alpha

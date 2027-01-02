@@ -106,6 +106,7 @@ struct World {
     events: Vec<(Duration, Event)>,
     frames: Vec<(Duration, Frame)>,
     platform: Option<HostPlatformKind>,
+    features: Vec<String>,
     clipboard: String,
     hosts: Value,
     /// The views the directory was asked to list, in order.
@@ -219,7 +220,7 @@ impl Driver for FakeDriver {
             picture_width: 1280,
             picture_height: 800,
             host_platform: Some("macos".into()),
-            features: vec![],
+            features: lock(&self.0).features.clone(),
             app,
         })
     }
@@ -233,6 +234,7 @@ impl Driver for FakeDriver {
         if world.lease_now() != LeaseView::NotHeld {
             return SessionInfo {
                 state: "ready".into(),
+                features: world.features.clone(),
                 app: world.app.clone(),
                 ..SessionInfo::default()
             };
@@ -241,6 +243,7 @@ impl Driver for FakeDriver {
             state: "presenting".into(),
             input_state: Some("paused".into()),
             input_note: Some(FAKE_NOTE.into()),
+            features: world.features.clone(),
             app: world.app.clone(),
             ..SessionInfo::default()
         }
@@ -497,6 +500,10 @@ impl Harness {
 
     pub(super) fn set_clipboard(&self, text: &str) {
         lock(&self.world).clipboard = text.into();
+    }
+
+    pub(super) fn set_features(&self, features: &[&str]) {
+        lock(&self.world).features = features.iter().map(|&f| f.to_owned()).collect();
     }
 
     pub(super) fn set_rtt(&self, rtt: Option<Duration>) {

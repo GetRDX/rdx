@@ -16,7 +16,7 @@
 //! encode start, the frame-rate cap, forced key frames, the watchdog and fault injection.
 
 use super::{DirectCapture, Encoder, Fault, MAX_QP, START_BITRATE_BPS, START_EXPECTED_FPS};
-use rdx_direct_media::host::{EncodedFrame, FrameSink};
+use rdx_direct_media::host::{EncodedFrameMeta, FrameSink};
 use rdx_direct_media::{CodecSet, VideoCodec};
 use rdx_host::media_primitives::sender_wait::SenderWake;
 use std::ffi::OsStr;
@@ -1251,16 +1251,18 @@ fn session_hooks(sink: FrameSink, capture: &Arc<DirectCapture>, wake: SenderWake
     Hooks {
         output: Box::new(move |output| {
             let encoded_bytes = output.data.len() as u64;
-            let is_accepted = output_sink.submit(EncodedFrame {
-                data: output.data,
-                codec: output.codec,
-                key: output.key,
-                recovery: output.recovery,
-                capture_us: output.capture_us,
-                encoded_us: output.encoded_us,
-                width: output.width,
-                height: output.height,
-            });
+            let is_accepted = output_sink.submit_slice(
+                &output.data,
+                EncodedFrameMeta {
+                    codec: output.codec,
+                    key: output.key,
+                    recovery: output.recovery,
+                    capture_us: output.capture_us,
+                    encoded_us: output.encoded_us,
+                    width: output.width,
+                    height: output.height,
+                },
+            );
             if is_accepted {
                 output_capture.accepted(rdx_direct_media::now_us(), encoded_bytes);
             }

@@ -9,7 +9,7 @@
 //! or written to disk. The retained C input port is released strictly after
 //! `pa_threaded_mainloop_stop` joins the PulseAudio thread.
 
-use std::ffi::{c_void, CStr};
+use std::ffi::{c_int, c_void, CStr};
 use std::ptr;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -27,7 +27,8 @@ use super::pulse::{
     context_state_cb, enumerate_input_sources, opt_device_cstring, stream_state_cb, BufferAttr,
     ContextCbData, PulseApi, SampleSpec, StateWait, StreamCbData, PA_CONTEXT_FAILED,
     PA_CONTEXT_READY, PA_CONTEXT_TERMINATED, PA_SAMPLE_FLOAT32LE, PA_STREAM_ADJUST_LATENCY,
-    PA_STREAM_FAILED, PA_STREAM_READY, PA_STREAM_TERMINATED,
+    PA_STREAM_AUTO_TIMING_UPDATE, PA_STREAM_FAILED, PA_STREAM_INTERPOLATE_TIMING, PA_STREAM_READY,
+    PA_STREAM_TERMINATED,
 };
 use crate::audio::{decide_linux_aec, InputSource, AUDIO_SAMPLE_RATE, CAPTURE_CHANNELS};
 
@@ -112,6 +113,22 @@ struct ReadCbData {
     port: u64,
 }
 
+fn frames_to_us(frames: usize) -> i64 {
+    i64::try_from(frames).unwrap_or(0).saturating_mul(1_000_000)
+        / i64::from(RDX_AUDIO_INPUT_SAMPLE_RATE)
+}
+
+fn capture_base_us(now: i64, total_frames: usize, latency: Option<(u64, bool)>) -> i64 {
+    match latency {
+        Some((latency_us, negative)) => {
+            let us = i64::try_from(latency_us).unwrap_or(0);
+            let lat_signed = if negative { -us } else { us };
+            now.saturating_sub(lat_signed)
+        }
+        None => now.saturating_sub(frames_to_us(total_frames)),
+    }
+}
+
 unsafe extern "C" fn capture_read_cb(stream: *mut c_void, _nbytes: usize, userdata: *mut c_void) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if stream.is_null() || userdata.is_null() {
@@ -134,7 +151,16 @@ unsafe extern "C" fn capture_read_cb(stream: *mut c_void, _nbytes: usize, userda
             }
             let total_frames = nbytes / BYTES_PER_SAMPLE;
             if total_frames > 0 {
-                let base_us = now_us();
+                let mut latency_us: u64 = 0;
+                let mut negative: c_int = 0;
+                let lat_ok = unsafe {
+                    (data.api.stream_get_latency)(stream, &mut latency_us, &mut negative)
+                } == 0;
+                let base_us = capture_base_us(
+                    now_us(),
+                    total_frames,
+                    lat_ok.then_some((latency_us, negative != 0)),
+                );
                 let mut offset_frames = 0usize;
                 while offset_frames < total_frames {
                     let count = (total_frames - offset_frames).min(CAPTURE_FRAG_FRAMES);
@@ -153,11 +179,7 @@ unsafe extern "C" fn capture_read_cb(stream: *mut c_void, _nbytes: usize, userda
                             );
                         }
                     }
-                    let offset_us = i64::try_from(offset_frames)
-                        .unwrap_or(0)
-                        .saturating_mul(1_000_000)
-                        / i64::from(RDX_AUDIO_INPUT_SAMPLE_RATE);
-                    let capture_us = base_us.saturating_add(offset_us);
+                    let capture_us = base_us.saturating_add(frames_to_us(offset_frames));
                     // SAFETY: `chunk[..count]` is valid 48 kHz mono `f32` and `data.port` stays
                     // retained until after `pa_threaded_mainloop_stop`.
                     unsafe {
@@ -187,7 +209,7 @@ fn run(
     wait: Arc<StateWait>,
     mailbox: &Mailbox,
 ) {
-    let Ok(api) = PulseApi::open().map(Arc::new) else {
+    let Ok(api) = PulseApi::shared() else {
         if !wait.is_stopping() {
             mailbox.post(Message::MicError(generation, MicInputError::NoInputDevice));
         }
@@ -273,6 +295,9 @@ fn run(
                 minreq: u32::MAX,
                 fragsize: frag_bytes,
             };
+            let flags = PA_STREAM_INTERPOLATE_TIMING
+                | PA_STREAM_AUTO_TIMING_UPDATE
+                | PA_STREAM_ADJUST_LATENCY;
             let dev_cstr = opt_device_cstring(selected_source.as_deref());
             let dev_ptr = dev_cstr.as_ref().map_or(ptr::null(), |s| s.as_ptr());
 
@@ -290,8 +315,7 @@ fn run(
                         Some(capture_read_cb),
                         (&*read_cb as *const ReadCbData) as *mut c_void,
                     );
-                    (api.stream_connect_record)(stream, dev_ptr, &attr, PA_STREAM_ADJUST_LATENCY)
-                        >= 0
+                    (api.stream_connect_record)(stream, dev_ptr, &attr, flags) >= 0
                 }
             } else {
                 false
@@ -383,4 +407,19 @@ fn run(
         }
     }
     drop(port);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_timestamp_derives_from_stream_latency_or_fragment_duration() {
+        let now = 1_000_000i64;
+        assert_eq!(capture_base_us(now, 480, Some((22_500, false))), 977_500);
+        assert_eq!(capture_base_us(now, 480, Some((1_500, true))), 1_001_500);
+        assert_eq!(capture_base_us(now, 480, None), 990_000);
+        assert_eq!(capture_base_us(now, 960, None), 980_000);
+        assert_eq!(frames_to_us(480), 10_000);
+    }
 }

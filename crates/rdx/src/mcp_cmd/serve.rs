@@ -2,7 +2,10 @@
 //! the agent names becomes a join target, and the folder for its allowlist and log; or, for
 //! `rdx mcp --headed`, the RDX app's windows.
 
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use rdx_agent::{
@@ -10,12 +13,15 @@ use rdx_agent::{
     Target, Unnamed,
 };
 use rdx_devices::discovery::{tailscale_rows, Device, DeviceListReport, Unread};
+use serde::Deserialize;
 
 mod apps;
 
 use super::headed::{running_owner, HeadedDriver, HeadedHosts};
 use super::stop;
-use crate::devices::{host_by_id, host_by_row, HostById};
+use crate::devices::{
+    host_by_id, host_by_row, is_whole_id, joinable_host, joinable_row, HostById, Pairing,
+};
 use crate::discovery;
 use crate::installed_viewer::without_default_port;
 use crate::local_settings;
@@ -76,10 +82,9 @@ impl HostDirectory for Devices {
         let report = discovery::list(&discovery::InstalledInventory, &Tracked::default(), &[])
             .map_err(str::to_owned)?;
         let mut listing = listing(report, view)?;
-        // The marking reads the status once more, after the list's own read. A status that
-        // cannot be read marks no row: a connect by name is refused for that.
         if let Ok(status) = discovery::read_status() {
-            mark_ambiguous_names(&mut listing, saved_host, &status);
+            let cache = SavedHostCache::default();
+            mark_ambiguous_names(&mut listing, |typed| cache.lookup(typed), &status);
         }
         Ok(listing)
     }
@@ -97,6 +102,88 @@ impl HostDirectory for Devices {
     fn app_to_open(&self, join: &str, typed: &str) -> Result<String, String> {
         apps::app_to_open(join, typed)
     }
+}
+
+#[derive(Default)]
+struct SavedHostCache {
+    loaded: OnceCell<Result<SavedHostIndex, String>>,
+}
+
+struct SavedHostIndex {
+    pairings: Vec<Pairing>,
+    by_id: HashMap<String, Vec<usize>>,
+    by_handle: HashMap<[u8; 16], Vec<usize>>,
+}
+
+impl SavedHostIndex {
+    fn from_pairings(pairings: Vec<Pairing>) -> Self {
+        let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_handle: HashMap<[u8; 16], Vec<usize>> = HashMap::new();
+        for (index, pairing) in pairings.iter().enumerate() {
+            by_id.entry(pairing.id.clone()).or_default().push(index);
+            if let Some(handle) = pairing.handle {
+                by_handle.entry(handle).or_default().push(index);
+            }
+        }
+        Self {
+            pairings,
+            by_id,
+            by_handle,
+        }
+    }
+
+    fn lookup(&self, typed: &str) -> HostById {
+        if let Some(digits) = strip_lan_row_prefix(typed) {
+            let Some(handle) = parse_row_handle(digits) else {
+                return joinable_row(std::iter::empty(), typed);
+            };
+            let Some(indices) = self.by_handle.get(&handle) else {
+                return joinable_row(std::iter::empty(), typed);
+            };
+            return joinable_row(indices.iter().map(|&idx| &self.pairings[idx]), typed);
+        }
+        if is_whole_id(typed) {
+            let id = typed.to_ascii_lowercase();
+            let Some(indices) = self.by_id.get(&id) else {
+                return HostById::NotSaved;
+            };
+            return joinable_host(indices.iter().map(|&idx| &self.pairings[idx]), typed);
+        }
+        HostById::NotSaved
+    }
+}
+
+impl SavedHostCache {
+    fn lookup(&self, typed: &str) -> HostById {
+        if strip_lan_row_prefix(typed).is_none() && !is_whole_id(typed) {
+            return HostById::NotSaved;
+        }
+        let loaded = self.loaded.get_or_init(|| {
+            crate::devices::saved().map(|listed| SavedHostIndex::from_pairings(listed.pairings))
+        });
+        match loaded {
+            Ok(index) => index.lookup(typed),
+            Err(reason) => HostById::Refused(reason.clone()),
+        }
+    }
+}
+
+fn strip_lan_row_prefix(typed: &str) -> Option<&str> {
+    let prefix = typed.get(..LAN_ROW.len())?;
+    prefix
+        .eq_ignore_ascii_case(LAN_ROW)
+        .then(|| &typed[LAN_ROW.len()..])
+}
+
+fn parse_row_handle(digits: &str) -> Option<[u8; 16]> {
+    if digits.len() != 32 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut handle = [0; 16];
+    for (index, byte) in handle.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&digits[2 * index..2 * index + 2], 16).ok()?;
+    }
+    Some(handle)
 }
 
 /// The device list as `list_hosts` gives it for `view`. All keeps every row as `rdx list
@@ -128,7 +215,11 @@ pub(super) fn mark_ambiguous_names(
     by_id: impl Fn(&str) -> HostById,
     status: &[u8],
 ) {
+    let Ok(index) = StatusIndex::parse(status) else {
+        return;
+    };
     let mut warnings = Vec::new();
+    let mut checked: HashMap<String, bool> = HashMap::new();
     let rows = listing
         .get_mut("devices")
         .and_then(|rows| rows.as_array_mut());
@@ -140,12 +231,16 @@ pub(super) fn mark_ambiguous_names(
         let Some(name) = row.get("name").and_then(|name| name.as_str()) else {
             continue;
         };
-        let name = name.to_owned();
-        if name.is_empty()
-            || named(&name, &by_id, || Ok(status.to_vec())) != Err(Unnamed::Ambiguous)
-        {
+        if name.is_empty() {
             continue;
         }
+        let is_ambiguous = *checked
+            .entry(name.to_owned())
+            .or_insert_with(|| index.is_ambiguous(name, &by_id));
+        if !is_ambiguous {
+            continue;
+        }
+        let name = name.to_owned();
         let target = row.get("join_target").and_then(|target| target.as_str());
         let warning = ambiguous_warning(&name, target.filter(|target| !target.is_empty()));
         // Two windows of one machine give the same sentence; it is said once.
@@ -231,26 +326,9 @@ pub(super) fn named(
         });
     }
     let status = status().map_err(|unread| Unnamed::Refused(unlooked(host, &unread)))?;
-    let rows =
-        tailscale_rows(&status).map_err(|unread| Unnamed::Refused(unlooked(host, &unread)))?;
-    let resolved = resolved_row(&status, typed, &rows)?;
-    let typed_address_of = match resolved {
-        Resolved::Held(row) => Some(row.id.clone()),
-        _ => None,
-    };
-    let device = one_device(host, resolved, &rows)?;
-    let Some(join_target) = device.join_target.clone() else {
-        return Err(Unnamed::Refused(format!(
-            "{host} cannot be joined: list_hosts shows no join_target for it."
-        )));
-    };
-    let join = if typed_address_of.as_ref() == Some(&device.id) {
-        typed.to_owned()
-    } else {
-        magic_dns_name(&status, &device.id).unwrap_or(join_target)
-    };
-    let row = serde_json::to_value(device).map_err(|error| Unnamed::Refused(error.to_string()))?;
-    Ok(NamedDevice { row, join })
+    let index =
+        StatusIndex::parse(&status).map_err(|unread| Unnamed::Refused(unlooked(host, &unread)))?;
+    index.named_tailscale(host, typed)
 }
 
 /// A saved pairing's host as `list_hosts` shows its row: the id of a paired LAN host's row
@@ -275,6 +353,371 @@ fn saved_device(typed: &str, address: String, id: &str, handle: &[u8; 16]) -> Na
 /// How a paired LAN host's row id begins, as the list writes it.
 const LAN_ROW: &str = "lan:";
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawStatus {
+    backend_state: String,
+    #[serde(rename = "Self")]
+    this: RawStatusNode,
+    #[serde(default)]
+    peer: BTreeMap<String, RawStatusNode>,
+    current_tailnet: RawTailnet,
+}
+
+#[derive(Deserialize)]
+struct RawTailnet {
+    #[serde(rename = "MagicDNSSuffix")]
+    magic_dns_suffix: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawStatusNode {
+    #[serde(rename = "ID")]
+    id: String,
+    #[serde(rename = "UserID")]
+    user_id: u64,
+    #[serde(default, rename = "DNSName")]
+    dns_name: String,
+    #[serde(default, rename = "TailscaleIPs")]
+    addresses: Vec<IpAddr>,
+    tags: Option<Vec<String>>,
+    machine_authorized: Option<bool>,
+    #[serde(default)]
+    expired: bool,
+    #[serde(default)]
+    sharer: u64,
+}
+
+impl RawStatusNode {
+    fn eligible(&self, owner: u64) -> bool {
+        owner != 0
+            && self.user_id == owner
+            && rdx_session::NodeId::try_from(self.id.clone()).is_ok()
+            && self.machine_authorized != Some(false)
+            && !self.expired
+            && self.sharer == 0
+            && self.tags.as_ref().is_none_or(|tags| tags.is_empty())
+            && !self.addresses.is_empty()
+            && self
+                .addresses
+                .iter()
+                .all(|ip| rdx_session::PublicAddress::from_ip(*ip).is_ok())
+    }
+}
+
+struct ParsedTailnet {
+    suffix: String,
+    this_eligible: bool,
+    nodes: Vec<IndexedNode>,
+    by_dns: HashMap<String, Vec<usize>>,
+    id_counts: HashMap<String, usize>,
+    ip_counts: HashMap<IpAddr, usize>,
+    peer_dns_by_id: HashMap<String, String>,
+}
+
+struct IndexedNode {
+    id: String,
+    addresses: Vec<IpAddr>,
+    eligible: bool,
+}
+
+struct StatusIndex {
+    rows: Vec<Device>,
+    name_rows: HashMap<String, Vec<usize>>,
+    node_rows: HashMap<String, usize>,
+    ip_rows: HashMap<IpAddr, usize>,
+    tailnet: Result<ParsedTailnet, rdx_session::ResolveError>,
+}
+
+impl StatusIndex {
+    fn parse(status: &[u8]) -> Result<Self, Unread> {
+        let rows = tailscale_rows(status)?;
+        let mut name_rows: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut node_rows: HashMap<String, usize> = HashMap::new();
+        let mut ip_rows: HashMap<IpAddr, usize> = HashMap::new();
+        for (index, row) in rows.iter().enumerate() {
+            name_rows.entry(row.name.clone()).or_default().push(index);
+            if let Some(node) = tailscale_node(&row.id) {
+                node_rows.entry(node.to_owned()).or_insert(index);
+            }
+            for address in &row.addresses {
+                if let Ok(ip) = address.parse::<IpAddr>() {
+                    ip_rows.entry(ip).or_insert(index);
+                }
+            }
+        }
+        let tailnet = parse_tailnet(status);
+        Ok(Self {
+            rows,
+            name_rows,
+            node_rows,
+            ip_rows,
+            tailnet,
+        })
+    }
+
+    fn is_ambiguous(&self, host: &str, by_id: &impl Fn(&str) -> HostById) -> bool {
+        let host = host.trim();
+        if tailscale_node(host).is_some() {
+            return false;
+        }
+        if !matches!(by_id(host), HostById::NotSaved) {
+            return false;
+        }
+        let typed = without_default_port(host);
+        if matches!(default_resolve(typed), Ok(Target::Lan { .. })) {
+            return false;
+        }
+        let resolved = match self.resolved_row(typed) {
+            Ok(resolved) => resolved,
+            Err(Unnamed::Ambiguous) => return true,
+            Err(_) => return false,
+        };
+        matches!(self.one_device(host, resolved), Err(Unnamed::Ambiguous))
+    }
+
+    fn named_tailscale(&self, host: &str, typed: &str) -> Result<NamedDevice, Unnamed> {
+        let resolved = self.resolved_row(typed)?;
+        let typed_address_of = match resolved {
+            Resolved::Held(row) => Some(row.id.clone()),
+            _ => None,
+        };
+        let device = self.one_device(host, resolved)?;
+        let Some(join_target) = device.join_target.clone() else {
+            return Err(Unnamed::Refused(format!(
+                "{host} cannot be joined: list_hosts shows no join_target for it."
+            )));
+        };
+        let join = if typed_address_of.as_ref() == Some(&device.id) {
+            typed.to_owned()
+        } else {
+            self.magic_dns_name(&device.id).unwrap_or(join_target)
+        };
+        let row =
+            serde_json::to_value(device).map_err(|error| Unnamed::Refused(error.to_string()))?;
+        Ok(NamedDevice { row, join })
+    }
+
+    fn magic_dns_name(&self, row_id: &str) -> Option<String> {
+        let node = tailscale_node(row_id)?;
+        let tailnet = self.tailnet.as_ref().ok()?;
+        tailnet.peer_dns_by_id.get(node).cloned()
+    }
+
+    fn resolved_row(&self, typed: &str) -> Result<Resolved<'_>, Unnamed> {
+        use rdx_session::{PublicTarget, ResolveError};
+        match self.resolve_target(typed) {
+            Ok(PublicTarget::Literal(address)) => {
+                let ip = address.socket_addr().ip();
+                Ok(self
+                    .ip_rows
+                    .get(&ip)
+                    .map(|&index| &self.rows[index])
+                    .map_or(Resolved::Nothing, Resolved::Held))
+            }
+            Ok(PublicTarget::Selected { node, .. }) => {
+                let row = self
+                    .node_rows
+                    .get(node.as_str())
+                    .map(|&index| &self.rows[index]);
+                Ok(row.map_or(Resolved::Unlisted, Resolved::Listed))
+            }
+            Err(
+                ResolveError::NotFound
+                | ResolveError::InvalidName
+                | ResolveError::InvalidAddress
+                | ResolveError::WrongTailnet,
+            ) => Ok(Resolved::Nothing),
+            Err(ResolveError::ThisComputer | ResolveError::Unauthorized) => Ok(Resolved::Unlisted),
+            Err(ResolveError::Ambiguous) => Err(Unnamed::Ambiguous),
+            Err(error @ (ResolveError::InvalidIdentity | ResolveError::InvalidEndpoints)) => {
+                Err(Unnamed::Refused(format!(
+                    "{typed} cannot be joined: Tailscale's record of that device cannot be used: \
+                     {error}."
+                )))
+            }
+            Err(error) => Err(Unnamed::Refused(format!(
+                "{typed} could not be looked up in Tailscale: {error}."
+            ))),
+        }
+    }
+
+    fn resolve_target(
+        &self,
+        input: &str,
+    ) -> Result<rdx_session::PublicTarget, rdx_session::ResolveError> {
+        use rdx_session::{PublicAddress, PublicTarget, ResolveError};
+        if let Some(address) = parse_literal_address(input)? {
+            return Ok(PublicTarget::Literal(address));
+        }
+        let input = canonical_dns_name(input)?;
+        let tailnet = match &self.tailnet {
+            Ok(tailnet) => tailnet,
+            Err(error) => return Err(error.clone()),
+        };
+        let name = if input.contains('.') {
+            if !input.ends_with(&format!(".{}", tailnet.suffix)) {
+                return Err(ResolveError::WrongTailnet);
+            }
+            input
+        } else {
+            format!("{input}.{}", tailnet.suffix)
+        };
+        let matches = tailnet.by_dns.get(&name).ok_or(ResolveError::NotFound)?;
+        if matches.len() > 1 {
+            return Err(ResolveError::Ambiguous);
+        }
+        let selected_idx = matches[0];
+        let selected = &tailnet.nodes[selected_idx];
+        if tailnet.id_counts.get(&selected.id).copied().unwrap_or(0) > 1
+            || selected
+                .addresses
+                .iter()
+                .any(|ip| tailnet.ip_counts.get(ip).copied().unwrap_or(0) > 1)
+        {
+            return Err(ResolveError::Ambiguous);
+        }
+        if selected_idx == 0 {
+            return Err(ResolveError::ThisComputer);
+        }
+        if !tailnet.this_eligible || !selected.eligible {
+            return Err(ResolveError::Unauthorized);
+        }
+        PublicTarget::selected(
+            selected
+                .addresses
+                .iter()
+                .copied()
+                .map(PublicAddress::from_ip)
+                .collect::<Result<_, _>>()?,
+            selected.id.clone(),
+        )
+    }
+
+    fn one_device<'a>(&'a self, host: &str, resolved: Resolved<'a>) -> Result<&'a Device, Unnamed> {
+        let mut candidates: Vec<&'a Device> = self
+            .name_rows
+            .get(host)
+            .map(|indices| indices.iter().map(|&idx| &self.rows[idx]).collect())
+            .unwrap_or_default();
+        match resolved {
+            Resolved::Unlisted if candidates.is_empty() => return Err(Unnamed::NoDevice),
+            Resolved::Unlisted => return Err(Unnamed::Ambiguous),
+            Resolved::Listed(row) | Resolved::Held(row)
+                if !candidates.iter().any(|named| named.id == row.id) =>
+            {
+                candidates.push(row);
+            }
+            Resolved::Listed(_) | Resolved::Held(_) | Resolved::Nothing => {}
+        }
+        match candidates.as_slice() {
+            [] => Err(Unnamed::NoDevice),
+            [device] => Ok(device),
+            _ => Err(Unnamed::Ambiguous),
+        }
+    }
+}
+
+fn parse_tailnet(bytes: &[u8]) -> Result<ParsedTailnet, rdx_session::ResolveError> {
+    use rdx_session::ResolveError;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err(ResolveError::InvalidStatus);
+    }
+    let status: RawStatus =
+        serde_json::from_slice(bytes).map_err(|_| ResolveError::InvalidStatus)?;
+    if status.backend_state != "Running" {
+        return Err(ResolveError::NotRunning);
+    }
+    let suffix = canonical_dns_name(&status.current_tailnet.magic_dns_suffix)
+        .map_err(|_| ResolveError::InvalidStatus)?;
+    if !suffix.contains('.') {
+        return Err(ResolveError::InvalidStatus);
+    }
+    let owner = status.this.user_id;
+    let this_eligible = status.this.eligible(owner);
+    let mut nodes = Vec::with_capacity(1 + status.peer.len());
+    let mut by_dns: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut id_counts: HashMap<String, usize> = HashMap::new();
+    let mut ip_counts: HashMap<IpAddr, usize> = HashMap::new();
+    let mut peer_dns_by_id: HashMap<String, String> = HashMap::new();
+    for (index, raw) in std::iter::once(&status.this)
+        .chain(status.peer.values())
+        .enumerate()
+    {
+        if index > 0 {
+            let trimmed = raw.dns_name.trim_end_matches('.');
+            if !trimmed.is_empty() {
+                peer_dns_by_id
+                    .entry(raw.id.clone())
+                    .or_insert_with(|| trimmed.to_owned());
+            }
+        }
+        if let Ok(dns) = canonical_dns_name(&raw.dns_name) {
+            by_dns.entry(dns).or_default().push(index);
+        }
+        *id_counts.entry(raw.id.clone()).or_insert(0) += 1;
+        for &ip in &raw.addresses {
+            *ip_counts.entry(ip).or_insert(0) += 1;
+        }
+        nodes.push(IndexedNode {
+            id: raw.id.clone(),
+            addresses: raw.addresses.clone(),
+            eligible: raw.eligible(owner),
+        });
+    }
+    Ok(ParsedTailnet {
+        suffix,
+        this_eligible,
+        nodes,
+        by_dns,
+        id_counts,
+        ip_counts,
+        peer_dns_by_id,
+    })
+}
+
+fn parse_literal_address(
+    input: &str,
+) -> Result<Option<rdx_session::PublicAddress>, rdx_session::ResolveError> {
+    use rdx_session::{PublicAddress, ResolveError};
+    if let Ok(ip) = input.parse::<IpAddr>() {
+        return PublicAddress::from_ip(ip).map(Some);
+    }
+    if input.starts_with('[') && input.ends_with(']') {
+        return input[1..input.len() - 1]
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| ResolveError::InvalidAddress)
+            .and_then(|ip| PublicAddress::from_ip(ip.into()))
+            .map(Some);
+    }
+    if input.contains([':', '[', ']', '%']) {
+        return Err(ResolveError::InvalidAddress);
+    }
+    Ok(None)
+}
+
+fn canonical_dns_name(input: &str) -> Result<String, rdx_session::ResolveError> {
+    let name = input.strip_suffix('.').unwrap_or(input);
+    if name.is_empty()
+        || name.len() > 253
+        || !name.is_ascii()
+        || name.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || (name.contains('.') && name.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+    {
+        return Err(rdx_session::ResolveError::InvalidName);
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
 /// What Tailscale resolves a name or address to, as a join resolves it.
 enum Resolved<'a> {
     /// No machine of the tailnet.
@@ -285,88 +728,6 @@ enum Resolved<'a> {
     Held(&'a Device),
     /// A machine the list does not show, such as this computer or a tagged one.
     Unlisted,
-}
-
-/// The row of the machine Tailscale resolves `typed` to in `status`, exactly as the join
-/// would resolve it. Tailscale's own conflicting record names more than one machine.
-fn resolved_row<'a>(
-    status: &[u8],
-    typed: &str,
-    rows: &'a [Device],
-) -> Result<Resolved<'a>, Unnamed> {
-    use rdx_session::{PublicTarget, ResolveError};
-    let found = |row: Option<&'a Device>| row.map_or(Resolved::Unlisted, Resolved::Listed);
-    match PublicTarget::from_status(status, typed) {
-        Ok(PublicTarget::Literal(address)) => {
-            let ip = address.socket_addr().ip();
-            let holds = |row: &&Device| row.addresses.iter().any(|a| a.parse() == Ok(ip));
-            Ok(rows
-                .iter()
-                .find(holds)
-                .map_or(Resolved::Nothing, Resolved::Held))
-        }
-        Ok(PublicTarget::Selected { node, .. }) => {
-            let is_node = |row: &&Device| tailscale_node(&row.id) == Some(node.as_str());
-            Ok(found(rows.iter().find(is_node)))
-        }
-        Err(
-            ResolveError::NotFound
-            | ResolveError::InvalidName
-            | ResolveError::InvalidAddress
-            | ResolveError::WrongTailnet,
-        ) => Ok(Resolved::Nothing),
-        Err(ResolveError::ThisComputer | ResolveError::Unauthorized) => Ok(Resolved::Unlisted),
-        Err(ResolveError::Ambiguous) => Err(Unnamed::Ambiguous),
-        Err(error @ (ResolveError::InvalidIdentity | ResolveError::InvalidEndpoints)) => {
-            Err(Unnamed::Refused(format!(
-                "{typed} cannot be joined: Tailscale's record of that device cannot be used: \
-                 {error}."
-            )))
-        }
-        Err(error) => Err(Unnamed::Refused(format!(
-            "{typed} could not be looked up in Tailscale: {error}."
-        ))),
-    }
-}
-
-/// The one machine the text names: the one Tailscale resolves it to and those listed under
-/// it exactly. Two different machines, or a resolved one the list does not show beside a
-/// listed name, are more than one.
-fn one_device<'a>(
-    host: &str,
-    resolved: Resolved<'a>,
-    rows: &'a [Device],
-) -> Result<&'a Device, Unnamed> {
-    let mut candidates: Vec<&Device> = rows.iter().filter(|row| row.name == host).collect();
-    match resolved {
-        Resolved::Unlisted if candidates.is_empty() => return Err(Unnamed::NoDevice),
-        Resolved::Unlisted => return Err(Unnamed::Ambiguous),
-        Resolved::Listed(row) | Resolved::Held(row)
-            if !candidates.iter().any(|named| named.id == row.id) =>
-        {
-            candidates.push(row);
-        }
-        Resolved::Listed(_) | Resolved::Held(_) | Resolved::Nothing => {}
-    }
-    match candidates.as_slice() {
-        [] => Err(Unnamed::NoDevice),
-        [device] => Ok(device),
-        _ => Err(Unnamed::Ambiguous),
-    }
-}
-
-/// The MagicDNS name, without its final dot, of the node whose row id is `row_id`, as
-/// `status` gives it. The join resolves it to that node alone: Tailscale's resolution refuses
-/// a name or address two nodes claim.
-fn magic_dns_name(status: &[u8], row_id: &str) -> Option<String> {
-    let node = tailscale_node(row_id)?;
-    let status: serde_json::Value = serde_json::from_slice(status).ok()?;
-    let peers = status["Peer"].as_object()?;
-    let peer = peers
-        .values()
-        .find(|peer| peer["ID"].as_str() == Some(node))?;
-    let name = peer["DNSName"].as_str()?.trim_end_matches('.');
-    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// What the agent is told where this owner's Tailscale machines could not be read.
@@ -981,5 +1342,36 @@ pub(super) mod tests {
                 joins,
             })
             .collect()
+    }
+
+    #[test]
+    fn mark_ambiguous_names_caches_per_distinct_name_and_matches_named() {
+        use std::cell::Cell;
+        let status = crossed_tailnet();
+        let mut devices = serde_json::to_value(tailscale_rows(&status).unwrap()).unwrap();
+        let arr = devices.as_array_mut().unwrap();
+        arr.push(
+            serde_json::json!({"id": "tailscale:dup-1", "name": "x", "join_target": tailnet_v4(3)}),
+        );
+        arr.push(
+            serde_json::json!({"id": "tailscale:dup-2", "name": "X", "join_target": tailnet_v4(2)}),
+        );
+        let mut listing = serde_json::json!({"devices": devices});
+        let calls = Cell::new(0usize);
+        mark_ambiguous_names(
+            &mut listing,
+            |_| {
+                calls.set(calls.get() + 1);
+                HostById::NotSaved
+            },
+            &status,
+        );
+        assert_eq!(calls.get(), 3);
+        for row in listing["devices"].as_array().unwrap() {
+            let name = row["name"].as_str().unwrap();
+            let expected = named(name, unsaved, || Ok(status.clone())) == Err(Unnamed::Ambiguous);
+            let marked = row.get("ambiguous_name") == Some(&serde_json::json!(true));
+            assert_eq!(marked, expected, "{name}");
+        }
     }
 }
