@@ -125,13 +125,13 @@ The splice only copies encrypted bytes. The link secret stays in the URL `#fragm
 
 ## Custom Update Feeds (`RDX_UPDATE_BASE_URL`)
 
-`rdx update` always verifies `manifest.json` against `manifest.json.sig` using the Ed25519 public key compiled in from `crates/rdx-ops/update-keys/<channel>.pub` (exact 64 lowercase hex digits + trailing LF, 65 bytes).
+Release builds default to GitHub Releases (`https://github.com/GetRDX/rdx/releases`). `rdx update` always verifies `manifest.json` against `manifest.json.sig` using the Ed25519 public key compiled in from `crates/rdx-ops/update-keys/<channel>.pub` (exact 64 lowercase hex digits + trailing LF, 65 bytes).
 
 To host your own update feed:
 
 1. Generate your own Ed25519 update-signing keypair and keep the private key offline.
 2. Replace `crates/rdx-ops/update-keys/development.pub` (or `release.pub`) in your fork/build checkout with your public key.
-3. Build with `RDX_UPDATE_BASE_URL=https://updates.example.com` (must be `https://`, with no credentials, query, or fragment).
+3. Build with `RDX_UPDATE_BASE_URL=https://github.com/<owner>/<repo>/releases` (for GitHub Releases) or `RDX_UPDATE_BASE_URL=https://updates.example.com` (for a static HTTPS host; must be `https://`, with no credentials, query, or fragment).
 4. Sign manifests with `rdx-update-sign` (`crates/rdx-update-sign`) before publishing `latest.json`, `manifest.json`, and `manifest.json.sig`.
 
 ## Environment Variable Reference

@@ -288,7 +288,7 @@ async fn receive(
     let client = crate::http::client_builder()
         .ok_or_else(|| Failure::Transport("HTTPS client unavailable".into()))?
         .connect_timeout(CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(crate::http::download_redirect_policy(url))
         .https_only(true)
         .user_agent(concat!("rdx/", env!("CARGO_PKG_VERSION")))
         .build()

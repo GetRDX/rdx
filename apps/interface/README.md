@@ -282,7 +282,7 @@ and in the catalog app archive (`scripts/package_linux_app.py --interface`). The
 The interface carries no viewer, no bundled `rdx` and no state; it links `crates/rdx-ops` (`features = ["in-app"]`,
 with `--features linux-host-catalog` in packaged builds) directly in-process, with no `app-cli.json` lookup. The `.deb`
 installs the standalone `rdx` CLI separately at `/usr/bin/rdx` (or `/usr/bin/rdx-development`), while `/usr/lib/<pkg>/`
-and `RDX-linux-<arch>.tar.gz` hold only `rdx-app-linux`, `rdx-interface`, `rdx-component.json`, and
+and `RDX-App-linux-<arch>.tar.gz` hold only `rdx-app-linux`, `rdx-interface`, `rdx-component.json`, and
 `Components/archive-<sha>.tar.gz`. It adds a launcher and icon under the app id its windows carry (`APP_ID` in
 `rdx-interface/src/window.rs`: `io.getrdx.RDX.Interface.Development`, `io.getrdx.RDX.Interface`).
 

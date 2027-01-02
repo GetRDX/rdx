@@ -11,10 +11,12 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from common import (
+    DEFAULT_RELEASE_BASE_URL,
     ROOT,
     ReleaseError,
     assert_no_test_marker,
     build_remap_env,
+    default_release_base_url,
     normalize_base_url,
     require_team_id,
     run_checked,
@@ -39,12 +41,12 @@ def build_linux(*, arch, out_dir, base_url):
     version = workspace_version(ROOT)
     verify_tag_matches_version(version)
     require_team_id()
-    base = normalize_base_url(base_url)
+    base = normalize_base_url(base_url or default_release_base_url())
 
     env = build_remap_env(ROOT)
     env["RDX_BUILD_CHANNEL"] = "release"
     env["RDX_AUTO_UPDATE"] = "1"
-    if base_url:
+    if base_url or base != DEFAULT_RELEASE_BASE_URL:
         env["RDX_UPDATE_BASE_URL"] = base
 
     target_dir = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
@@ -183,7 +185,7 @@ def build_linux(*, arch, out_dir, base_url):
         (whole_app_dir / "Components").mkdir()
         shutil.copy2(out_dir / host_archive_rel, whole_app_dir / "Components" / f"archive-{host_sha}.tar.gz")
 
-        app_tarball = f"RDX-linux-{arch}.tar.gz"
+        app_tarball = f"RDX-App-linux-{arch}.tar.gz"
         cli_tarball = f"rdx-linux-{arch}.tar.gz"
         write_dir_targz(whole_app_dir, "RDX", out_dir / app_tarball)
         write_single_binary_targz(cli_bin, "rdx", out_dir / cli_tarball)
