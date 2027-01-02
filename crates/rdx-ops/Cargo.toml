@@ -54,8 +54,7 @@ sha2 = "=0.10.9"
 # the tests play that host's side of the connection. Each asks billing's `issue-plan` for a plan
 # with the signed-in account.
 [target.'cfg(target_os = "linux")'.dependencies]
-rdx-guest-link = { path = "../rdx-guest-link", features = ["x11", "billing"] }
-# The file names of the openh264 releases the Linux app takes, for doctor (nothing is loaded).
+rdx-guest-link = { path = "../rdx-guest-link", features = ["billing"] }
 rdx-openh264 = { path = "../rdx-openh264" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -66,9 +65,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rdx-guest-link = { path = "../rdx-guest-link", features = ["billing"] }
-rdx-win-desktop = { path = "../rdx-win-desktop" }
-# `rdx viewer codec` lists the codecs this computer decodes in hardware, as the app's
-# presenter finds them (src/hardware_codecs.rs; Gdi for the primary display's adapter).
+rdx-win-desktop = { path = "../rdx-win-desktop", default-features = false }
 windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
 windows-core = "=0.62.2"
 rdx-windows-lifetime = { path = "../rdx-windows-lifetime" }
@@ -76,32 +73,23 @@ rdx-windows-task = { path = "../rdx-windows-task" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dev-dependencies]
-# The guest-link tests sign their own plans.
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 rdx-devices = { path = "../rdx-devices", features = ["test-support"] }
-# The update tests sign manifests as the publish scripts do.
 rdx-update-sign = { path = "../rdx-update-sign" }
 tokio = { version = "1", features = ["sync", "test-util"] }
 
 [features]
+default = ["guest-x11"]
+guest-x11 = ["rdx-guest-link/x11"]
 distribution-fixture = []
-# Wire-level agent helpers for `rdx mcp` (does not depend on `rdx-agent`).
 agent-mcp = ["rdx-control/agent-mcp"]
 development-catalog = []
 macos-release-catalog = []
 windows-host-catalog = []
-# The RDX app's pin, read at build time from the file RDX_WINDOWS_APP_CATALOG names (scripts/windows/build_dev.ps1).
 windows-app-catalog = []
-# The Linux RDX app's pin, read at build time from the file RDX_LINUX_APP_CATALOG names (scripts/package_linux_app.py).
 linux-app-catalog = []
-# The Linux host's pin, read at build time from the file RDX_LINUX_HOST_CATALOG names
-# (scripts/package_linux_app.py --component host).
 linux-host-catalog = []
-# Linked inside the RDX app (or the legacy bundled `rdx` helper): its app is the one that encloses
-# it, and it installs the host from the archive that app carries. On Windows it counts as a build
-# with the app (`windows-app-catalog`), whose catalog it then does not compile in.
 in-app = ["windows-app-catalog"]
-# Test-only fixtures used by `crates/rdx`'s dev-dependency tests; never enabled in shipped builds.
 test-support = ["rdx-devices/test-support"]

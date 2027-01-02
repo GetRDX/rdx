@@ -13,6 +13,7 @@
 //! of the status. The notice is the core's decision (`crate::quality::notice`): a shell draws
 //! what [`SessionEvents::on_notice`](super::SessionEvents::on_notice) gives and calls back.
 
+#[cfg(feature = "media")]
 use super::session::ViewerSession;
 use std::fmt;
 
@@ -506,7 +507,7 @@ pub(crate) fn is_in_range(settings: &QualitySettings) -> bool {
     settings.shared().valid()
 }
 
-/// A block of its own, as an exported block is read whole.
+#[cfg(feature = "media")]
 #[cfg_attr(feature = "bindings", uniffi::export)]
 impl ViewerSession {
     /// Asks the host for `settings`; the filter applies in the viewer from the next frame.

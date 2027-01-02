@@ -79,7 +79,7 @@ impl Place {
         Ok(opened)
     }
 
-    /// Takes the channel's owner pipe.
+    #[cfg(feature = "media")]
     pub fn acquire_owner(&self) -> io::Result<rdx_client_owner::Owner> {
         crate::owner::acquire()
     }

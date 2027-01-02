@@ -118,7 +118,7 @@ fn parse_list(body: &[u8]) -> Option<Vec<SignedInDevice>> {
 
 fn parse_row(row: &Value) -> Option<SignedInDevice> {
     let text = |field: &str| row[field].as_str();
-    let time = |field: &str| text(field).and_then(rdx_guest_link::rfc3339::unix_seconds);
+    let time = |field: &str| text(field).and_then(rdx_control::rfc3339::unix_seconds);
     let id = text("id").filter(|id| is_uuid(id))?;
     Some(SignedInDevice {
         id: id.to_ascii_lowercase(),

@@ -3,15 +3,24 @@
 //! The calls for the cursor and for the clipboard stand in `cursor.rs` and `clipboard.rs`
 //! beside this file, as blocks of the same object.
 
+#[cfg(feature = "media")]
 use super::events::SessionEvents;
 use super::quality::{QualityChange, QualityCondition, QualityReason, QualitySettings, SoundPoint};
 use super::services::PlatformServices;
-use super::{AttemptReason, Button, KeyTransition, PathClass, ShortcutKeys, VideoCodec};
+use super::{AttemptReason, PathClass, VideoCodec};
+#[cfg(feature = "media")]
+use super::{Button, KeyTransition, ShortcutKeys};
+#[cfg(feature = "media")]
 use crate::connect::{Asking, Joining};
+#[cfg(feature = "media")]
 use crate::frame_sink::FramePath;
+#[cfg(feature = "media")]
 use crate::log::Log;
+#[cfg(feature = "media")]
 use crate::run::{self, Config, Loopback, Origin};
+#[cfg(feature = "media")]
 use crate::shared::Shared;
+#[cfg(feature = "media")]
 use rdx_input::Point;
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -461,29 +470,18 @@ pub enum HostPlatform {
     Linux,
 }
 
-/// One session with a host, from the first connection to its end. Dropping the last
-/// reference without [`Self::close`] still stops the session, closes its sockets and
-/// zeroizes its keys.
-///
-/// Every method may be called from any thread and returns at once: none waits for the
-/// network, the host or the session's own thread.
+#[cfg(feature = "media")]
 #[cfg_attr(feature = "bindings", derive(uniffi::Object))]
 pub struct ViewerSession {
     pub(super) shared: Arc<Shared>,
-    /// The latency probe's thread and the audio probe's, when armed: dropping the session
-    /// waits for them.
     #[cfg(feature = "development")]
     probes: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
-/// How long dropping a session of a `development` build waits for its probe's `done`
-/// record and its journals' closing records to be written.
 #[cfg(feature = "development")]
 const OBSERVATION_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// What a binding carries. An exported block is read whole by the generator, so it holds
-/// nothing a generator cannot read: the helpers stand in the block after it, and the calls
-/// only a `development` build has in `development.rs`.
+#[cfg(feature = "media")]
 #[cfg_attr(feature = "bindings", uniffi::export)]
 impl ViewerSession {
     /// Starts joining `target` and returns at once; what follows arrives through `events`,
@@ -748,7 +746,7 @@ pub struct InputLease {
     pub token: u64,
 }
 
-/// What the bindings do not carry.
+#[cfg(feature = "media")]
 impl ViewerSession {
     /// Escape with the release chord stays a key for the rest of the session, whichever
     /// shortcut keys it has: Escape reaches the host and input is not given up. For a
@@ -1079,8 +1077,7 @@ impl ViewerSession {
     }
 }
 
-/// The viewer's settings in the shell's settings folder; None for a shell that keeps none
-/// (`PlatformServices::settings_root`).
+#[cfg(feature = "media")]
 fn saved_settings(
     services: &dyn PlatformServices,
 ) -> Option<rdx_devices::settings::ViewerSettings> {
@@ -1088,10 +1085,7 @@ fn saved_settings(
     Some(rdx_devices::settings::load(std::path::Path::new(&root)))
 }
 
-/// In a `development` build, dropping the last reference also waits, for at most three
-/// seconds, until the probe wrote its `done` record and the journals their closing records:
-/// a shell that exits right after it let go of the session loses none of them. A release
-/// build waits for nothing.
+#[cfg(feature = "media")]
 impl Drop for ViewerSession {
     fn drop(&mut self) {
         self.close();

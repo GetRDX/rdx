@@ -12,6 +12,8 @@ use std::{
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use zeroize::Zeroizing;
 
+pub use rdx_control::plan_key::PlanKeyError;
+
 use crate::UsageKey;
 
 const MAGIC: &[u8] = b"RDX-GUEST-PLAN/1\0";
@@ -20,21 +22,14 @@ const BODY: usize = 17 + 1 + 8 + HOLDER;
 const FILE: usize = BODY + 64;
 const BUNDLE_MAGIC: &[u8] = b"RDX-GUEST-BUNDLE/1\0";
 const SEED: usize = 32;
-/// A plan bundle's length: 157 bytes.
 const BUNDLE: usize = BUNDLE_MAGIC.len() + FILE + SEED;
-/// The key this build's guest plans are signed with, compiled in; see `build.rs`.
+#[cfg(test)]
 const BUILT_IN_KEY: Option<&str> = option_env!("RDX_GUEST_PLAN_KEY");
 
 const _: () = assert!(MAGIC.len() == 17);
 
-/// The byte a plan carries for the channel it was issued for. A build accepts only its own,
-/// and a build of any other channel accepts none.
 pub(crate) fn channel_byte() -> Option<u8> {
-    match rdx_protocol::CHANNEL {
-        "development" => Some(1),
-        "release" => Some(2),
-        _ => None,
-    }
+    rdx_control::plan_key::channel_byte()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,39 +37,8 @@ pub enum PlanError {
     Rejected,
 }
 
-/// Why this build has no key to check plans with. Its `Display` is what the owner reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlanKeyError {
-    Missing,
-    Unreadable,
-    NoChannel,
-}
-
-impl fmt::Display for PlanKeyError {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(match self {
-            Self::Missing => rdx_words::guest::NO_PLAN_KEY,
-            Self::Unreadable => rdx_words::guest::PLAN_KEY_UNREADABLE,
-            Self::NoChannel => rdx_words::guest::NO_PLAN_CHANNEL,
-        })
-    }
-}
-
-impl std::error::Error for PlanKeyError {}
-
-/// The plan issuer's public key this build was compiled with. Nothing read at run time
-/// replaces it, and a build compiled without one refuses.
 pub fn built_in_key() -> Result<VerifyingKey, PlanKeyError> {
-    channel_byte().ok_or(PlanKeyError::NoChannel)?;
-    let text = BUILT_IN_KEY.ok_or(PlanKeyError::Missing)?;
-    if text.len() != 64 || !text.is_ascii() {
-        return Err(PlanKeyError::Unreadable);
-    }
-    let mut bytes = [0u8; 32];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
-            .map_err(|_| PlanKeyError::Unreadable)?;
-    }
+    let bytes = rdx_control::built_in_key()?;
     VerifyingKey::from_bytes(&bytes).map_err(|_| PlanKeyError::Unreadable)
 }
 

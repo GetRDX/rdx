@@ -8,8 +8,8 @@ use rdx_control::guest::{
 use rdx_guest::GuestRefusal;
 
 use crate::{
-    BillingRefusal, DialFault, LinkClose, LinkEventKind, MintRefusal, NotAdmitted, PlanKeyError,
-    SessionEnd, StartError,
+    BillingRefusal, DialFault, LinkClose, LinkEventKind, MintRefusal, NotAdmitted, SessionEnd,
+    StartError,
 };
 
 impl From<LinkEventKind> for GuestReport {
@@ -119,16 +119,6 @@ impl From<StartError> for GuestOpenRefusal {
         match error {
             StartError::Thread => Self::HostStartFailed,
             StartError::Random => Self::Random,
-        }
-    }
-}
-
-impl From<PlanKeyError> for GuestOpenRefusal {
-    fn from(error: PlanKeyError) -> Self {
-        match error {
-            PlanKeyError::Missing => Self::NoPlanKey,
-            PlanKeyError::Unreadable => Self::PlanKeyUnreadable,
-            PlanKeyError::NoChannel => Self::NoPlanChannel,
         }
     }
 }

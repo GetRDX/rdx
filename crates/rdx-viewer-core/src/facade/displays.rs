@@ -8,6 +8,7 @@
 //! frame of that picture was shown; meanwhile no input is sent and what the person held is
 //! released, as losing focus does.
 
+#[cfg(feature = "media")]
 use super::session::ViewerSession;
 use std::fmt;
 
@@ -159,7 +160,7 @@ pub struct DisplayWords {
     pub unsupported: String,
 }
 
-/// The calls of the host's displays, an exported block of their own.
+#[cfg(feature = "media")]
 #[cfg_attr(feature = "bindings", uniffi::export)]
 impl ViewerSession {
     /// The host's displays as the session knows them now.

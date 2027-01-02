@@ -38,15 +38,12 @@ gpui-base = "=0.9.0"
 
 # Compiled here from the start so this workspace's lock and the gate's dependency checks cover the slice's real graph.
 # The viewer-only rule holds: never add rdx-host, rdx-media or rdx-session's `host` feature.
-rdx-app = { path = "../../crates/rdx-app" }
+rdx-app = { path = "../../crates/rdx-app", default-features = false }
 rdx-app-chrome = { path = "../../crates/rdx-app-chrome" }
-# The app bridge's typed join (`rdx_control::app_bridge`); already in the graph through rdx-app.
 rdx-control = { path = "../../crates/rdx-control" }
 rdx-devices = { path = "../../crates/rdx-devices" }
-# In-process operational layer (host lifecycle, settings, status, account, guest links, pairings,
-# codecs, viewer join, updater). Never enables `rdx-session/host`.
-rdx-ops = { path = "../../crates/rdx-ops", features = ["in-app"] }
-rdx-viewer-core = { path = "../../crates/rdx-viewer-core" }
+rdx-ops = { path = "../../crates/rdx-ops", default-features = false, features = ["in-app"] }
+rdx-viewer-core = { path = "../../crates/rdx-viewer-core", default-features = false }
 rdx-words = { path = "../../crates/rdx-words" }
 rdx-interface-signals = { path = "rdx-interface-signals" }
 # The hop from another thread to GPUI's foreground executor: the version GPUI itself takes.

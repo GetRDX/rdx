@@ -10,9 +10,6 @@ publish = false
 # The RDX account this computer is signed in to, and the app plan that says whether app
 # streaming and agent control are this account's (`docs/app-plans.md`).
 [dependencies]
-# The key app plans are signed with is the guest plans' key, compiled into that crate.
-rdx-guest-link = { path = "../rdx-guest-link" }
-# Which addresses may carry a token: `https://`, or `http://` on a loopback IP address.
 rdx-control = { path = "../rdx-control" }
 # The session and the cached plan are small private files of the state directory.
 rdx-devices = { path = "../rdx-devices" }
@@ -31,3 +28,4 @@ zeroize = "=1.9.0"
 
 [dev-dependencies]
 rdx-devices = { path = "../rdx-devices", features = ["test-support"] }
+rdx-guest-link = { path = "../rdx-guest-link" }

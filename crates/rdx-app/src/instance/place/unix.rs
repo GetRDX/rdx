@@ -150,7 +150,7 @@ impl Place {
         }
     }
 
-    /// Takes the channel's owner lock in the same directory.
+    #[cfg(feature = "media")]
     pub fn acquire_owner(&self) -> io::Result<rdx_client_owner::Owner> {
         rdx_client_owner::acquire_in(&self.directory)
     }

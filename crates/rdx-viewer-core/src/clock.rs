@@ -11,24 +11,31 @@
 
 use std::time::Duration;
 
-/// Microseconds on the core's clock.
 pub(crate) fn now_us() -> i64 {
-    rdx_direct_media::now_us()
+    #[cfg(feature = "media")]
+    {
+        rdx_direct_media::now_us()
+    }
+    #[cfg(not(feature = "media"))]
+    {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        i64::try_from(ORIGIN.get_or_init(Instant::now).elapsed().as_micros()).unwrap_or(i64::MAX)
+    }
 }
 
-/// [`now_us`] as the policies and the input scheduler take time: a span since the clock's
-/// own zero, which never goes back.
 pub(crate) fn now() -> Duration {
     Duration::from_micros(u64::try_from(now_us()).unwrap_or(0))
 }
 
-/// `rdx_viewer_now_us` of `include/rdx_frame_sink.h`.
+#[cfg(feature = "media")]
 #[no_mangle]
 pub extern "C" fn rdx_viewer_now_us() -> i64 {
     now_us()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "media"))]
 mod tests {
     use super::rdx_viewer_now_us;
 

@@ -1,7 +1,3 @@
-//! Times as the account service and billing send them, RFC 3339 with any offset, read to the
-//! second. Billing's owner links and the account's signed-in devices are both listed with them.
-
-/// Seconds since 1970 of an RFC 3339 time such as `2026-10-22T10:00:00.123456+00:00`.
 pub fn unix_seconds(text: &str) -> Option<i64> {
     let (date, rest) = text.split_once(['T', 't', ' '])?;
     let mut date_parts = date.split('-');
@@ -86,8 +82,6 @@ fn days_in_month(year: i64, month: i64) -> i64 {
     }
 }
 
-/// Days from 1970-01-01 to the proleptic Gregorian date (Howard Hinnant's `days_from_civil`,
-/// the inverse of `billing::civil`).
 fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
     let year = if month <= 2 {
         year.checked_sub(1)?

@@ -24,7 +24,7 @@ mod page_package;
 mod plan;
 mod relay_claim;
 mod report;
-pub mod rfc3339;
+pub use rdx_control::rfc3339;
 pub mod route;
 mod service;
 mod share;

@@ -18,15 +18,18 @@
 //! says so ([`GuestSession::listen`]), and the host's sound goes to its output through the C
 //! audio output interface (`include/rdx_audio_output.h`), as a session's sound does.
 
+#[cfg(feature = "media")]
 use crate::facade::{
-    AudioOutputState, AudioState, MicEvents, MicInputError, MicMode, MicUiState, QualityError,
-    QualitySettings, QualityStatus,
+    AudioOutputState, MicEvents, MicInputError, MicMode, MicUiState, QualityError, QualitySettings,
 };
+use crate::facade::{AudioState, QualityStatus};
+#[cfg(feature = "media")]
 use crate::guest;
 use rdx_guest::GuestUrl;
 use rdx_words::{app, guest as words};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+#[cfg(feature = "media")]
 use std::sync::Arc;
 use zeroize::Zeroize;
 
@@ -259,7 +262,7 @@ guest_events!({
     }
 });
 
-/// Gives the shell a Direct P2P state transition, where the trait has the callback.
+#[cfg(feature = "media")]
 pub(crate) fn give_guest_p2p(
     events: &dyn GuestEvents,
     route: GuestRoute,
@@ -317,14 +320,13 @@ pub fn guest_reconnecting_sentence() -> String {
     words::RECONNECTING.to_owned()
 }
 
-/// One guest session, on threads of its own: one for the connection, which also hands video
-/// frames to the shell's presenter, and one that decodes the pictures and gives them to the
-/// shell.
+#[cfg(feature = "media")]
 #[cfg_attr(feature = "bindings", derive(uniffi::Object))]
 pub struct GuestSession {
     running: guest::Running,
 }
 
+#[cfg(feature = "media")]
 #[cfg_attr(feature = "bindings", uniffi::export)]
 impl GuestSession {
     /// The requested settings and the output last acknowledged by the guest host.
@@ -598,13 +600,14 @@ impl GuestSession {
     }
 }
 
-/// A session that nothing holds any more is ended.
+#[cfg(feature = "media")]
 impl Drop for GuestSession {
     fn drop(&mut self) {
         self.disconnect();
     }
 }
 
+#[cfg(feature = "media")]
 impl GuestSession {
     fn open_inner(
         mut link: String,

@@ -8,8 +8,11 @@
 //! host refusal/pause, or OS audio interruption. The core never auto-enables the microphone
 //! without an explicit user action.
 
+#[cfg(feature = "media")]
 use super::session::ViewerSession;
+#[cfg(feature = "media")]
 use super::SessionState;
+#[cfg(feature = "media")]
 use std::sync::Arc;
 
 /// How the user activates microphone forwarding from the toolbar or shortcut.
@@ -87,7 +90,7 @@ pub fn is_mic_ready_for_voice_command(state: MicUiState) -> bool {
     state == MicUiState::Active
 }
 
-/// Microphone controls exported on [`ViewerSession`] (Direct v2 sessions).
+#[cfg(feature = "media")]
 #[cfg_attr(feature = "bindings", uniffi::export)]
 impl ViewerSession {
     /// Requests microphone forwarding on (`true`) or off (`false`). Turning off immediately stops

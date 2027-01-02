@@ -419,11 +419,10 @@ pub struct WebKeys<'a> {
     pub grant: &'a [u8],
 }
 
-/// A fresh X25519 key pair: the page's browser key, or a host's Web Connect key.
 pub fn web_keypair() -> Result<(zeroize::Zeroizing<[u8; 32]>, [u8; 32]), HandshakeError> {
     let params =
         snow::params::NoiseParams::from_str(WEB_PATTERN).map_err(|_| HandshakeError::Failed)?;
-    let pair = snow::Builder::new(params)
+    let pair = noise_builder(params)
         .generate_keypair()
         .map_err(|_| HandshakeError::Failed)?;
     let mut private = zeroize::Zeroizing::new([0u8; 32]);
@@ -438,16 +437,8 @@ pub fn web_keypair() -> Result<(zeroize::Zeroizing<[u8; 32]>, [u8; 32]), Handsha
     Ok((private, public))
 }
 
-/// The public half of an X25519 private key.
 pub fn web_public_key(private: &[u8; 32]) -> [u8; 32] {
-    use snow::resolvers::CryptoResolver;
-    let mut dh = snow::resolvers::DefaultResolver
-        .resolve_dh(&snow::params::DHChoice::Curve25519)
-        .expect("the default resolver has Curve25519");
-    dh.set(private);
-    let mut public = [0u8; 32];
-    public.copy_from_slice(dh.pubkey());
-    public
+    curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(*private).to_bytes()
 }
 
 fn web_noise(keys: WebKeys<'_>, initiator: bool) -> Result<snow::HandshakeState, HandshakeError> {
@@ -455,7 +446,7 @@ fn web_noise(keys: WebKeys<'_>, initiator: bool) -> Result<snow::HandshakeState,
         snow::params::NoiseParams::from_str(WEB_PATTERN).map_err(|_| HandshakeError::Failed)?;
     let mut prologue = WEB_PROLOGUE_LABEL.to_vec();
     prologue.extend_from_slice(keys.grant);
-    let builder = snow::Builder::new(params)
+    let builder = noise_builder(params)
         .prologue(&prologue)
         .local_private_key(keys.own_private)
         .remote_public_key(keys.peer_public)
@@ -697,11 +688,248 @@ fn responder(psk: &Psk, id: LinkId) -> Result<snow::HandshakeState, HandshakeErr
     build(psk, id, false)
 }
 
+fn noise_builder(params: snow::params::NoiseParams) -> snow::Builder<'static> {
+    snow::Builder::with_resolver(params, Box::new(GuestResolver))
+}
+
+struct GuestResolver;
+
+impl snow::resolvers::CryptoResolver for GuestResolver {
+    fn resolve_rng(&self) -> Option<Box<dyn snow::types::Random>> {
+        Some(Box::new(GuestRng))
+    }
+
+    fn resolve_dh(&self, choice: &snow::params::DHChoice) -> Option<Box<dyn snow::types::Dh>> {
+        match *choice {
+            snow::params::DHChoice::Curve25519 => Some(Box::new(Dh25519::default())),
+            _ => None,
+        }
+    }
+
+    fn resolve_hash(
+        &self,
+        choice: &snow::params::HashChoice,
+    ) -> Option<Box<dyn snow::types::Hash>> {
+        match *choice {
+            snow::params::HashChoice::SHA256 => Some(Box::new(HashSha256::default())),
+            _ => None,
+        }
+    }
+
+    fn resolve_cipher(
+        &self,
+        choice: &snow::params::CipherChoice,
+    ) -> Option<Box<dyn snow::types::Cipher>> {
+        match *choice {
+            snow::params::CipherChoice::ChaChaPoly => Some(Box::new(CipherChaChaPoly::default())),
+            _ => None,
+        }
+    }
+}
+
+struct GuestRng;
+
+impl rand08::RngCore for GuestRng {
+    fn next_u32(&mut self) -> u32 {
+        rand08::rngs::OsRng.next_u32()
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        rand08::rngs::OsRng.next_u64()
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        rand08::rngs::OsRng.fill_bytes(dest);
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand08::Error> {
+        rand08::rngs::OsRng.try_fill_bytes(dest)
+    }
+}
+
+impl rand08::CryptoRng for GuestRng {}
+
+impl snow::types::Random for GuestRng {}
+
+#[derive(Default)]
+struct Dh25519 {
+    privkey: [u8; 32],
+    pubkey: [u8; 32],
+}
+
+impl Drop for Dh25519 {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.privkey);
+    }
+}
+
+impl Dh25519 {
+    fn derive_pubkey(&mut self) {
+        self.pubkey = curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(self.privkey)
+            .to_bytes();
+    }
+}
+
+impl snow::types::Dh for Dh25519 {
+    fn name(&self) -> &'static str {
+        "25519"
+    }
+
+    fn pub_len(&self) -> usize {
+        32
+    }
+
+    fn priv_len(&self) -> usize {
+        32
+    }
+
+    fn set(&mut self, privkey: &[u8]) {
+        self.privkey = [0u8; 32];
+        let len = privkey.len().min(32);
+        self.privkey[..len].copy_from_slice(&privkey[..len]);
+        self.derive_pubkey();
+    }
+
+    fn generate(&mut self, rng: &mut dyn snow::types::Random) {
+        let mut bytes = [0u8; 32];
+        rng.fill_bytes(&mut bytes);
+        self.privkey = bytes;
+        zeroize::Zeroize::zeroize(&mut bytes);
+        self.derive_pubkey();
+    }
+
+    fn pubkey(&self) -> &[u8] {
+        &self.pubkey
+    }
+
+    fn privkey(&self) -> &[u8] {
+        &self.privkey
+    }
+
+    fn dh(&self, pubkey: &[u8], out: &mut [u8]) -> Result<(), snow::Error> {
+        if pubkey.len() < 32 || out.len() < 32 {
+            return Err(snow::Error::Dh);
+        }
+        let mut peer = [0u8; 32];
+        peer.copy_from_slice(&pubkey[..32]);
+        let shared = curve25519_dalek::montgomery::MontgomeryPoint(peer)
+            .mul_clamped(self.privkey)
+            .to_bytes();
+        out[..32].copy_from_slice(&shared);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct CipherChaChaPoly {
+    key: [u8; 32],
+}
+
+impl Drop for CipherChaChaPoly {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+    }
+}
+
+impl snow::types::Cipher for CipherChaChaPoly {
+    fn name(&self) -> &'static str {
+        "ChaChaPoly"
+    }
+
+    fn set(&mut self, key: &[u8]) {
+        self.key = [0u8; 32];
+        let len = key.len().min(32);
+        self.key[..len].copy_from_slice(&key[..len]);
+    }
+
+    fn encrypt(&self, nonce: u64, authtext: &[u8], plaintext: &[u8], out: &mut [u8]) -> usize {
+        use chacha20poly1305::{aead::AeadInPlace, ChaCha20Poly1305, KeyInit};
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[4..].copy_from_slice(&nonce.to_le_bytes());
+        out[..plaintext.len()].copy_from_slice(plaintext);
+        let tag = ChaCha20Poly1305::new(&self.key.into())
+            .encrypt_in_place_detached(&nonce_bytes.into(), authtext, &mut out[..plaintext.len()])
+            .expect("ChaCha20-Poly1305 encryption");
+        out[plaintext.len()..plaintext.len() + tag.len()].copy_from_slice(&tag);
+        plaintext.len() + tag.len()
+    }
+
+    fn decrypt(
+        &self,
+        nonce: u64,
+        authtext: &[u8],
+        ciphertext: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, snow::Error> {
+        use chacha20poly1305::{aead::AeadInPlace, ChaCha20Poly1305, KeyInit};
+        const TAG_LEN: usize = 16;
+        let message_len = ciphertext
+            .len()
+            .checked_sub(TAG_LEN)
+            .ok_or(snow::Error::Decrypt)?;
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[4..].copy_from_slice(&nonce.to_le_bytes());
+        out[..message_len].copy_from_slice(&ciphertext[..message_len]);
+        ChaCha20Poly1305::new(&self.key.into())
+            .decrypt_in_place_detached(
+                &nonce_bytes.into(),
+                authtext,
+                &mut out[..message_len],
+                ciphertext[message_len..].into(),
+            )
+            .map_err(|_| snow::Error::Decrypt)?;
+        Ok(message_len)
+    }
+}
+
+struct HashSha256 {
+    hasher: sha2::Sha256,
+}
+
+impl Default for HashSha256 {
+    fn default() -> Self {
+        use sha2::Digest;
+        Self {
+            hasher: sha2::Sha256::new(),
+        }
+    }
+}
+
+impl snow::types::Hash for HashSha256 {
+    fn block_len(&self) -> usize {
+        64
+    }
+
+    fn hash_len(&self) -> usize {
+        32
+    }
+
+    fn name(&self) -> &'static str {
+        "SHA256"
+    }
+
+    fn reset(&mut self) {
+        use sha2::Digest;
+        self.hasher = sha2::Sha256::new();
+    }
+
+    fn input(&mut self, data: &[u8]) {
+        use sha2::Digest;
+        self.hasher.update(data);
+    }
+
+    fn result(&mut self, out: &mut [u8]) {
+        use sha2::Digest;
+        let hash = self.hasher.finalize_reset();
+        out[..32].copy_from_slice(&hash);
+    }
+}
+
 fn build(psk: &Psk, id: LinkId, initiator: bool) -> Result<snow::HandshakeState, HandshakeError> {
     let prologue = prologue(id);
     let params =
         snow::params::NoiseParams::from_str(PATTERN).map_err(|_| HandshakeError::Failed)?;
-    let builder = snow::Builder::new(params)
+    let builder = noise_builder(params)
         .prologue(&prologue)
         .psk(0, psk.as_bytes());
     let built = if initiator {
@@ -1032,5 +1260,69 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn guest_resolver_supports_only_guest_suite_and_matches_vectors() {
+        use snow::params::{CipherChoice, DHChoice, HashChoice};
+        use snow::resolvers::CryptoResolver;
+
+        let resolver = GuestResolver;
+        assert!(resolver.resolve_rng().is_some());
+        assert!(resolver.resolve_dh(&DHChoice::Curve25519).is_some());
+        assert!(resolver.resolve_dh(&DHChoice::Ed448).is_none());
+        assert!(resolver.resolve_cipher(&CipherChoice::ChaChaPoly).is_some());
+        assert!(resolver.resolve_cipher(&CipherChoice::AESGCM).is_none());
+        assert!(resolver.resolve_hash(&HashChoice::SHA256).is_some());
+        assert!(resolver.resolve_hash(&HashChoice::SHA512).is_none());
+        assert!(resolver.resolve_hash(&HashChoice::Blake2s).is_none());
+        assert!(resolver.resolve_hash(&HashChoice::Blake2b).is_none());
+
+        let mut hasher = resolver.resolve_hash(&HashChoice::SHA256).unwrap();
+        let mut digest = [0u8; 32];
+        hasher.input(b"abc");
+        hasher.result(&mut digest);
+        assert_eq!(
+            digest,
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad,
+            ]
+        );
+
+        let mut dh = resolver.resolve_dh(&DHChoice::Curve25519).unwrap();
+        let scalar: [u8; 32] = [
+            0xa5, 0x46, 0xe3, 0x6b, 0xf0, 0x52, 0x7c, 0x9d, 0x3b, 0x16, 0x15, 0x4b, 0x82, 0x46,
+            0x5e, 0xdd, 0x62, 0x14, 0x4c, 0x0a, 0xc1, 0xfc, 0x5a, 0x18, 0x50, 0x6a, 0x22, 0x44,
+            0xba, 0x44, 0x9a, 0xc4,
+        ];
+        let peer: [u8; 32] = [
+            0xe6, 0xdb, 0x68, 0x67, 0x58, 0x30, 0x30, 0xdb, 0x35, 0x94, 0xc1, 0xa4, 0x24, 0xb1,
+            0x5f, 0x7c, 0x72, 0x66, 0x24, 0xec, 0x26, 0xb3, 0x35, 0x3b, 0x10, 0xa9, 0x03, 0xa6,
+            0xd0, 0xab, 0x1c, 0x4c,
+        ];
+        dh.set(&scalar);
+        let mut shared = [0u8; 32];
+        dh.dh(&peer, &mut shared).unwrap();
+        assert_eq!(
+            shared,
+            [
+                0xc3, 0xda, 0x55, 0x37, 0x9d, 0xe9, 0xc6, 0x90, 0x8e, 0x94, 0xea, 0x4d, 0xf2, 0x8d,
+                0x08, 0x4f, 0x32, 0xec, 0xcf, 0x03, 0x49, 0x1c, 0x71, 0xf7, 0x54, 0xb4, 0x07, 0x55,
+                0x77, 0xa2, 0x85, 0x52,
+            ]
+        );
+
+        let mut cipher = resolver.resolve_cipher(&CipherChoice::ChaChaPoly).unwrap();
+        cipher.set(&[0x42; 32]);
+        let mut sealed = [0u8; 21];
+        assert_eq!(cipher.encrypt(7, b"ad", b"hello", &mut sealed), 21);
+        let mut opened = [0u8; 5];
+        assert_eq!(cipher.decrypt(7, b"ad", &sealed, &mut opened), Ok(5));
+        assert_eq!(&opened, b"hello");
+        assert!(cipher
+            .decrypt(7, b"ad", &sealed[..15], &mut opened)
+            .is_err());
     }
 }

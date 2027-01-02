@@ -81,7 +81,8 @@ impl Account {
     /// build without either checks no plan.
     pub fn built_in(dir: PathBuf) -> Result<Self, Lock> {
         let service = Service::built_in().map_err(|_| Lock::NoService)?;
-        let key = rdx_guest_link::built_in_key().map_err(|_| Lock::NoService)?;
+        let bytes = rdx_control::built_in_key().map_err(|_| Lock::NoService)?;
+        let key = VerifyingKey::from_bytes(&bytes).map_err(|_| Lock::NoService)?;
         Ok(Self::new(dir, service, key))
     }
 }

@@ -8,7 +8,9 @@
 //! render plays silence. Mute and volume are this session's alone: the host goes on sending,
 //! and nothing of them is saved.
 
+#[cfg(feature = "media")]
 use super::session::ViewerSession;
+#[cfg(feature = "media")]
 use std::sync::Arc;
 
 /// Where a session's sound stands.
@@ -55,7 +57,7 @@ pub enum AudioOutputState {
     Failed,
 }
 
-/// The calls of sound, an exported block of their own.
+#[cfg(feature = "media")]
 #[cfg_attr(feature = "bindings", uniffi::export)]
 impl ViewerSession {
     /// Mute outputs zeros and skips decoding; packets are still counted and the host keeps

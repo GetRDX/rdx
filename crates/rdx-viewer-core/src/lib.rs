@@ -26,6 +26,8 @@
 //! input goes straight onto the endpoint's lane from the calling thread, and everything
 //! else is a word left for the session's thread.
 
+#![cfg_attr(not(feature = "media"), allow(dead_code))]
+
 #[cfg(all(feature = "development", not(unix)))]
 compile_error!("the `development` feature reads and writes unix files: it needs a unix target");
 
@@ -34,23 +36,32 @@ compile_error!("the `development` feature reads and writes unix files: it needs 
 #[cfg(feature = "bindings")]
 uniffi::setup_scaffolding!();
 
+#[cfg(feature = "media")]
 mod app_window;
+#[cfg(feature = "media")]
 mod audio;
+#[cfg(feature = "media")]
 pub mod audio_port;
 #[cfg(feature = "bindings")]
 mod bindings;
+#[cfg(feature = "media")]
 mod clipboard;
 mod clock;
 mod connect;
+#[cfg(feature = "media")]
 mod cursor;
+#[cfg(feature = "media")]
 mod diagnostics;
 mod directory;
 mod displays;
 pub mod facade;
 #[cfg(feature = "development")]
 mod fault;
+#[cfg(feature = "media")]
 pub mod frame_sink;
+#[cfg(feature = "media")]
 mod guest;
+#[cfg(feature = "media")]
 mod input;
 #[cfg(feature = "development")]
 mod journal;
@@ -59,22 +70,30 @@ mod lan_presence;
 #[cfg(feature = "development")]
 mod ledger;
 mod log;
+#[cfg(feature = "media")]
 mod mic;
+#[cfg(feature = "media")]
 pub mod mic_port;
 #[cfg(feature = "development")]
 mod observe;
+#[cfg(feature = "media")]
 mod onlink;
 mod pairing;
 mod pinned_thumbnail;
 #[cfg(feature = "development")]
 mod probe;
+#[cfg(feature = "media")]
 mod quality;
 #[cfg(feature = "development")]
 mod request;
 mod retry;
+#[cfg(feature = "media")]
 mod run;
+#[cfg(feature = "media")]
 mod shared;
+#[cfg(feature = "media")]
 mod stats;
+#[cfg(feature = "media")]
 mod still;
 pub mod store;
 #[cfg(all(test, feature = "development"))]
@@ -82,32 +101,23 @@ mod testchallenge;
 #[cfg(all(test, feature = "development"))]
 mod testdir;
 mod told;
+#[cfg(feature = "media")]
 mod viewport;
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(test, feature = "media", any(target_os = "macos", target_os = "linux")))]
 mod tests;
 
-// The Direct crate keeps a port constant of its own, since it must not depend on
-// `rdx-protocol`. A session's signaling and its media share the one port.
+#[cfg(feature = "media")]
 const _: () = assert!(rdx_protocol::PUBLIC_PORT == rdx_direct_media::PUBLIC_PORT);
 
+#[cfg(feature = "media")]
 use facade::{PlatformServices, SessionEvents, StartError, StartOptions, Target, ViewerSession};
+#[cfg(feature = "media")]
 use rdx_session::LocalTailscale;
+#[cfg(feature = "media")]
 use std::sync::Arc;
 
-/// [`ViewerSession::start`] with the local Tailscale to ask handed in. The trait is Rust's
-/// alone, so this is no part of the facade. A LAN target asks no Tailscale, and `tailscale`
-/// is then not used.
-///
-/// This is no second way to a Tailscale. On a computer where
-/// `rdx_session::find_local_tailscale` looks for one, the only backend that may be handed
-/// in is the one that lookup gave: a caller never finds a program or an endpoint another
-/// way, also not when the lookup gave none or refused one. The other callers are a platform
-/// that has no system Tailscale to look up, whose shell hands in what stands for it there,
-/// and tests that stand one in.
-///
-/// The Tailscale is asked who the host is, for this viewer's own check that it joined the
-/// device it was told to. It lets nobody in anywhere: a host judges its peers by its own.
+#[cfg(feature = "media")]
 pub fn start_with_tailscale(
     target: Target,
     options: StartOptions,
@@ -126,14 +136,7 @@ pub fn start_with_tailscale(
     )
 }
 
-/// What the core asks of a host for a session: no WebRTC peer, input, the view's size, the
-/// host's cursor, the quality controls, HEVC 4:4:4 capability (selected only when the window's
-/// `StartOptions::codec` explicitly prefers it and the presenter decodes it), clipboard text
-/// where the shell has a clipboard to offer and pictures too where it moves them
-/// (`has_pictures`, as [`facade::PlatformClipboard::pictures`] says), and sound where the shell
-/// plays it (`has_audio`, as `StartOptions::audio`). Whoever joins a host for a session it
-/// hands to [`start_admitted`] asks this, so that the session is the one a join of the core's
-/// own would have made.
+#[cfg(feature = "media")]
 pub fn desktop_request(
     has_clipboard: bool,
     has_pictures: bool,
@@ -149,20 +152,7 @@ pub fn desktop_request(
     })
 }
 
-/// A session over signaling that a host already admitted, for the app's viewer owner: it
-/// joins a host for a terminal, with the pairing code a person typed there where one is
-/// needed, and the window that shows the desktop is the core's like any other.
-///
-/// This is no way in. `session` exists because a host let this computer in, over one of
-/// the two ways there are, and the core judges nobody and asks no host anything to make
-/// it. It uses what the two ends settled: a session that is not a `direct` one fails as
-/// `NoBinding`, and a feature the host did not answer is not used.
-///
-/// The session's thread joins nothing. When the signaling ends the session fails, and
-/// joining again is its maker's business, with a new session. The pairing store's role
-/// that a session joined by a pairing rests on stays its maker's to hold for as long as
-/// the session lives. `session` goes on being served by the runtime that made it, which
-/// must go on running.
+#[cfg(feature = "media")]
 pub fn start_admitted(
     session: rdx_session::Session,
     options: StartOptions,

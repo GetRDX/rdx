@@ -13,48 +13,32 @@ publish = false
 crate-type = ["lib", "staticlib"]
 
 [features]
-default = []
-# The generated Swift bindings: the core's facade, and what this crate adds to it. Only the
-# macOS app's build turns it on (and enables `rdx-ops/in-app` for the Swift shell); the Windows
-# and Linux shells and GPUI interface enable `rdx-ops/in-app` directly so `rdx-agent` (linked
-# into standalone `rdx --features agent-mcp`) never pulls `in-app` into the standalone CLI.
-bindings = ["dep:uniffi", "rdx-viewer-core/bindings", "rdx-ops/in-app"]
-# The core's latency probe, session journal and fault injection. The core's build script
-# refuses it on any channel but development, and it needs a unix target.
-development = ["rdx-viewer-core/development"]
-# The headed agent (`owner::agent`): a development terminal drives a window the owner opened.
-# The owner refuses it on any channel but development.
-agent-mcp = ["rdx-client-owner/agent-mcp", "rdx-control/agent-mcp"]
+default = ["media"]
+media = ["rdx-viewer-core/media", "dep:rdx-clipboard", "dep:rdx-client-owner"]
+bindings = ["media", "dep:uniffi", "rdx-viewer-core/bindings", "rdx-ops/in-app"]
+development = ["media", "rdx-viewer-core/development"]
+agent-mcp = ["media", "rdx-client-owner/agent-mcp", "rdx-control/agent-mcp"]
 
 [build-dependencies]
-# The macOS network path shim, `native/network_path.c`.
 cc = "1"
 
 [dependencies]
-rdx-client-owner = { path = "../rdx-client-owner" }
-# The OS clipboard workers behind the core's `PlatformClipboard`.
-rdx-clipboard = { path = "../rdx-clipboard" }
-# Where the installed pairing store and the owner's runtime directory are, and the owner's
-# wire. The core itself never depends on it.
+rdx-client-owner = { path = "../rdx-client-owner", optional = true }
+rdx-clipboard = { path = "../rdx-clipboard", optional = true }
 rdx-control = { path = "../rdx-control" }
 rdx-devices = { path = "../rdx-devices" }
 rdx-input = { path = "../rdx-input" }
-# Never with `host`: the app joins hosts and is none.
 rdx-session = { path = "../rdx-session", features = ["experimental-lan", "installed-paths"] }
-rdx-viewer-core = { path = "../rdx-viewer-core" }
+rdx-viewer-core = { path = "../rdx-viewer-core", default-features = false }
 rdx-words = { path = "../rdx-words" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "io-util"] }
-# The `bindings` feature only.
 uniffi = { version = "=0.32.2", default-features = false, optional = true }
 zeroize = "=1.9.0"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
-# Operational layer (repair_app). Never enables `rdx-session/host`, and never turns on
-# `rdx-ops/in-app` unconditionally (only `bindings` turns it on here; Windows/Linux shells and
-# `apps/interface` enable `rdx-ops/in-app` directly).
-rdx-ops = { path = "../rdx-ops" }
+rdx-ops = { path = "../rdx-ops", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

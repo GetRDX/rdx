@@ -2,9 +2,13 @@
 //! checks in §5.3's order, the forgery bound, and the bodies that are the guest's own (PING's frame id, PONG's
 //! layout, the frame blob's prefix).
 
+#[cfg(not(target_arch = "wasm32"))]
+use rdx_datagram::aead::Ring as DatagramAead;
+#[cfg(target_arch = "wasm32")]
+use rdx_datagram::aead::RustCrypto as DatagramAead;
 use rdx_datagram::{
-    aead::RustCrypto, precheck, Header, PacketTable, PnCounter, ReplayWindow, FEEDBACK_BODY,
-    HEADER_LEN, MAX_SHARDS, OVERHEAD, RECOVER_BODY,
+    precheck, Header, PacketTable, PnCounter, ReplayWindow, FEEDBACK_BODY, HEADER_LEN, MAX_SHARDS,
+    OVERHEAD, RECOVER_BODY,
 };
 
 use super::input::{INPUT_ACK_BODY, INPUT_MIN_BODY};
@@ -110,7 +114,7 @@ const AUDIO_LEAST_BODY: usize = 18;
 const MIC_AUDIO_LEAST_BODY: usize = 18;
 
 /// The ChaCha20-Poly1305 key of one direction of one attempt, on RustCrypto, always under [`GUEST_VFLAGS`].
-pub(crate) type PacketKey = rdx_datagram::PacketKey<RustCrypto>;
+pub(crate) type PacketKey = rdx_datagram::PacketKey<DatagramAead>;
 
 /// A VIDEO shard's bytes in an attempt of datagram `size` (§5.4).
 pub fn shard_size(size: u16) -> usize {

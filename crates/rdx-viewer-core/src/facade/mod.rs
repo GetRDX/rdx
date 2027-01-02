@@ -62,7 +62,9 @@
 mod app_window;
 mod apps;
 mod audio;
+#[cfg(feature = "media")]
 mod clipboard;
+#[cfg(feature = "media")]
 mod cursor;
 #[cfg(feature = "development")]
 mod development;
@@ -71,6 +73,8 @@ mod displays;
 mod events;
 mod guest;
 mod lan_pairing;
+#[cfg(not(feature = "media"))]
+mod media_types;
 mod mic;
 mod names;
 mod pairing;
@@ -78,6 +82,7 @@ mod quality;
 mod services;
 mod session;
 mod settings;
+#[cfg(feature = "media")]
 mod still;
 mod toolbar;
 mod words;
@@ -99,13 +104,17 @@ pub use quality::*;
 pub use services::*;
 pub use session::*;
 pub use settings::*;
+#[cfg(feature = "media")]
 pub use still::*;
 pub use toolbar::*;
 pub use words::*;
 
 #[cfg(feature = "development")]
 pub use crate::fault::FaultError;
+#[cfg(not(feature = "media"))]
+pub use media_types::{AttemptReason, PathClass, VideoCodec};
 pub use rdx_devices::settings::{AudioDelay, BitrateNetwork, SessionOpening, ShortcutKeys};
+#[cfg(feature = "media")]
 pub use rdx_direct_media::{PathClass, Reason as AttemptReason, VideoCodec};
 pub use rdx_input::cursor::CursorMode;
 pub use rdx_input::{Button, KeyTransition};

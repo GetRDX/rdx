@@ -209,19 +209,12 @@ mod asking {
         }
     }
 
-    /// Where this computer's guest links are asked for.
     pub struct Asking {
-        /// The guest-link host of this process, which starts its screen at the first link.
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "guest-x11"))]
         host: rdx_guest_link::control::GuestHost,
     }
 
-    /// What billing lists this computer as, for the links minted for it: its own name only
-    /// while the installed channel's name sharing is on. Off, a setting that cannot be read, a
-    /// run isolated by `RDX_STATE_DIR` (which never reads it) and a name that cannot be read
-    /// all send nothing, which billing lists as the fixed "Unnamed computer", never the
-    /// system's name. Read once, as the guest-link host starts.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "guest-x11"))]
     fn listed_name() -> String {
         use rdx_session::{
             lan::name_sharing::{self, Setting},
@@ -239,17 +232,12 @@ mod asking {
     }
 
     impl Asking {
-        /// On a Mac and on Windows nothing starts here: the running RDX Host is asked for each
-        /// link.
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(not(all(target_os = "linux", feature = "guest-x11")))]
         pub fn start() -> Result<Self, String> {
             Ok(Self {})
         }
 
-        /// The guest-link host of this process, with this build's plan key and the X11 screen.
-        /// This process is no `rdx host`, and cannot tell whether one runs a session of the
-        /// owner's beside it, so it lets a guest in regardless (`docs/parity.md`, "Guest links").
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "guest-x11"))]
         pub fn start() -> Result<Self, String> {
             use rdx_control::guest::GuestOpenRefusal;
             use rdx_guest_link::{control::GuestHost, ServiceConfig, SharedDesktop};
@@ -261,7 +249,6 @@ mod asking {
                     plan_key,
                     clock: rdx_guest_link::system_clock(),
                     owner_session: std::sync::Arc::new(|| false),
-                    // Only a link minted for billing sends it, to billing's list of links.
                     host_name: listed_name(),
                 };
                 Ok((config, Box::new(desktop) as Box<dyn SharedDesktop>))
@@ -271,8 +258,7 @@ mod asking {
             Ok(Self { host })
         }
 
-        /// Asks for one link, which belongs to the connection the returned client holds.
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(not(all(target_os = "linux", feature = "guest-x11")))]
         pub fn ask(&self, command: &Command, plan: &[u8]) -> Result<GuestLinkClient, String> {
             if command.mic && !crate::host_mic::IS_SUPPORTED {
                 return Err(rdx_words::mic::cli::NO_SETTING.to_owned());
@@ -280,10 +266,8 @@ mod asking {
             if crate::discovery::state_dir_override().is_some() {
                 return Err(words::ISOLATED.into());
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             let stream = rdx_control::connect_host();
-            // The host of this account in this session: one in another session (over SSH)
-            // shares a screen this session does not see, and its pipe refuses this one.
             #[cfg(windows)]
             let stream = rdx_control::connect_running_host();
             let stream = stream.map_err(|_| words::NO_HOST.to_string())?;
@@ -291,7 +275,7 @@ mod asking {
                 .map_err(|_| words::HOST_LOST.to_string())
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "guest-x11"))]
         pub fn ask(&self, command: &Command, plan: &[u8]) -> Result<GuestLinkClient, String> {
             use rdx_control::guest::GuestLinkRequest;
             let failed = |_| words::HOST_START_FAILED.to_string();
@@ -305,14 +289,12 @@ mod asking {
             Ok(client)
         }
 
-        /// Whether this process holds a screen for its links, which leaving waits for.
         pub fn holds_screen(&self) -> bool {
-            cfg!(target_os = "linux")
+            cfg!(all(target_os = "linux", feature = "guest-x11"))
         }
 
-        /// Lets go of what this process holds: on Linux its host and screen, once they stop.
         pub fn finish(self) {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", feature = "guest-x11"))]
             self.host.join();
         }
     }
