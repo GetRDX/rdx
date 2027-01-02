@@ -994,7 +994,14 @@ fn run_worker(channel: &mut UnixStream) -> bool {
                     Err(InputError::Expired)
                 } else {
                     valid_deadline(deadline)
-                        .and_then(|()| native.validate(deadline.min(deadline_after(100_000)?)))
+                        .and_then(|()| {
+                            let limit = deadline.min(deadline_after(100_000)?);
+                            if reset {
+                                native.validate(limit)
+                            } else {
+                                native.check_events(limit)
+                            }
+                        })
                         .map(|()| {
                             authority = Some(deadline);
                             native.renewed();
@@ -1011,7 +1018,7 @@ fn run_worker(channel: &mut UnixStream) -> bool {
                     valid_deadline(deadline_us)
                         .and_then(|()| action.action())
                         .and_then(|action| {
-                            native.apply(action, deadline_us.min(deadline_after(100_000)?))
+                            native.apply(action, deadline_us.min(deadline_after(200_000)?))
                         })
                 }
             }
@@ -1025,7 +1032,7 @@ fn run_worker(channel: &mut UnixStream) -> bool {
                     valid_deadline(deadline_us)
                         .and_then(|()| action.in_place())
                         .and_then(|action| {
-                            native.apply_in_place(action, deadline_us.min(deadline_after(100_000)?))
+                            native.apply_in_place(action, deadline_us.min(deadline_after(200_000)?))
                         })
                 }
             }

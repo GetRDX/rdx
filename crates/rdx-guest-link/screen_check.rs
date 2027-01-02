@@ -17,13 +17,15 @@ use ed25519_dalek::SigningKey;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use rdx_guest::{
-    ButtonPointer, Buttons, Control, GuestAnswer, GuestLink, GuestRequest, Media, Motion,
-    PageSession, PageStep, Pointer, Wheel, OFFERS_POINTER,
+    ButtonPointer, Buttons, Control, GuestAnswer, GuestLink, GuestRequest, Key, Media, Motion,
+    PageSession, PageStep, Pointer, Wheel, OFFERS_KEYS, OFFERS_POINTER,
 };
 use rdx_guest_link::{
     desktop::{self, X11Desktop},
-    sign, system_clock, GuestService, MintRequest, ServiceConfig, Splice,
+    sign, system_clock, GuestService, LinkClose, LinkEvent, LinkEventKind, MintRequest,
+    ServiceConfig, SessionEnd, Splice,
 };
+use rdx_input::{KeyTransition, PhysicalKey};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use x11rb::connection::Connection;
@@ -33,6 +35,7 @@ use x11rb::rust_connection::RustConnection;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 const XTEST_POINTER: &str = "Virtual core XTEST pointer";
+const XTEST_KEYBOARD: &str = "Virtual core XTEST keyboard";
 /// Relative movements with the right button held, past every edge of the screen on the way.
 const MOVES: [(i16, i16); 12] = [
     (120, 0),
@@ -171,7 +174,7 @@ async fn run(display: String) -> Result<(), String> {
         owner_session: std::sync::Arc::new(|| false),
         host_name: "screen check".into(),
     };
-    let (service, _events) =
+    let (service, events) =
         GuestService::start(config, Box::new(screen)).map_err(|error| error.to_string())?;
     let splice_url = format!("ws://{}", splice.local_addr());
     let plan = plan(&key);
@@ -197,9 +200,25 @@ async fn run(display: String) -> Result<(), String> {
     let guest_url = format!("{splice_url}/g/{id}?side=guest");
     let joined =
         tokio::time::timeout(Duration::from_secs(90), session(guest_url, link, &display)).await;
+    let still_live = service.live();
     tokio::task::spawn_blocking(move || service.stop())
         .await
         .map_err(|error| error.to_string())?;
+    let seen_events: Vec<LinkEvent> = events.try_iter().collect();
+    if let Some(failed) = seen_events.iter().find(|event| {
+        matches!(
+            event.kind,
+            LinkEventKind::SessionEnded(SessionEnd::ScreenFailed)
+                | LinkEventKind::Closed(LinkClose::ScreenFailed)
+        )
+    }) {
+        return Err(format!("guest link died with screen failure: {failed:?}"));
+    }
+    if still_live != 1 {
+        return Err(format!(
+            "expected 1 live guest link after bursts, got {still_live}"
+        ));
+    }
     match joined {
         Ok(result) => result,
         Err(_) => Err("the screen check did not finish in time".into()),
@@ -291,13 +310,16 @@ async fn session(guest_url: String, link: GuestLink, display: &str) -> Result<()
     let mut picture = None;
     for _ in 0..8000 {
         match guest.take().await.map_err(|_| "the frame stopped")? {
-            PageStep::Pending | PageStep::Receiving(_) => {}
+            PageStep::Pending
+            | PageStep::Receiving(_)
+            | PageStep::Media(Media::OfferExt(_) | Media::QualityState(_) | Media::PaceStats(_)) => {
+            }
             PageStep::Media(Media::Offer(bits)) => offer = Some(bits),
             PageStep::Media(Media::Jpeg(frame)) => {
                 picture = Some(frame);
                 break;
             }
-            _ => return Err("the frame was not a picture".into()),
+            other => return Err(format!("the frame was not a picture: {other:?}")),
         }
     }
     let picture = picture.ok_or("a captured frame did not arrive")?;
@@ -351,6 +373,11 @@ async fn session(guest_url: String, link: GuestLink, display: &str) -> Result<()
     if offer.is_none_or(|bits| bits & OFFERS_POINTER == 0) {
         return Err(format!("the host did not offer the pointer ({offer:?})"));
     }
+    if offer.is_none_or(|bits| bits & OFFERS_KEYS == 0) {
+        return Err(format!("the host did not offer keys ({offer:?})"));
+    }
+    screen.key_burst().await?;
+    screen.click_burst().await?;
     screen.buttons_and_movement().await?;
     screen.chord().await?;
     screen.wheel().await?;
@@ -489,6 +516,97 @@ impl Screen {
             .await?;
         self.releases_become(mark, &[1]).await?;
         println!("tag 2 at {target:?}: pressed [1], released [1]");
+        Ok(())
+    }
+
+    async fn key_burst(&mut self) -> Result<(), String> {
+        let mark = self.quiet().await?;
+        let usages: [u16; 20] = [
+            0x17, 0x0b, 0x08, 0x2c, 0x14, 0x18, 0x0c, 0x06, 0x0e, 0x2c, 0x05, 0x15, 0x12, 0x1a,
+            0x11, 0x2c, 0x09, 0x12, 0x1b, 0x28,
+        ];
+        for (idx, usage) in usages.into_iter().enumerate() {
+            let key = PhysicalKey::new(usage).ok_or("valid HID usage")?;
+            self.guest
+                .send(Media::Key(Key {
+                    key,
+                    transition: KeyTransition::Down,
+                }))
+                .await?;
+            if idx == 0 {
+                self.guest
+                    .send(Media::Key(Key {
+                        key,
+                        transition: KeyTransition::Repeat,
+                    }))
+                    .await?;
+            }
+            self.guest
+                .send(Media::Key(Key {
+                    key,
+                    transition: KeyTransition::Up,
+                }))
+                .await?;
+        }
+        let expected = usages.len();
+        let raw = &self.raw;
+        self.guest
+            .until("the key burst", || {
+                let seen = raw.since(mark);
+                let pressed = seen.iter().filter(|e| e.kind == Kind::KeyPress).count();
+                let released = seen.iter().filter(|e| e.kind == Kind::KeyRelease).count();
+                pressed >= expected && released >= expected
+            })
+            .await?;
+        let seen = self.raw.since(mark);
+        let pressed = seen.iter().filter(|e| e.kind == Kind::KeyPress).count();
+        let released = seen.iter().filter(|e| e.kind == Kind::KeyRelease).count();
+        if pressed != released {
+            return Err(format!(
+                "key burst left mismatched counts: pressed={pressed} released={released}"
+            ));
+        }
+        let keymap = self
+            .conn
+            .query_keymap()
+            .map_err(|_| "query keymap".to_string())?
+            .reply()
+            .map_err(|_| "query keymap".to_string())?;
+        if keymap.keys.iter().any(|byte| *byte != 0) {
+            return Err(format!(
+                "key burst left keys held in keymap: {:?}",
+                keymap.keys
+            ));
+        }
+        println!("key burst x{expected}: pressed={pressed}, released={released}");
+        Ok(())
+    }
+
+    async fn click_burst(&mut self) -> Result<(), String> {
+        let mark = self.quiet().await?;
+        let clicks = 20usize;
+        for i in 0..clicks {
+            let x = 80 + u16::try_from(i * 4).unwrap_or(0);
+            let y = 80 + u16::try_from(i * 2).unwrap_or(0);
+            self.guest
+                .send(Media::ButtonPointer(ButtonPointer {
+                    x,
+                    y,
+                    buttons: Buttons::PRIMARY,
+                }))
+                .await?;
+            self.guest
+                .send(Media::ButtonPointer(ButtonPointer {
+                    x,
+                    y,
+                    buttons: Buttons::NONE,
+                }))
+                .await?;
+        }
+        let want = vec![1u32; clicks];
+        self.presses_become(mark, &want).await?;
+        self.releases_become(mark, &want).await?;
+        println!("click burst x{clicks}: pressed={clicks}, released={clicks}");
         Ok(())
     }
 
@@ -722,6 +840,8 @@ enum Kind {
     Press,
     Release,
     Motion,
+    KeyPress,
+    KeyRelease,
 }
 
 /// One raw event of the XTEST pointer, as `xinput test-xi2 --root` reports it.
@@ -783,10 +903,19 @@ impl RawEvents {
             .env("DISPLAY", display)
             .output()
             .map_err(|_| "xinput did not run".to_string())?;
-        let xtest: u32 = String::from_utf8_lossy(&listed.stdout)
+        let xtest_pointer: u32 = String::from_utf8_lossy(&listed.stdout)
             .trim()
             .parse()
             .map_err(|_| "the XTEST pointer was not listed".to_string())?;
+        let listed_kbd = Command::new("xinput")
+            .args(["list", "--id-only", XTEST_KEYBOARD])
+            .env("DISPLAY", display)
+            .output()
+            .map_err(|_| "xinput did not run".to_string())?;
+        let xtest_keyboard: u32 = String::from_utf8_lossy(&listed_kbd.stdout)
+            .trim()
+            .parse()
+            .map_err(|_| "the XTEST keyboard was not listed".to_string())?;
         let mut child = Command::new("stdbuf")
             .args(["-oL", "xinput", "test-xi2", "--root"])
             .env("DISPLAY", display)
@@ -799,7 +928,15 @@ impl RawEvents {
         let events = Arc::new(Mutex::new(Vec::new()));
         let (listed, devices) = mpsc::channel();
         let kept = Arc::clone(&events);
-        std::thread::spawn(move || read_raw(BufReader::new(stdout), xtest, &kept, &listed));
+        std::thread::spawn(move || {
+            read_raw(
+                BufReader::new(stdout),
+                xtest_pointer,
+                xtest_keyboard,
+                &kept,
+                &listed,
+            )
+        });
         let raw = Self { child, events };
         devices
             .recv_timeout(Duration::from_secs(5))
@@ -823,9 +960,18 @@ impl Drop for RawEvents {
     }
 }
 
-fn read_raw(lines: impl BufRead, xtest: u32, events: &Mutex<Vec<Raw>>, listed: &mpsc::Sender<()>) {
+fn read_raw(
+    lines: impl BufRead,
+    xtest_pointer: u32,
+    xtest_keyboard: u32,
+    events: &Mutex<Vec<Raw>>,
+    listed: &mpsc::Sender<()>,
+) {
     let keep = |raw: Option<Raw>| {
-        if let Some(raw) = raw.filter(|raw| raw.source == xtest) {
+        if let Some(raw) = raw.filter(|raw| match raw.kind {
+            Kind::Press | Kind::Release | Kind::Motion => raw.source == xtest_pointer,
+            Kind::KeyPress | Kind::KeyRelease => raw.source == xtest_keyboard,
+        }) {
             events.lock().unwrap().push(raw);
         }
     };
@@ -841,6 +987,8 @@ fn read_raw(lines: impl BufRead, xtest: u32, events: &Mutex<Vec<Raw>>, listed: &
             keep(current.take());
             in_valuators = false;
             let kind = match rest.split_whitespace().next() {
+                Some("13") => Some(Kind::KeyPress),
+                Some("14") => Some(Kind::KeyRelease),
                 Some("15") => Some(Kind::Press),
                 Some("16") => Some(Kind::Release),
                 Some("17") => Some(Kind::Motion),

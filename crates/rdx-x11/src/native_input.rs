@@ -9,6 +9,7 @@ use rdx_input::{Action, Button, Edge, KeyTransition, Point};
 use std::{
     cell::Cell,
     collections::BTreeMap,
+    thread,
     time::{Duration, Instant},
 };
 use x11rb::{
@@ -17,7 +18,7 @@ use x11rb::{
         randr::{ConnectionExt as _, NotifyMask},
         xinput::{self, ConnectionExt as _},
         xkb::{self, ConnectionExt as _},
-        xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask},
+        xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask, Mapping},
         xtest::ConnectionExt as _,
         Event,
     },
@@ -28,6 +29,9 @@ const KEYBOARD: u16 = 256;
 const PIXELS_PER_STEP: i32 = 40;
 const MAX_STEPS: i32 = 8;
 const VALIDATE_INTERVAL: Duration = Duration::from_millis(500);
+const CONFIRM_WAIT_US: u64 = 80_000;
+const CLEANUP_CONFIRM_WAIT_US: u64 = 150_000;
+const CONFIRM_POLL_SLEEP: Duration = Duration::from_millis(2);
 fn group_parts() -> xkb::StatePart {
     xkb::StatePart::GROUP_STATE
         | xkb::StatePart::GROUP_BASE
@@ -211,30 +215,89 @@ impl Native {
             max_steps_per_axis: MAX_STEPS as u8,
         }
     }
+    fn keyboard_changed(&self) -> Result<bool, InputError> {
+        let names = self
+            .connection
+            .xkb_get_names(
+                KEYBOARD,
+                xkb::NameDetail::KEY_NAMES | xkb::NameDetail::KEY_ALIASES,
+            )
+            .map_err(unknown)?
+            .reply()
+            .map_err(unknown)?;
+        if keyboard::resolve(&names) != self.keys {
+            return Ok(true);
+        }
+        self.group_changed()
+    }
+    fn group_changed(&self) -> Result<bool, InputError> {
+        let group = self
+            .connection
+            .xkb_get_state(KEYBOARD)
+            .map_err(unknown)?
+            .reply()
+            .map_err(unknown)?
+            .group;
+        Ok(group != self.group)
+    }
+    fn pointer_map_changed(&self) -> Result<bool, InputError> {
+        let map = self
+            .connection
+            .get_pointer_mapping()
+            .map_err(unknown)?
+            .reply()
+            .map_err(unknown)?
+            .map;
+        Ok(map != self.pointer_map)
+    }
     fn poll_events(&self, deadline: u64) -> Result<(), InputError> {
         self.connection.stream().begin(deadline, false);
+        let mut check_keyboard = false;
+        let mut check_group = false;
+        let mut check_pointer = false;
+        let mut drained = false;
         for _ in 0..256 {
             match self.connection.poll_for_event().map_err(unknown)? {
-                None => return Ok(()),
+                None => {
+                    drained = true;
+                    break;
+                }
                 Some(
                     Event::RandrNotify(_)
                     | Event::RandrScreenChangeNotify(_)
-                    | Event::ConfigureNotify(_)
-                    | Event::MappingNotify(_)
-                    | Event::XkbNewKeyboardNotify(_)
+                    | Event::ConfigureNotify(_),
+                ) => return Err(InputError::Invalidated),
+                Some(
+                    Event::XkbNewKeyboardNotify(_)
                     | Event::XkbMapNotify(_)
                     | Event::XkbNamesNotify(_),
-                ) => return Err(InputError::Invalidated),
+                ) => check_keyboard = true,
+                Some(Event::MappingNotify(event)) => match event.request {
+                    Mapping::POINTER => check_pointer = true,
+                    _ => check_keyboard = true,
+                },
                 Some(Event::XkbStateNotify(event))
                     if u16::from(event.changed & group_parts()) != 0 =>
                 {
-                    return Err(InputError::Invalidated)
+                    check_group = true;
                 }
                 Some(Event::Error(_)) => return Err(InputError::OutcomeUnknown),
                 Some(_) => {}
             }
         }
-        Err(InputError::Invalidated)
+        if !drained {
+            return Err(InputError::Invalidated);
+        }
+        if check_pointer && self.pointer_map_changed()? {
+            return Err(InputError::Invalidated);
+        }
+        if check_keyboard && self.keyboard_changed()? {
+            return Err(InputError::Invalidated);
+        }
+        if !check_keyboard && check_group && self.group_changed()? {
+            return Err(InputError::Invalidated);
+        }
+        Ok(())
     }
     pub fn check_events(&self, deadline: u64) -> Result<(), InputError> {
         if self.last_validated.get().elapsed() >= VALIDATE_INTERVAL {
@@ -247,22 +310,8 @@ impl Native {
         if server::snapshot(&self.connection, self.screen, self.observation.server)
             .map_err(unknown)?
             != self.observation
-            || self
-                .connection
-                .get_pointer_mapping()
-                .map_err(unknown)?
-                .reply()
-                .map_err(unknown)?
-                .map
-                != self.pointer_map
-            || self
-                .connection
-                .xkb_get_state(KEYBOARD)
-                .map_err(unknown)?
-                .reply()
-                .map_err(unknown)?
-                .group
-                != self.group
+            || self.pointer_map_changed()?
+            || self.group_changed()?
         {
             return Err(InputError::Invalidated);
         }
@@ -298,6 +347,31 @@ impl Native {
             .get(usize::from(logical) / 32)
             .map(|word| word & (1 << (logical % 32)) != 0)
             .ok_or(InputError::Unavailable)
+    }
+    fn confirm_state(
+        &self,
+        deadline: u64,
+        wait_us: u64,
+        mut check: impl FnMut() -> Result<bool, InputError>,
+    ) -> Result<bool, InputError> {
+        if check()? {
+            return Ok(true);
+        }
+        let limit = connection::now_us()
+            .map_err(unknown)?
+            .saturating_add(wait_us)
+            .min(deadline);
+        loop {
+            let now = connection::now_us().map_err(unknown)?;
+            if now >= limit {
+                return Ok(false);
+            }
+            let remaining = limit - now;
+            thread::sleep(CONFIRM_POLL_SLEEP.min(Duration::from_micros(remaining)));
+            if check()? {
+                return Ok(true);
+            }
+        }
     }
     fn fake(&self, kind: u8, code: u8, x: i16, y: i16) -> Result<(), InputError> {
         flush_mutation(
@@ -384,23 +458,23 @@ impl Native {
     }
     /// Takes the held buttons to `wanted` where the pointer is: lifts first, then presses,
     /// and before the first press the pointer is kept on the shared output.
-    fn hold(&mut self, wanted: ButtonSet) -> Result<(), InputError> {
+    fn hold(&mut self, wanted: ButtonSet, deadline: u64) -> Result<(), InputError> {
         let changes = button_changes(|logical| self.held_buttons.contains_key(&logical), wanted);
         let mut kept = false;
         for (logical, edge) in changes {
             if edge == Edge::Up {
-                self.lift_button(logical)?;
+                self.lift_button(logical, deadline, CONFIRM_WAIT_US)?;
                 continue;
             }
             if !kept {
                 self.keep_on_output()?;
                 kept = true;
             }
-            self.press_button(logical)?;
+            self.press_button(logical, deadline)?;
         }
         Ok(())
     }
-    fn scroll(&mut self, horizontal: i16, vertical: i16) -> Result<(), InputError> {
+    fn scroll(&mut self, horizontal: i16, vertical: i16, deadline: u64) -> Result<(), InputError> {
         for (axis, delta) in [horizontal, vertical].into_iter().enumerate() {
             let steps = scroll_steps(&mut self.remainder[axis], delta);
             let logical = match (axis, steps > 0) {
@@ -410,28 +484,32 @@ impl Native {
                 _ => 4,
             };
             for _ in 0..steps.abs() {
-                self.press_button(logical)?;
-                self.lift_button(logical)?;
+                self.press_button(logical, deadline)?;
+                self.lift_button(logical, deadline, CONFIRM_WAIT_US)?;
             }
         }
         Ok(())
     }
-    fn press_button(&mut self, logical: u8) -> Result<(), InputError> {
+    fn press_button(&mut self, logical: u8, deadline: u64) -> Result<(), InputError> {
         if self.held_buttons.contains_key(&logical) {
             return Ok(());
         }
-        if self.button_down(logical)? {
-            return Err(InputError::AlreadyDown);
+        if !self.confirm_state(
+            deadline,
+            CONFIRM_WAIT_US,
+            || Ok(!self.button_down(logical)?),
+        )? {
+            return Ok(());
         }
         let physical = physical_button(&self.pointer_map, logical)?;
         self.held_buttons.insert(logical, physical);
         self.fake(4, physical, 0, 0)?;
-        if !self.button_down(logical)? {
+        if !self.confirm_state(deadline, CONFIRM_WAIT_US, || self.button_down(logical))? {
             return Err(InputError::OutcomeUnknown);
         }
         Ok(())
     }
-    fn lift_button(&mut self, logical: u8) -> Result<(), InputError> {
+    fn lift_button(&mut self, logical: u8, deadline: u64, wait_us: u64) -> Result<(), InputError> {
         let Some(&physical) = self.held_buttons.get(&logical) else {
             return Ok(());
         };
@@ -442,7 +520,7 @@ impl Native {
             .copied()
             .filter(|code| *code != 0);
         if let Some(current) = cached {
-            if !self.button_down(current)? {
+            if self.confirm_state(deadline, wait_us, || Ok(!self.button_down(current)?))? {
                 self.held_buttons.remove(&logical);
                 return Ok(());
             }
@@ -461,18 +539,18 @@ impl Native {
             .copied()
             .filter(|code| *code != 0)
             .ok_or(InputError::ReleaseUnconfirmed)?;
-        if self.button_down(current)? {
+        if !self.confirm_state(deadline, wait_us, || Ok(!self.button_down(current)?))? {
             return Err(InputError::ReleaseUnconfirmed);
         }
         self.held_buttons.remove(&logical);
         Ok(())
     }
-    fn lift_key(&mut self, usage: u16) -> Result<(), InputError> {
+    fn lift_key(&mut self, usage: u16, deadline: u64, wait_us: u64) -> Result<(), InputError> {
         let Some(&code) = self.held_keys.get(&usage) else {
             return Ok(());
         };
         self.fake(3, code, 0, 0)?;
-        if self.key_down(code)? {
+        if !self.confirm_state(deadline, wait_us, || Ok(!self.key_down(code)?))? {
             return Err(InputError::ReleaseUnconfirmed);
         }
         self.held_keys.remove(&usage);
@@ -484,28 +562,26 @@ impl Native {
             Action::Move(point) => self.move_to(point),
             Action::Key { key, transition } => match transition {
                 KeyTransition::Down => {
-                    let code = *self.keys.get(&key.usage()).ok_or(InputError::Unsupported)?;
+                    let Some(&code) = self.keys.get(&key.usage()) else {
+                        return Ok(());
+                    };
                     if self.held_keys.contains_key(&key.usage()) {
                         return Ok(());
                     }
-                    if self.key_down(code)? {
-                        return Err(InputError::AlreadyDown);
+                    if !self
+                        .confirm_state(deadline, CONFIRM_WAIT_US, || Ok(!self.key_down(code)?))?
+                    {
+                        return Ok(());
                     }
                     self.held_keys.insert(key.usage(), code);
                     self.fake(2, code, 0, 0)?;
-                    if !self.key_down(code)? {
+                    if !self.confirm_state(deadline, CONFIRM_WAIT_US, || self.key_down(code))? {
                         return Err(InputError::OutcomeUnknown);
                     }
                     Ok(())
                 }
-                KeyTransition::Repeat => {
-                    if self.held_keys.contains_key(&key.usage()) {
-                        Ok(())
-                    } else {
-                        Err(InputError::NotReady)
-                    }
-                }
-                KeyTransition::Up => self.lift_key(key.usage()),
+                KeyTransition::Repeat => Ok(()),
+                KeyTransition::Up => self.lift_key(key.usage(), deadline, CONFIRM_WAIT_US),
             },
             Action::Button {
                 button,
@@ -515,9 +591,9 @@ impl Native {
                 self.move_to(point)?;
                 let logical = logical_button(button);
                 if edge == Edge::Down {
-                    self.press_button(logical)
+                    self.press_button(logical, deadline)
                 } else {
-                    self.lift_button(logical)
+                    self.lift_button(logical, deadline, CONFIRM_WAIT_US)
                 }
             }
             Action::Wheel {
@@ -526,7 +602,7 @@ impl Native {
                 vertical,
             } => {
                 self.move_to(point)?;
-                self.scroll(horizontal, vertical)
+                self.scroll(horizontal, vertical, deadline)
             }
         }
     }
@@ -536,33 +612,34 @@ impl Native {
         self.poll_events(deadline)?;
         match action {
             InPlace::MoveBy { dx, dy } => self.move_by(dx, dy),
-            InPlace::Buttons(wanted) => self.hold(wanted),
+            InPlace::Buttons(wanted) => self.hold(wanted, deadline),
             InPlace::Wheel {
                 horizontal,
                 vertical,
             } => {
                 // Wheel steps are presses, and no press lands on an output the guest cannot see.
                 self.keep_on_output()?;
-                self.scroll(horizontal, vertical)
+                self.scroll(horizontal, vertical, deadline)
             }
         }
     }
-    fn begin_cleanup(&mut self, deadline: u64) {
+    fn begin_cleanup(&mut self, deadline: u64) -> u64 {
         let deadline = *self.cleanup_deadline.get_or_insert(deadline);
         self.connection.stream().begin(deadline, true);
+        deadline
     }
     pub fn release(&mut self, action: Action, deadline: u64) -> Result<(), InputError> {
-        self.begin_cleanup(deadline);
+        let deadline = self.begin_cleanup(deadline);
         let result = match action {
             Action::Key {
                 key,
                 transition: KeyTransition::Up,
-            } => self.lift_key(key.usage()),
+            } => self.lift_key(key.usage(), deadline, CLEANUP_CONFIRM_WAIT_US),
             Action::Button {
                 button,
                 edge: Edge::Up,
                 ..
-            } => self.lift_button(logical_button(button)),
+            } => self.lift_button(logical_button(button), deadline, CLEANUP_CONFIRM_WAIT_US),
             _ => Err(InputError::Protocol),
         };
         if result.is_err() {
@@ -571,20 +648,26 @@ impl Native {
         result
     }
     pub fn release_all(&mut self, deadline: u64) -> Result<(), InputError> {
-        self.begin_cleanup(deadline);
+        let deadline = self.begin_cleanup(deadline);
         let keys: Vec<_> = self.held_keys.keys().copied().collect();
         for usage in keys
             .iter()
             .copied()
             .filter(|usage| !(0xe0..=0xe7).contains(usage))
         {
-            if self.lift_key(usage).is_err() {
+            if self
+                .lift_key(usage, deadline, CLEANUP_CONFIRM_WAIT_US)
+                .is_err()
+            {
                 self.cleanup_failed = true;
             }
         }
         let buttons: Vec<_> = self.held_buttons.keys().copied().collect();
         for logical in buttons {
-            if self.lift_button(logical).is_err() {
+            if self
+                .lift_button(logical, deadline, CLEANUP_CONFIRM_WAIT_US)
+                .is_err()
+            {
                 self.cleanup_failed = true;
             }
         }
@@ -592,7 +675,10 @@ impl Native {
             .into_iter()
             .filter(|usage| (0xe0..=0xe7).contains(usage))
         {
-            if self.lift_key(usage).is_err() {
+            if self
+                .lift_key(usage, deadline, CLEANUP_CONFIRM_WAIT_US)
+                .is_err()
+            {
                 self.cleanup_failed = true;
             }
         }
