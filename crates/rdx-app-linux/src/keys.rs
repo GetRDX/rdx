@@ -67,7 +67,7 @@ impl ChordModifiers {
             meta,
         } = held;
         match self {
-            Self::Standard => control && alt && shift,
+            Self::Standard => control && alt && shift && !meta,
             Self::ControlAlt => control && alt && !shift && !meta,
             Self::ControlShift => control && shift && !alt && !meta,
             Self::AltShift => alt && shift && !control && !meta,
@@ -348,10 +348,11 @@ mod tests {
         keys.key(KEY_LEFTMETA, DOWN, HELD);
         assert_eq!(
             keys.key(KEY_ESC, DOWN, HELD),
-            forward(true, false),
+            forward(false, false),
             "Meta too"
         );
         keys.key(KEY_ESC, UP, HELD);
+        keys.key(KEY_LEFTMETA, UP, HELD);
         keys.key(KEY_LEFTSHIFT, UP, HELD);
         assert_eq!(
             keys.key(KEY_ESC, DOWN, HELD),
@@ -474,5 +475,26 @@ mod tests {
         assert!(keys.would_trigger_local_chord(KEY_T));
         assert_eq!(keys.key(KEY_T, DOWN, RELEASED), KeyAction::PillChord);
         assert_eq!(keys.key(KEY_T, UP, RELEASED), KeyAction::Swallow);
+    }
+
+    #[test]
+    fn standard_chord_requires_no_meta_for_release_and_local_chords() {
+        let mut keys = KeyTracker::default();
+        for modifier in [KEY_LEFTCTRL, KEY_LEFTALT, KEY_LEFTSHIFT, KEY_LEFTMETA] {
+            keys.key(modifier, DOWN, HELD);
+        }
+        assert!(!keys.would_trigger_local_chord(KEY_T));
+        assert!(!keys.would_trigger_local_chord(KEY_M));
+        assert_eq!(keys.key(KEY_T, DOWN, HELD), forward(false, false));
+        assert_eq!(keys.key(KEY_T, UP, HELD), forward(false, false));
+        assert_eq!(keys.key(KEY_ESC, DOWN, HELD), forward(false, false));
+        assert_eq!(keys.key(KEY_ESC, UP, HELD), forward(false, false));
+
+        keys.key(KEY_LEFTMETA, UP, HELD);
+        assert!(keys.would_trigger_local_chord(KEY_T));
+        assert_eq!(keys.key(KEY_T, DOWN, HELD), KeyAction::PillChord);
+        assert_eq!(keys.key(KEY_T, UP, HELD), KeyAction::Swallow);
+        assert_eq!(keys.key(KEY_ESC, DOWN, HELD), forward(true, false));
+        assert_eq!(keys.key(KEY_ESC, UP, HELD), forward(false, false));
     }
 }

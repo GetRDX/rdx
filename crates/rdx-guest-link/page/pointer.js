@@ -230,6 +230,10 @@ export function createPointer({
   // Adaptive cadence for reliable datagram inputs (`Motion` and `Wheel`): stays at crisp 8 ms on
   // clean low-RTT links, and widens only when the datagram input lane reports reliable slot pressure.
   function reliableCadenceMs(session) {
+    if (typeof session?.tab?.datagramInputCadenceMs === "function") {
+      const cadence = Number(session.tab.datagramInputCadenceMs());
+      return Number.isFinite(cadence) && cadence > 0 ? cadence : MOTION_EVERY_MS;
+    }
     const pressure = session?.tab?.datagramInputPressure?.();
     if (!pressure || typeof pressure !== "object") return MOTION_EVERY_MS;
     const cap = Number(pressure.outstandingCap);
@@ -679,6 +683,13 @@ export function createPointer({
   window.addEventListener("blur", leave);
   window.addEventListener("resize", invalidateRect);
   document.addEventListener("fullscreenchange", invalidateRect);
+  if (typeof ResizeObserver === "function") {
+    try {
+      const resizeObserver = new ResizeObserver(invalidateRect);
+      resizeObserver.observe(canvas);
+    } catch (_error) {
+    }
+  }
 
   function setRelativeMode(enabled) {
     const next = Boolean(enabled);

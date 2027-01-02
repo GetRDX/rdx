@@ -100,6 +100,7 @@ pub struct PartVisual {
     /// What the surface shows now, and where it stands, so that a draw of the same is not
     /// done again.
     drawn: Option<(Vec<DrawOp>, PxRect, i32)>,
+    shown: Option<(f32, f32, f32)>,
 }
 
 impl PartVisual {
@@ -120,6 +121,7 @@ impl PartVisual {
                 surface: None,
                 origin: (0, 0),
                 drawn: None,
+                shown: None,
             })
         }
     }
@@ -135,7 +137,7 @@ impl PartVisual {
         control: ControlId,
         rect: PxRect,
         margin: i32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let ops = host.subtree_ops(control);
         let is_same = self.surface.is_some()
             && self
@@ -143,7 +145,7 @@ impl PartVisual {
                 .as_ref()
                 .is_some_and(|(shown, at, by)| *shown == ops && *at == rect && *by == margin);
         if is_same {
-            return Ok(());
+            return Ok(false);
         }
         let width = u32::try_from(rect.width() + 2 * margin).unwrap_or(1).max(1);
         let height = u32::try_from(rect.height() + 2 * margin)
@@ -166,7 +168,7 @@ impl PartVisual {
             self.surface = Some((surface, width, height));
         }
         let Some((surface, ..)) = &self.surface else {
-            return Ok(());
+            return Ok(false);
         };
         let mut offset = POINT::default();
         // SAFETY: the whole surface is drawn; the update is ended below, whatever happens.
@@ -178,29 +180,38 @@ impl PartVisual {
         if result.is_ok() {
             self.drawn = Some((ops, rect, margin));
         }
-        result
+        result.map(|()| true)
     }
 
     /// Lets go of the surface of a part that is gone, which would otherwise hold its pixels
     /// for as long as the window lives.
-    pub fn release(&mut self) -> Result<()> {
+    pub fn release(&mut self) -> Result<bool> {
         self.drawn = None;
         if self.surface.take().is_none() {
-            return Ok(());
+            return Ok(false);
         }
         // SAFETY: takes the content off this visual, on the window's thread.
-        unsafe { self.visual.SetContent(None::<&windows::core::IUnknown>) }
+        unsafe { self.visual.SetContent(None::<&windows::core::IUnknown>)? };
+        Ok(true)
     }
 
     /// Where the visual stands, how opaque it is and how far it is moved down from there: a
     /// part that slides in is above its place.
-    pub fn show(&self, opacity: f32, slide_px: f32) -> Result<()> {
+    pub fn show(&mut self, opacity: f32, slide_px: f32) -> Result<bool> {
+        let offset_x = self.origin.0 as f32;
+        let offset_y = self.origin.1 as f32 - slide_px;
+        let next = (offset_x, offset_y, opacity);
+        if self.shown == Some(next) {
+            return Ok(false);
+        }
         // SAFETY: property writes on this visual, on the window's thread.
         unsafe {
-            self.visual.SetOffsetX2(self.origin.0 as f32)?;
-            self.visual.SetOffsetY2(self.origin.1 as f32 - slide_px)?;
-            self.opacity.SetOpacity2(opacity)
+            self.visual.SetOffsetX2(offset_x)?;
+            self.visual.SetOffsetY2(offset_y)?;
+            self.opacity.SetOpacity2(opacity)?;
         }
+        self.shown = Some(next);
+        Ok(true)
     }
 }
 

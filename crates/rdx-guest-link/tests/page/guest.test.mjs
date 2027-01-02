@@ -4599,3 +4599,98 @@ test("ShortcutKeys+M toggles mic locally without leaking KeyM, and macOS Ctrl+Sp
   micToggle.dispatch("lostpointercapture", {});
   assert.equal(tab.page().micRequests.at(-1).state, 0, "lostpointercapture on micToggle releases PTT");
 });
+
+test("toolbar qualityOpen holds pill open past 600ms auto-hide, uses distinct sliders icon, and preserves active quality sliders in place across QualityState updates", async () => {
+  const tab = await openTab(nextRun());
+  tab.granted();
+  tab.offer({ quality: true, pointer: true });
+  tab.picture(1);
+  await tab.decoded();
+
+  const qualityButton = tab.find((node) => node.tag === "button" && node.attributes["aria-label"] === "Quality");
+  const statsButton = tab.find((node) => node.tag === "button" && node.attributes["aria-label"] === "Statistics");
+  const pathsOf = (btn) => walk(btn).filter((node) => node.tag === "path").map((node) => node.attributes.d);
+  assert.notDeepEqual(pathsOf(qualityButton), pathsOf(statsButton), "Quality button has its own distinct icon");
+  assert.ok(pathsOf(qualityButton).length >= 4);
+
+  tab.click(qualityButton);
+  assert.equal(tab.byClass("quality-panel").hidden, false);
+  tab.advance(5000);
+  assert.equal(tab.byClass("dock").classList.contains("is-hidden"), false, "open Quality panel holds toolbar open past auto-hide");
+
+  const panel = tab.byClass("quality-panel");
+  const rangesBefore = walk(panel).filter((node) => node.tag === "input" && node.type === "range");
+  const selectsBefore = walk(panel).filter((node) => node.tag === "select");
+  assert.equal(rangesBefore.length, 2);
+  const scaleSlider = rangesBefore[1];
+  scaleSlider.focus();
+  scaleSlider.value = "750";
+  scaleSlider.dispatch("input");
+
+  tab.qualityState({ serial: 1, width: 1280, height: 720, fps: 60, bitrate: 4000 });
+  const rangesAfter = walk(panel).filter((node) => node.tag === "input" && node.type === "range");
+  const selectsAfter = walk(panel).filter((node) => node.tag === "select");
+  assert.equal(rangesAfter[1], scaleSlider, "active range slider DOM node is preserved in place");
+  assert.equal(rangesAfter[0], rangesBefore[0]);
+  assert.equal(selectsAfter[0], selectsBefore[0]);
+  assert.equal(scaleSlider.value, "750", "focused slider value is not clobbered by QualityState");
+
+  tab.document.dispatch("keydown", { key: "Escape" });
+  assert.equal(panel.hidden, true);
+  tab.advance(5000);
+  assert.equal(tab.byClass("dock").classList.contains("is-hidden"), true, "closing Quality panel allows toolbar to hide again");
+});
+
+test("chrome accessibility & UX polish: fullscreen title sync, micMenuButton title, in-place mic selects, pointer lock tooltip, aria-modal card, immediate Connecting status, and HTML/CSS contracts", async () => {
+  const gate = deferred();
+  const loadingTab = await openTab(nextRun(), { open: false, init: () => gate.promise });
+  assert.equal(loadingTab.sentence(), "Connecting…", "shows Connecting… immediately before WASM init completes");
+  gate.release();
+  await flush();
+
+  const micEnv = fakeMicBrowser();
+  const tab = await openTab(nextRun(), { mic: micEnv });
+  tab.granted();
+  tab.offer({ keys: true, pointer: true });
+  tab.deliver({ kind: STEP.OfferExt, offersMicrophone: true });
+  tab.deliver({ kind: STEP.MicState, micState: 0, micAccepts10ms: false });
+
+  assert.equal(tab.byClass("card").attributes["aria-modal"], "true");
+
+  const fsButton = tab.byLabel("Fullscreen, off");
+  assert.equal(fsButton.attributes.title, "Fullscreen, off");
+  tab.document.fullscreenElement = tab.documentElement;
+  tab.document.dispatch("fullscreenchange");
+  assert.equal(fsButton.attributes["aria-label"], "Fullscreen, on");
+  assert.equal(fsButton.attributes.title, "Fullscreen, on");
+
+  const micMenu = tab.byClass("mic-menu");
+  assert.equal(micMenu.attributes.title, "Microphone settings");
+  assert.equal(micMenu.attributes["aria-label"], "Microphone settings");
+
+  const micModeSelect = tab.byClass("mic-mode");
+  const initialModeOption = micModeSelect.children[0];
+  micModeSelect.focus();
+  tab.deliver({ kind: STEP.MicState, micState: 0, micAccepts10ms: false });
+  assert.equal(micModeSelect.children[0], initialModeOption, "mic mode options are patched in place without tearing down select children");
+
+  const pointerLockButton = tab.byLabel("Pointer lock, off");
+  assert.match(pointerLockButton.attributes.title, /right\/middle drag/i);
+  tab.click(pointerLockButton);
+  assert.equal(pointerLockButton.attributes["aria-label"], "Pointer lock, on");
+  assert.match(pointerLockButton.attributes.title, /Esc to release/i);
+
+  const html = readFileSync(new URL("../../page/index.html", import.meta.url), "utf8");
+  for (const workerFile of ["mic-worklet.js", "password-worker.js", "sound-worklet.js", "video-worker.js"]) {
+    assert.equal(html.includes(`modulepreload" href="{{v}}/${workerFile}"`), false, `no modulepreload for ${workerFile}`);
+  }
+  assert.match(html, /<p id="m" role="status" aria-live="polite"><\/p>/);
+
+  const css = readFileSync(new URL("../../page/guest.css", import.meta.url), "utf8");
+  assert.equal(css.includes("100vh"), false, "no static 100vh units remain in guest.css");
+  assert.match(css, /\.card\s*\{[^}]*max-height:\s*calc\(100dvh - 32px\);[^}]*overflow-y:\s*auto;/s);
+  assert.match(css, /\.quality-presets\s*\{\s*grid-template-columns:\s*repeat\(2,\s*1fr\);/);
+  assert.match(css, /select:focus-visible/);
+  assert.match(css, /input\[type="range"\]:focus-visible/);
+  assert.match(css, /input\[type="checkbox"\]:focus-visible/);
+});

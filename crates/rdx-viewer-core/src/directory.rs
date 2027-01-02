@@ -243,8 +243,17 @@ pub(crate) struct Listed {
 impl Listed {
     /// The rows whose name holds `filter`, whatever its case.
     pub(crate) fn rows_holding(&self, filter: &str) -> Vec<DeviceRow> {
+        if filter.is_empty() {
+            return self.rows.clone();
+        }
         let filter = filter.to_lowercase();
-        let holds = |row: &&DeviceRow| row.name.to_lowercase().contains(&filter);
+        let holds = |row: &&DeviceRow| {
+            row.name.to_lowercase().contains(&filter)
+                || row
+                    .addresses
+                    .iter()
+                    .any(|address| address.to_lowercase().contains(&filter))
+        };
         self.rows.iter().filter(holds).cloned().collect()
     }
 
@@ -957,5 +966,29 @@ mod tests {
         pace.done(at(124_000));
         assert_eq!(pace.next(at(138_999)), None);
         assert_eq!(pace.next(at(139_000)), Some(Read::Pass));
+    }
+
+    #[test]
+    fn rows_holding_matches_names_and_addresses() {
+        let mut list = Listed::default();
+        list.rows.push(DeviceRow {
+            id: "tailscale:node-1".to_owned(),
+            group: DeviceGroup::Tailscale,
+            name: "studio".to_owned(),
+            glyph: DeviceGlyph::Mac,
+            status: DeviceStatus::Available,
+            status_label: "Available".to_owned(),
+            route: None,
+            note: None,
+            addresses: vec!["192.0.2.42".to_owned(), "studio.example.com".to_owned()],
+            target: None,
+            can_pair: false,
+            refusal: None,
+        });
+        assert_eq!(list.rows_holding("").len(), 1);
+        assert_eq!(list.rows_holding("STUDIO").len(), 1);
+        assert_eq!(list.rows_holding("192.0.2.42").len(), 1);
+        assert_eq!(list.rows_holding("EXAMPLE.COM").len(), 1);
+        assert!(list.rows_holding("198.51.100.9").is_empty());
     }
 }

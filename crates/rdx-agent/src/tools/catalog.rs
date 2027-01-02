@@ -56,8 +56,29 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
     json!({"name": name, "description": description, "inputSchema": input_schema})
 }
 
+const TOOL_NAMES: &[&str] = &[
+    "list_hosts",
+    "list_apps",
+    "connect",
+    "session_info",
+    "disconnect",
+    "screenshot",
+    "native_screenshot",
+    "wait_for_screen",
+    "click",
+    "move",
+    "drag",
+    "scroll",
+    "key",
+    "type_text",
+    "clipboard_write",
+    "clipboard_read",
+    "list_displays",
+    "select_display",
+];
+
 pub(super) fn is_known(name: &str) -> bool {
-    tools().iter().any(|tool| tool["name"] == name)
+    TOOL_NAMES.contains(&name)
 }
 
 pub(super) fn tools() -> Vec<Value> {
@@ -291,4 +312,23 @@ pub(super) fn tools() -> Vec<Value> {
             schema(json!({"id": {"type": "integer", "minimum": 0}}), &["id"]),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_names_match_catalog_tools() {
+        let listed: Vec<String> = tools()
+            .into_iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_owned())
+            .collect();
+        let names: Vec<&str> = listed.iter().map(String::as_str).collect();
+        assert_eq!(names, TOOL_NAMES);
+        for name in TOOL_NAMES {
+            assert!(is_known(name));
+        }
+        assert!(!is_known("not_a_real_tool"));
+    }
 }

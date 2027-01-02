@@ -4707,6 +4707,68 @@ mod tests {
             tab.datagram_input_pressure_json(),
             r#"{"reliableInFlight":0,"reliableWaiting":0,"srttUs":48000,"outstandingCap":16}"#
         );
+        assert_eq!(tab.datagram_input_cadence_ms(), 8.0);
+    }
+
+    #[test]
+    fn datagram_input_cadence_ms_matches_pressure_rules_without_json() {
+        use crate::lane::input_cadence_ms;
+        use rdx_guest::InputPressure;
+
+        assert_eq!(
+            input_cadence_ms(InputPressure {
+                reliable_in_flight: 0,
+                reliable_waiting: 0,
+                srtt_us: 20_000,
+                outstanding_cap: 0,
+            }),
+            8.0
+        );
+        assert_eq!(
+            input_cadence_ms(InputPressure {
+                reliable_in_flight: 2,
+                reliable_waiting: 0,
+                srtt_us: 20_000,
+                outstanding_cap: 16,
+            }),
+            8.0
+        );
+        assert_eq!(
+            input_cadence_ms(InputPressure {
+                reliable_in_flight: 10,
+                reliable_waiting: 0,
+                srtt_us: 240_000,
+                outstanding_cap: 16,
+            }),
+            20.0
+        );
+        assert_eq!(
+            input_cadence_ms(InputPressure {
+                reliable_in_flight: 12,
+                reliable_waiting: 0,
+                srtt_us: 300_000,
+                outstanding_cap: 16,
+            }),
+            25.0
+        );
+        assert_eq!(
+            input_cadence_ms(InputPressure {
+                reliable_in_flight: 16,
+                reliable_waiting: 20,
+                srtt_us: 800_000,
+                outstanding_cap: 16,
+            }),
+            50.0
+        );
+        assert_eq!(
+            input_cadence_ms(InputPressure {
+                reliable_in_flight: 2,
+                reliable_waiting: 3,
+                srtt_us: 20_000,
+                outstanding_cap: 16,
+            }),
+            22.0
+        );
     }
 
     /// L4 datagram input API contract (#39): unmapped keys return `Ok(None)`, active datagram

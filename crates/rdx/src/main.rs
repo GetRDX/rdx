@@ -1169,54 +1169,165 @@ fn record_tailscale(report: &mut DoctorReport, tailscale: discovery::TailscaleRe
     }
 }
 
+fn join_probe<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn read_host_report() -> Option<HostReport> {
+    discovery::state_dir_override()
+        .is_none()
+        .then(HostReport::read)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn read_host_report() -> Option<HostReport> {
+    None
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn read_virtual_mic() -> Option<VirtualMicReport> {
+    host_mic::IS_SUPPORTED.then(doctor_components::inspect_virtual_mic)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn read_virtual_mic() -> Option<VirtualMicReport> {
+    None
+}
+
 /// Adds read-only observations of this computer. Never launches a component or prompts.
 fn inspect(report: &mut DoctorReport) {
-    record_tailscale(report, discovery::tailscale_state());
-    record_host(report);
     #[cfg(target_os = "macos")]
     {
         use rdx::component::Component;
-        let mut components =
-            BTreeMap::from([("host", doctor_components::inspect(Component::Host))]);
-        if rdx::component::has_app() {
-            components.insert("app", doctor_components::inspect(Component::App));
+        let (tailscale, host_report, host_component, app_result, virtual_mic) =
+            std::thread::scope(|scope| {
+                let tailscale = scope.spawn(discovery::tailscale_state);
+                let host_report = scope.spawn(read_host_report);
+                let host_component = scope.spawn(|| doctor_components::inspect(Component::Host));
+                let app_result = scope.spawn(|| {
+                    let state = discovery::state_dir().ok();
+                    if rdx::component::has_app() {
+                        let bundle = installed::bundle_component(Component::App);
+                        let app_report = match &bundle {
+                            Ok(_) => doctor_components::report(Component::App, &bundle),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                                doctor_components::report(Component::App, &bundle)
+                            }
+                            Err(_) => doctor_components::inspect(Component::App),
+                        };
+                        let seen =
+                            LocalNetworkReport::read(state.as_deref(), bundle.as_deref().ok());
+                        (Some(app_report), seen)
+                    } else {
+                        (None, LocalNetworkReport::read(state.as_deref(), None))
+                    }
+                });
+                let virtual_mic = scope.spawn(read_virtual_mic);
+                (
+                    join_probe(tailscale),
+                    join_probe(host_report),
+                    join_probe(host_component),
+                    join_probe(app_result),
+                    join_probe(virtual_mic),
+                )
+            });
+        record_tailscale(report, tailscale);
+        report.host = host_report;
+        let (app_report, local_network) = app_result;
+        let mut components = BTreeMap::from([("host", host_component)]);
+        if let Some(app) = app_report {
+            components.insert("app", app);
         }
         record_components(report, components);
-        // A run isolated by `RDX_STATE_DIR` reads what its own directory keeps. The local
-        // network line asks which app macOS knows the installed app as.
-        let state = discovery::state_dir().ok();
-        let app = installed::bundle_component(Component::App);
-        let seen = LocalNetworkReport::read(state.as_deref(), app.as_deref().ok());
-        report.local_network = Some(seen);
+        report.local_network = Some(local_network);
+        record_launch(report);
+        report.virtual_mic = virtual_mic;
     }
     #[cfg(target_os = "linux")]
     {
         use rdx::component::Component;
-        let mut components =
-            BTreeMap::from([("host", doctor_components::inspect(Component::Host))]);
-        if rdx::component::has_app() {
-            let app = doctor_components::inspect(Component::App);
-            // Only a build that pins the app says what the app would need of this computer.
-            if app.state != ComponentState::NoCatalog {
-                report.app_runtime = Some(doctor_components::app_runtime());
+        let (tailscale, host_report, host_component, app_result, graphical_session, virtual_mic) =
+            std::thread::scope(|scope| {
+                let tailscale = scope.spawn(discovery::tailscale_state);
+                let host_report = scope.spawn(read_host_report);
+                let host_component = scope.spawn(|| doctor_components::inspect(Component::Host));
+                let app_result = scope.spawn(|| {
+                    if !rdx::component::has_app() {
+                        return None;
+                    }
+                    let app = doctor_components::inspect(Component::App);
+                    let runtime = (app.state != ComponentState::NoCatalog)
+                        .then(doctor_components::app_runtime);
+                    Some((app, runtime))
+                });
+                let graphical_session = scope.spawn(SessionReport::read);
+                let virtual_mic = scope.spawn(read_virtual_mic);
+                (
+                    join_probe(tailscale),
+                    join_probe(host_report),
+                    join_probe(host_component),
+                    join_probe(app_result),
+                    join_probe(graphical_session),
+                    join_probe(virtual_mic),
+                )
+            });
+        record_tailscale(report, tailscale);
+        report.host = host_report;
+        let mut components = BTreeMap::from([("host", host_component)]);
+        if let Some((app, runtime)) = app_result {
+            if let Some(runtime) = runtime {
+                report.app_runtime = Some(runtime);
             }
             components.insert("app", app);
         }
         record_components(report, components);
-        report.graphical_session = Some(SessionReport::read());
+        report.graphical_session = Some(graphical_session);
+        record_launch(report);
+        report.virtual_mic = virtual_mic;
     }
     #[cfg(target_os = "windows")]
-    record_components(
-        report,
-        BTreeMap::from([
-            ("host", doctor_components::inspect_host()),
-            ("app", doctor_components::inspect_app()),
-        ]),
-    );
-    record_launch(report);
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    if host_mic::IS_SUPPORTED {
-        report.virtual_mic = Some(doctor_components::inspect_virtual_mic());
+    {
+        let (tailscale, host_report, host_component, app_component, virtual_mic) =
+            std::thread::scope(|scope| {
+                let tailscale = scope.spawn(discovery::tailscale_state);
+                let host_report = scope.spawn(read_host_report);
+                let host_component = scope.spawn(doctor_components::inspect_host);
+                let app_component = scope.spawn(doctor_components::inspect_app);
+                let virtual_mic = scope.spawn(read_virtual_mic);
+                (
+                    join_probe(tailscale),
+                    join_probe(host_report),
+                    join_probe(host_component),
+                    join_probe(app_component),
+                    join_probe(virtual_mic),
+                )
+            });
+        record_tailscale(report, tailscale);
+        report.host = host_report;
+        record_components(
+            report,
+            BTreeMap::from([("host", host_component), ("app", app_component)]),
+        );
+        record_launch(report);
+        report.virtual_mic = virtual_mic;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let (tailscale, _host, _virtual_mic) = std::thread::scope(|scope| {
+            let tailscale = scope.spawn(discovery::tailscale_state);
+            let host = scope.spawn(read_host_report);
+            let virtual_mic = scope.spawn(read_virtual_mic);
+            (
+                join_probe(tailscale),
+                join_probe(host),
+                join_probe(virtual_mic),
+            )
+        });
+        record_tailscale(report, tailscale);
+        record_launch(report);
     }
 }
 
@@ -1263,18 +1374,6 @@ fn record_components(
     report.components = Some(components);
 }
 
-/// What this computer's host says of itself, as `rdx host access` reads it. A run that
-/// `RDX_STATE_DIR` isolates reads none: the host that answers is the installed RDX's.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn record_host(report: &mut DoctorReport) {
-    if discovery::state_dir_override().is_none() {
-        report.host = Some(HostReport::read());
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn record_host(_report: &mut DoctorReport) {}
-
 fn doctor() -> DoctorReport {
     let host_capability = if cfg!(any(target_os = "macos", target_os = "linux"))
         || cfg!(all(target_os = "windows", feature = "windows-host-catalog"))
@@ -1300,14 +1399,7 @@ fn doctor() -> DoctorReport {
             os: env::consts::OS,
             arch: env::consts::ARCH,
         },
-        integrations: BTreeMap::from([(
-            "tailscale",
-            if discovery::tailscale().is_ok() {
-                Availability::Unknown
-            } else {
-                Availability::Unavailable
-            },
-        )]),
+        integrations: BTreeMap::from([("tailscale", Availability::Unknown)]),
         capabilities: BTreeMap::from([
             ("diagnostics", Availability::Available),
             ("device_listing", Availability::Available),

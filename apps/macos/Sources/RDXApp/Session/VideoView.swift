@@ -8,7 +8,10 @@ final class VideoView: NSView {
     weak var owner: SessionWindow?
     /// The system cursor over the picture.
     var cursor: NSCursor = .arrow {
-        didSet { window?.invalidateCursorRects(for: self) }
+        didSet {
+            if cursor === oldValue { return }
+            window?.invalidateCursorRects(for: self)
+        }
     }
     private var tracking: NSTrackingArea?
     private var pressed: Set<Int> = []

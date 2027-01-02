@@ -134,18 +134,21 @@ const DECODER_BACKLOG_MS = 250;
 /// `VideoDecoder` (undefined where there is none): `{ h264, hevc, av1, hevc444, h264Hardware }`.
 /// Never rejects.
 export async function probeVideo(VideoDecoder) {
-  const firstSupported = async (probes) => {
-    for (const probe of probes) {
-      try {
-        const { supported } = await VideoDecoder.isConfigSupported(probe);
-        if (supported === true) {
-          return probe;
-        }
-      } catch (_error) {
-        // Try the next lower level / fallback probe.
-      }
+  const checkProbe = async (probe) => {
+    try {
+      const result = await VideoDecoder.isConfigSupported(probe);
+      return result?.supported === true ? probe : null;
+    } catch (_error) {
+      return null;
     }
-    return null;
+  };
+  const firstSupported = async (probes) => {
+    if (probes.length === 0) return null;
+    const primary = await checkProbe(probes[0]);
+    if (primary !== null) return primary;
+    if (probes.length === 1) return null;
+    const results = await Promise.all(probes.slice(1).map(checkProbe));
+    return results.find((probe) => probe !== null) ?? null;
   };
   if (typeof VideoDecoder !== "function") {
     return { h264: false, hevc: false, av1: false, hevc444: false, h264Hardware: false };

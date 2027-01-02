@@ -479,6 +479,10 @@ pub(crate) async fn run<H: PeerlessHost>(
         .features()
         .contains(rdx_session::FEATURE_CLIPBOARD)
         .then(|| DirectClipboard::new(clipboard.settled(settled), wake.clone()));
+    if clipboard.is_some() {
+        let written = wake.clone();
+        session.wake_on_clipboard_written(Arc::new(move || written.wake()));
+    }
     let stills = (session.features().contains(rdx_session::FEATURE_STILLS)
         && shared.stills().is_some())
     .then(Stills::new);
@@ -1397,7 +1401,10 @@ impl<H: PeerlessHost> Loop<'_, H> {
         let now = Instant::now();
         // A still write's end wakes the loop, so it needs no poll, and neither does a still
         // message waiting behind it.
-        let has_writes = self.writes.iter().any(|(_, write)| *write != Write::Still)
+        let has_writes = self
+            .writes
+            .iter()
+            .any(|(_, write)| !matches!(*write, Write::Still | Write::Clipboard))
             || !self.backlog.is_empty()
             || self.cursor_pending.is_some()
             || self.quality_pending.is_some()

@@ -881,15 +881,13 @@ test("guest.js + chrome.js upgrade .stats popover, opt into PaceStats, poll P2P 
       activeSocket.onmessage({ data: new Uint8Array([99]).buffer });
     };
 
-    // Admit, offer video, and opt into diagnostics via OfferExt.offersDiagnostics.
     deliver({ kind: STEP.Answer, input: true });
     deliver({ kind: STEP.Offer, offered: 1 | 0x40, offersSound: false, offersKeys: false });
     deliver({ kind: STEP.OfferExt, offersCursor: false, offersDiagnostics: true });
     await flush();
-    assert.deepEqual(globalThis.__diagTest.diagModes, [true], "opts into host PaceStats on OfferExt.offersDiagnostics");
-    assert.ok(sentSockets.some((b) => b instanceof Uint8Array && b[0] === 34 && b[1] === 1));
+    assert.deepEqual(globalThis.__diagTest.diagModes, [], "does not opt into PaceStats while stats popover is closed");
+    assert.equal(sentSockets.some((b) => b instanceof Uint8Array && b[0] === 34), false);
 
-    // Before P2P, open .stats popover and verify TCP path + Loss row hidden.
     const statsBtn = nodes.find((n) => n.attributes["aria-label"] === "Statistics");
     const popover = nodes.find((n) => n.classList.contains("stats"));
     const rowValue = (label) => {
@@ -897,6 +895,8 @@ test("guest.js + chrome.js upgrade .stats popover, opt into PaceStats, poll P2P 
       return { row, value: row?.children[1]?.textContent };
     };
     statsBtn.click();
+    assert.deepEqual(globalThis.__diagTest.diagModes, [true], "opts into host PaceStats when stats popover opens");
+    assert.ok(sentSockets.some((b) => b instanceof Uint8Array && b[0] === 34 && b[1] === 1));
     assert.equal(popover.hidden, false);
     assert.equal(rowValue("Path").value, "Relayed (TCP)");
     assert.equal(rowValue("Loss / FEC").row.hidden, true, "Loss / FEC row hidden while on TCP");
@@ -993,6 +993,16 @@ test("guest.js + chrome.js upgrade .stats popover, opt into PaceStats, poll P2P 
     copyBtn.click();
     await flush();
     assert.equal(copyBtn.textContent, "Copy failed");
+
+    statsBtn.click();
+    assert.equal(popover.hidden, true);
+    assert.deepEqual(globalThis.__diagTest.diagModes, [true, false], "disables host PaceStats when stats popover closes");
+    assert.ok(sentSockets.some((b) => b instanceof Uint8Array && b[0] === 34 && b[1] === 0));
+    const srttCountAfterClose = globalThis.__diagTest.srttUs.length;
+    pcRttSec = 0.091;
+    advance(3000);
+    await flush();
+    assert.equal(globalThis.__diagTest.srttUs.length, srttCountAfterClose, "1 Hz P2P stats polling stops when stats popover closes");
 
     // Verify popoverSummary handles WebTransport & older-host QualityState-only fallback cleanly.
     assert.deepEqual(

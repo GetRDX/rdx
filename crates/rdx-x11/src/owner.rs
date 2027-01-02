@@ -88,6 +88,7 @@ pub struct X11Capture {
     effective_fps: u8,
     interval: Duration,
     force_next_frame: bool,
+    in_flight_forced: bool,
     generation: u64,
     geometry: Option<Geometry>,
     last_timestamp: u64,
@@ -345,6 +346,7 @@ impl X11Capture {
             effective_fps: initial_fps,
             interval: Duration::from_secs_f64(1.0 / f64::from(initial_fps)),
             force_next_frame: false,
+            in_flight_forced: false,
             generation,
             geometry: None,
             last_timestamp: 0,
@@ -427,6 +429,7 @@ impl X11Capture {
         self.receiver = Receiver::new();
         self.geometry = None;
         self.frame_requested_at = None;
+        self.in_flight_forced = false;
         unsafe {
             libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
         }
@@ -506,11 +509,16 @@ impl X11Capture {
                     return CaptureEvent::Invalidated;
                 }
             };
-            let request = if self.force_next_frame { 2 } else { 1 };
+            let forced = self.force_next_frame;
+            let request = if forced { 2 } else { 1 };
             match self.channel.as_mut().unwrap().write(&[request]) {
                 Ok(1) => {
                     self.state = State::Reading(Instant::now());
                     self.frame_requested_at = Some(requested_at);
+                    self.in_flight_forced = forced;
+                    if forced {
+                        self.force_next_frame = false;
+                    }
                     self.receiver = Receiver::new();
                 }
                 Err(error)
@@ -539,6 +547,7 @@ impl X11Capture {
                 CaptureEvent::Pending
             }
             Ok(Some(Packet::Unchanged)) if matches!(self.state, State::Reading(_)) => {
+                self.in_flight_forced = false;
                 let next = if self.force_next_frame {
                     Instant::now()
                 } else {
@@ -548,9 +557,11 @@ impl X11Capture {
                 CaptureEvent::Pending
             }
             Ok(Some(Packet::Frame(mut frame))) if matches!(self.state, State::Reading(_)) => {
+                let was_forced = std::mem::replace(&mut self.in_flight_forced, false);
                 if self
                     .geometry
                     .is_some_and(|geometry| geometry != frame.observation.geometry)
+                    || (frame.pixels_omitted && (self.geometry.is_none() || was_forced))
                     || frame.timestamp_us <= self.last_timestamp
                     || self.frame_requested_at.is_none()
                 {
@@ -559,9 +570,13 @@ impl X11Capture {
                 }
                 self.geometry = Some(frame.observation.geometry);
                 self.last_timestamp = frame.timestamp_us;
-                self.force_next_frame = false;
                 frame.generation = self.generation;
-                self.state = State::Idle(Instant::now() + self.interval);
+                let next = if self.force_next_frame {
+                    Instant::now()
+                } else {
+                    Instant::now() + self.interval
+                };
+                self.state = State::Idle(next);
                 CaptureEvent::Frame(frame)
             }
             result => {
@@ -741,6 +756,7 @@ mod tests {
             effective_fps: crate::DEFAULT_FRAMES_PER_SECOND,
             interval: Duration::from_millis(16),
             force_next_frame: false,
+            in_flight_forced: false,
             generation: 1,
             geometry: None,
             last_timestamp: 0,

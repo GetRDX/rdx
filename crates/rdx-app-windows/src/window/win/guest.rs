@@ -27,7 +27,7 @@ use std::ptr::null_mut;
 use std::rc::Rc;
 use std::sync::{Arc, Once};
 
-use rdx_app_windows::kit::win::{app_icon, Host};
+use rdx_app_windows::kit::win::{app_icon, backdrop, Host};
 use rdx_app_windows::kit::{ControlId, Rect, Variant, SHADOW_REACH};
 use rdx_viewer_core::facade::{
     card_title, guest_reconnecting_sentence, remote_desktop_of, window_title, AudioOutputState,
@@ -356,6 +356,7 @@ struct GuestWindow {
     has_logged_draw: Cell<bool>,
     /// `WM_DESTROY` was handled.
     is_gone: Cell<bool>,
+    is_reduced: Cell<bool>,
 }
 
 impl GuestWindow {
@@ -383,6 +384,7 @@ impl GuestWindow {
     ) -> windows::core::Result<Rc<GuestWindow>> {
         let tree = Tree::new(hwnd)?;
         let host = Host::new(hwnd, Variant::AlwaysDark)?;
+        backdrop::set_dark_frame(hwnd, true);
         let renderer = Renderer::new()?;
         let picture_group = host
             .update(|kit| {
@@ -468,6 +470,7 @@ impl GuestWindow {
             timer_period: Cell::default(),
             has_logged_draw: Cell::default(),
             is_gone: Cell::default(),
+            is_reduced: Cell::new(prefers_reduced_motion()),
         }))
     }
 
@@ -584,7 +587,14 @@ impl GuestWindow {
                 self.resized();
                 self.ask_display(false);
             }
-            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+            WM_SETTINGCHANGE => {
+                self.is_reduced.set(prefers_reduced_motion());
+                self.refresh_card();
+                self.update_mic_indicator_pulse(now_ms());
+                self.arm();
+                return None;
+            }
+            WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
                 self.refresh_card();
                 return None;
             }
@@ -1028,10 +1038,12 @@ impl GuestWindow {
         if self.built_mic_indicator.borrow().is_none() {
             return;
         }
-        let alpha = mic_dot_pulse_alpha(now, prefers_reduced_motion());
-        let updated = self.mic_indicator.borrow().show(alpha, 0.0);
-        // SAFETY: commits this window's composition device, on its thread.
-        let _ = updated.and_then(|()| unsafe { self.tree.surfaces().device.Commit() });
+        let alpha = mic_dot_pulse_alpha(now, self.is_reduced.get());
+        let updated = self.mic_indicator.borrow_mut().show(alpha, 0.0);
+        if matches!(updated, Ok(true)) {
+            // SAFETY: commits this window's composition device, on its thread.
+            let _ = unsafe { self.tree.surfaces().device.Commit() };
+        }
     }
 
     /// Takes what the watch says of the video now into what is shown, and sets the video
@@ -1219,7 +1231,7 @@ impl GuestWindow {
         }
         let is_mic_pulsing = !self.is_over.get()
             && self.mic_watch.borrow().state().is_active()
-            && !prefers_reduced_motion();
+            && !self.is_reduced.get();
         let is_watching = self.closing.borrow().is_waiting()
             || self.recovery.borrow().is_watching()
             || self.retired_sound.borrow().is_some()
@@ -1349,48 +1361,63 @@ impl GuestWindow {
         let scale = self.host.view(|kit| kit.scale());
         let margin = scale.px(SHADOW_REACH + 2.0);
         let surfaces = self.tree.surfaces();
+        let mut dirty = false;
         let mut outcome: windows::core::Result<()> = Ok(());
         match self.built_card.borrow().clone() {
             Some(built) => {
                 let mut card = self.card.borrow_mut();
                 outcome = outcome.and_then(|()| {
-                    card.paint(
+                    dirty |= card.paint(
                         surfaces.device,
                         &self.renderer,
                         &self.host,
                         built.group,
                         scale.rect(built.rect),
                         margin,
-                    )
-                    .and_then(|()| card.show(1.0, 0.0))
+                    )?;
+                    dirty |= card.show(1.0, 0.0)?;
+                    Ok(())
                 });
             }
             None => {
-                outcome = outcome.and_then(|()| self.card.borrow().show(0.0, 0.0));
+                outcome = outcome.and_then(|()| {
+                    dirty |= self.card.borrow_mut().show(0.0, 0.0)?;
+                    Ok(())
+                });
             }
         }
         match self.built_mic_indicator.borrow().clone() {
             Some(built) => {
-                let alpha = mic_dot_pulse_alpha(now_ms(), prefers_reduced_motion());
+                let alpha = mic_dot_pulse_alpha(now_ms(), self.is_reduced.get());
                 let mut dot = self.mic_indicator.borrow_mut();
                 outcome = outcome.and_then(|()| {
-                    dot.paint(
+                    dirty |= dot.paint(
                         surfaces.device,
                         &self.renderer,
                         &self.host,
                         built.group,
                         scale.rect(built.rect),
                         margin,
-                    )
-                    .and_then(|()| dot.show(alpha, 0.0))
+                    )?;
+                    dirty |= dot.show(alpha, 0.0)?;
+                    Ok(())
                 });
             }
             None => {
-                outcome = outcome.and_then(|()| self.mic_indicator.borrow().show(0.0, 0.0));
+                outcome = outcome.and_then(|()| {
+                    dirty |= self.mic_indicator.borrow_mut().show(0.0, 0.0)?;
+                    Ok(())
+                });
             }
         }
-        // SAFETY: commits this window's composition device, on its thread.
-        let committed = outcome.and_then(|()| unsafe { surfaces.device.Commit() });
+        let committed = outcome.and_then(|()| {
+            if dirty {
+                // SAFETY: commits this window's composition device, on its thread.
+                unsafe { surfaces.device.Commit() }
+            } else {
+                Ok(())
+            }
+        });
         if let Err(error) = committed {
             debug_line(
                 LOG,

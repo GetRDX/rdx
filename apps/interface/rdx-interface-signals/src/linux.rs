@@ -6,11 +6,16 @@
 //! Every portal call shares one deadline of about a second, so a missing session bus or portal
 //! gives `None`, never a hang.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ashpd::desktop::settings::{ColorScheme, Contrast, ReducedMotion, Settings};
+use ashpd::desktop::settings::{
+    ACCENT_COLOR_SCHEME_KEY, COLOR_SCHEME_KEY, CONTRAST_KEY, ColorScheme, Contrast, Namespace,
+    REDUCED_MOTION_KEY, ReducedMotion, Settings,
+};
+use ashpd::zvariant::{OwnedValue, Value};
 use futures_lite::{FutureExt as _, StreamExt as _};
 
 use crate::Reading;
@@ -37,46 +42,41 @@ fn ok<T>(answer: Option<ashpd::Result<T>>) -> Option<T> {
     answer.and_then(Result::ok)
 }
 
-pub(crate) fn read() -> Reading {
-    async_io::block_on(read_portal(Instant::now() + DEADLINE))
+fn take_value<T>(all: &mut HashMap<String, Namespace>, namespace: &str, key: &str) -> Option<T>
+where
+    T: TryFrom<OwnedValue>,
+{
+    let value = all.get_mut(namespace)?.remove(key)?;
+    if let Ok(inner) = value.downcast_ref::<Value<'_>>() {
+        let owned = inner.try_to_owned().ok()?;
+        T::try_from(owned).ok()
+    } else {
+        T::try_from(value).ok()
+    }
 }
 
-async fn read_portal(deadline: Instant) -> Reading {
-    let Some(Ok(settings)) = by(deadline, Settings::new()).await else {
-        return Reading::default();
-    };
-    let dark = ok(by(deadline, settings.color_scheme()).await).and_then(|scheme| match scheme {
-        ColorScheme::PreferDark => Some(true),
-        ColorScheme::PreferLight => Some(false),
-        ColorScheme::NoPreference => None,
-    });
-    let mut increased_contrast =
-        ok(by(deadline, settings.contrast()).await).map(|contrast| contrast == Contrast::High);
-    if increased_contrast.is_none() {
-        increased_contrast = ok(by(
-            deadline,
-            settings.read::<bool>(GNOME_A11Y_INTERFACE, "high-contrast"),
-        )
-        .await);
-    }
-    let portal_motion = ok(by(deadline, settings.reduced_motion()).await)
+fn reading_from_all(mut all: HashMap<String, Namespace>) -> Reading {
+    let dark =
+        take_value::<ColorScheme>(&mut all, APPEARANCE, COLOR_SCHEME_KEY).and_then(|scheme| {
+            match scheme {
+                ColorScheme::PreferDark => Some(true),
+                ColorScheme::PreferLight => Some(false),
+                ColorScheme::NoPreference => None,
+            }
+        });
+    let increased_contrast = take_value::<Contrast>(&mut all, APPEARANCE, CONTRAST_KEY)
+        .map(|contrast| contrast == Contrast::High)
+        .or_else(|| take_value::<bool>(&mut all, GNOME_A11Y_INTERFACE, "high-contrast"));
+    let portal_motion = take_value::<ReducedMotion>(&mut all, APPEARANCE, REDUCED_MOTION_KEY)
         .map(|motion| motion == ReducedMotion::ReducedMotion);
     let gnome_animations = match portal_motion {
         Some(_) => None,
-        None => ok(by(
-            deadline,
-            settings.read::<bool>(GNOME_INTERFACE, "enable-animations"),
-        )
-        .await),
+        None => take_value::<bool>(&mut all, GNOME_INTERFACE, "enable-animations"),
     };
-    let accent = ok(by(deadline, settings.accent_color()).await)
-        .and_then(|c| crate::rgb_from_unit(c.red(), c.green(), c.blue()));
-    let text_scale = ok(by(
-        deadline,
-        settings.read::<f64>(GNOME_INTERFACE, "text-scaling-factor"),
-    )
-    .await)
-    .and_then(crate::text_scale);
+    let accent = take_value::<(f64, f64, f64)>(&mut all, APPEARANCE, ACCENT_COLOR_SCHEME_KEY)
+        .and_then(|(r, g, b)| crate::rgb_from_unit(r, g, b));
+    let text_scale = take_value::<f64>(&mut all, GNOME_INTERFACE, "text-scaling-factor")
+        .and_then(crate::text_scale);
     Reading {
         dark,
         increased_contrast,
@@ -85,6 +85,20 @@ async fn read_portal(deadline: Instant) -> Reading {
         text_scale,
         ..Reading::default()
     }
+}
+
+pub(crate) fn read() -> Reading {
+    async_io::block_on(read_portal(Instant::now() + DEADLINE))
+}
+
+async fn read_portal(deadline: Instant) -> Reading {
+    let Some(Ok(settings)) = by(deadline, Settings::new()).await else {
+        return Reading::default();
+    };
+    let Some(all) = ok(by(deadline, settings.read_all(&WATCHED)).await) else {
+        return Reading::default();
+    };
+    reading_from_all(all)
 }
 
 /// A thread that follows the portal's `SettingChanged` signal. Dropping the Watch closes the
@@ -166,5 +180,48 @@ impl Drop for Watch {
             // and a drop cannot report it.
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reading_from_all_decodes_portal_and_gnome_keys() {
+        let mut appearance: Namespace = HashMap::new();
+        appearance.insert(COLOR_SCHEME_KEY.to_owned(), OwnedValue::from(1u32));
+        appearance.insert(CONTRAST_KEY.to_owned(), OwnedValue::from(1u32));
+        appearance.insert(REDUCED_MOTION_KEY.to_owned(), OwnedValue::from(1u32));
+        appearance.insert(
+            ACCENT_COLOR_SCHEME_KEY.to_owned(),
+            OwnedValue::try_from(Value::from((0.0_f64, 0.5_f64, 1.0_f64))).unwrap(),
+        );
+        let mut gnome: Namespace = HashMap::new();
+        gnome.insert("text-scaling-factor".to_owned(), OwnedValue::from(1.25_f64));
+        let mut all = HashMap::new();
+        all.insert(APPEARANCE.to_owned(), appearance);
+        all.insert(GNOME_INTERFACE.to_owned(), gnome);
+        let reading = reading_from_all(all);
+        assert_eq!(reading.dark, Some(true));
+        assert_eq!(reading.increased_contrast, Some(true));
+        assert_eq!(reading.reduce_motion, Some(true));
+        assert_eq!(reading.accent, crate::rgb_from_unit(0.0, 0.5, 1.0));
+        assert_eq!(reading.text_scale, crate::text_scale(1.25));
+    }
+
+    #[test]
+    fn reading_from_all_falls_back_to_gnome_when_portal_keys_absent() {
+        let mut gnome: Namespace = HashMap::new();
+        gnome.insert("enable-animations".to_owned(), OwnedValue::from(false));
+        let mut a11y: Namespace = HashMap::new();
+        a11y.insert("high-contrast".to_owned(), OwnedValue::from(true));
+        let mut all = HashMap::new();
+        all.insert(GNOME_INTERFACE.to_owned(), gnome);
+        all.insert(GNOME_A11Y_INTERFACE.to_owned(), a11y);
+        let reading = reading_from_all(all);
+        assert_eq!(reading.dark, None);
+        assert_eq!(reading.increased_contrast, Some(true));
+        assert_eq!(reading.reduce_motion, Some(true));
     }
 }

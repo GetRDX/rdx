@@ -61,7 +61,7 @@ pub struct ResetAllResult {
 }
 
 /// The reset Reset Now sent: under way, or what came of it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum ResetAllRun {
     #[default]
     None,

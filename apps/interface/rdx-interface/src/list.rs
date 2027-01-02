@@ -10,13 +10,12 @@ use rdx_viewer_core::facade::{
     DeviceDirectory, DeviceGroup, DeviceRow, GroupNotice, HiddenGroup, ListRead,
     LocalNetworkAccess, LocalNetworkAlert,
 };
+use std::collections::HashMap;
 
 /// What the directory says at one moment.
 pub struct Snapshot {
     pub read: ListRead,
     pub rows: Vec<DeviceRow>,
-    /// The rows the search narrows the list to, when there is a search.
-    pub matching: Option<Vec<DeviceRow>>,
     pub notices: Vec<GroupNotice>,
     pub hidden: Vec<HiddenGroup>,
     /// What macOS's Local Network answer leaves the person to do, where there is something.
@@ -24,13 +23,11 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Asks `directory`; each call returns at once (the facade's rule). The search narrows by
-    /// the directory's own filter.
-    pub fn of(directory: &DeviceDirectory, search: &str) -> Self {
+    /// Asks `directory`; each call returns at once (the facade's rule).
+    pub fn of(directory: &DeviceDirectory) -> Self {
         Self {
             read: directory.list_read(),
             rows: directory.rows(String::new()),
-            matching: (!search.is_empty()).then(|| directory.rows(search.to_owned())),
             notices: directory.notices(),
             hidden: directory.hidden_groups(),
             alert: directory.local_network_alert(),
@@ -43,28 +40,36 @@ impl Snapshot {
     /// answer, on the rows the directory gave.
     pub fn with_faults(self, faults: &Faults) -> Self {
         if faults.is_list_failed() {
-            return Self::nothing(ListRead::Failed, self.matching.is_some(), None);
+            return Self::nothing(ListRead::Failed, None);
         }
         let alert = faults
             .local_network()
             .map(faulted_alert)
             .or_else(|| self.alert.clone());
         if faults.is_list_empty() && self.read == ListRead::Read {
-            return Self::nothing(ListRead::Read, self.matching.is_some(), alert);
+            return Self::nothing(ListRead::Read, alert);
         }
         Self { alert, ..self }
     }
 
-    fn nothing(read: ListRead, has_search: bool, alert: Option<LocalNetworkAlert>) -> Self {
+    fn nothing(read: ListRead, alert: Option<LocalNetworkAlert>) -> Self {
         Self {
             read,
             rows: Vec::new(),
-            matching: has_search.then(Vec::new),
             notices: Vec::new(),
             hidden: Vec::new(),
             alert,
         }
     }
+}
+
+pub fn row_matches(row: &DeviceRow, needle_lower: &str, given: Option<&str>) -> bool {
+    row.name.to_lowercase().contains(needle_lower)
+        || given.is_some_and(|name| name.to_lowercase().contains(needle_lower))
+        || row
+            .addresses
+            .iter()
+            .any(|address| address.to_lowercase().contains(needle_lower))
 }
 
 /// The alert the core builds for a search macOS does not let through (`rdx-viewer-core`'s
@@ -123,6 +128,8 @@ pub struct List {
     load: ListLoad,
     /// A pass has read the list: until then an empty list is not a list of no computers.
     has_seen_pass: bool,
+    rows: Vec<DeviceRow>,
+    notices: Vec<GroupNotice>,
     matching: Option<Vec<HomeSection>>,
     /// The groups the person hid, as the latest snapshot said, so a hidden group's section
     /// is known by the same word the sections were made from.
@@ -144,6 +151,8 @@ impl List {
         Self {
             load,
             has_seen_pass: false,
+            rows: Vec::new(),
+            notices: Vec::new(),
             matching: None,
             hidden: Vec::new(),
         }
@@ -153,8 +162,18 @@ impl List {
         &mut self.load
     }
 
+    pub fn rows(&self) -> &[DeviceRow] {
+        &self.rows
+    }
+
     /// The directory said something changed: a pass answered, or its read failed.
-    pub fn read(&mut self, snapshot: Snapshot, now: u64) {
+    pub fn read(
+        &mut self,
+        snapshot: Snapshot,
+        search: &str,
+        given_names: &HashMap<String, String>,
+        now: u64,
+    ) {
         match snapshot.read {
             ListRead::Failed => self.load.failed(),
             ListRead::Read => self.has_seen_pass = true,
@@ -164,18 +183,26 @@ impl List {
             return;
         }
         let sections = home::sections(&snapshot.rows, &snapshot.notices, &snapshot.hidden);
-        // The pass's rows narrowed by the search, as a search change narrows them.
-        self.search(snapshot);
+        self.rows = snapshot.rows;
+        self.notices = snapshot.notices;
+        self.hidden = snapshot.hidden;
+        self.narrow(search, given_names);
         self.load.arrived(sections, now);
     }
 
-    /// The search changed. Only the rows it narrows the list to are taken from `snapshot`;
-    /// no pass answered, so the wait is not told one did.
-    pub fn search(&mut self, snapshot: Snapshot) {
-        self.hidden = snapshot.hidden.clone();
-        self.matching = snapshot
-            .matching
-            .map(|rows| home::sections(&rows, &snapshot.notices, &snapshot.hidden));
+    pub fn narrow(&mut self, search: &str, given_names: &HashMap<String, String>) {
+        if search.is_empty() {
+            self.matching = None;
+            return;
+        }
+        let needle = search.to_lowercase();
+        let filtered: Vec<DeviceRow> = self
+            .rows
+            .iter()
+            .filter(|row| row_matches(row, &needle, given_names.get(&row.id).map(String::as_str)))
+            .cloned()
+            .collect();
+        self.matching = Some(home::sections(&filtered, &self.notices, &self.hidden));
     }
 
     /// Whether the person hid `group`, as the snapshot the list was last given says.
@@ -263,18 +290,11 @@ mod tests {
         }
     }
 
-    fn pass(names: &[&str], search: &str) -> Snapshot {
+    fn pass(names: &[&str]) -> Snapshot {
         let rows: Vec<DeviceRow> = names.iter().map(|name| row(name)).collect();
-        let matching = (!search.is_empty()).then(|| {
-            rows.iter()
-                .filter(|row| row.name.contains(search))
-                .cloned()
-                .collect()
-        });
         Snapshot {
             read: ListRead::Read,
             rows,
-            matching,
             notices: Vec::new(),
             hidden: Vec::new(),
             alert: None,
@@ -294,10 +314,11 @@ mod tests {
     /// narrows the rows.
     #[test]
     fn a_search_keeps_a_retry_waiting_for_its_pass() {
+        let names = HashMap::new();
         let mut list = List::waiting(true, 0);
-        list.read(pass(&["studio", "laptop"], ""), 0);
+        list.read(pass(&["studio", "laptop"]), "", &names, 0);
         assert_eq!(list.retry(1_000), ListRetry::Keep);
-        list.search(pass(&["studio", "laptop"], "stu"));
+        list.narrow("stu", &names);
         assert_eq!(list.load().face(2_000), Face::Rows { updating: true });
         assert_eq!(list.load().wake_in(2_000), Some(STILL_MS - 1_000));
         assert_eq!(shown_names(&list), ["studio"]);
@@ -307,10 +328,11 @@ mod tests {
     /// typing in the search meanwhile does not bring the rows forward early.
     #[test]
     fn a_search_does_not_cut_the_skeleton_hold_short() {
+        let names = HashMap::new();
         let mut list = List::waiting(true, 0);
         assert_eq!(list.load().face(HOLD_MS), Face::Skeleton);
-        list.read(pass(&["studio"], ""), HOLD_MS + 10);
-        list.search(pass(&["studio"], "stu"));
+        list.read(pass(&["studio"]), "", &names, HOLD_MS + 10);
+        list.narrow("stu", &names);
         assert_eq!(list.load().face(HOLD_MS + 20), Face::Skeleton);
         assert_eq!(
             list.load().face(2 * HOLD_MS),
@@ -318,22 +340,53 @@ mod tests {
         );
     }
 
-    /// A hidden group is known as the latest snapshot said it, whether a pass or a search
-    /// brought that snapshot: the sections draw a Show button for it by this.
+    /// A hidden group is known as the latest snapshot said it.
     #[test]
     fn a_group_is_hidden_as_the_latest_snapshot_says() {
+        let names = HashMap::new();
         let mut list = List::waiting(true, 0);
-        let mut hiding = pass(&["studio"], "");
+        let mut hiding = pass(&["studio"]);
         hiding.hidden = vec![HiddenGroup {
             group: DeviceGroup::Offline,
             count: 2,
             sentence: "2 devices hidden".to_owned(),
         }];
-        list.read(hiding, 0);
+        list.read(hiding, "", &names, 0);
         assert!(list.is_hidden(DeviceGroup::Offline));
         assert!(!list.is_hidden(DeviceGroup::Tailscale));
-        list.search(pass(&["studio"], "stu"));
+        list.read(pass(&["studio"]), "stu", &names, 10);
         assert!(!list.is_hidden(DeviceGroup::Offline));
+    }
+
+    #[test]
+    fn search_matches_given_names_and_addresses_case_insensitively() {
+        let mut studio = row("studio");
+        studio.addresses = vec!["192.0.2.10".to_owned(), "studio.example.com".to_owned()];
+        let mut laptop = row("laptop");
+        laptop.addresses = vec!["198.51.100.7".to_owned()];
+        let mut given = HashMap::new();
+        given.insert(laptop.id.clone(), "Travel Rig".to_owned());
+        let mut list = List::waiting(false, 0);
+        list.read(
+            Snapshot {
+                read: ListRead::Read,
+                rows: vec![studio, laptop],
+                notices: Vec::new(),
+                hidden: Vec::new(),
+                alert: None,
+            },
+            "",
+            &given,
+            0,
+        );
+        list.narrow("travel", &given);
+        assert_eq!(shown_names(&list), ["laptop"]);
+        list.narrow("192.0.2.10", &given);
+        assert_eq!(shown_names(&list), ["studio"]);
+        list.narrow("EXAMPLE.COM", &given);
+        assert_eq!(shown_names(&list), ["studio"]);
+        list.narrow("", &given);
+        assert_eq!(shown_names(&list), ["studio", "laptop"]);
     }
 
     #[cfg(feature = "development")]
@@ -341,7 +394,6 @@ mod tests {
         Snapshot {
             read,
             rows: vec![row("studio")],
-            matching: Some(vec![row("studio")]),
             notices: vec![GroupNotice {
                 group: DeviceGroup::Local,
                 sentence: "Notice".to_owned(),
@@ -367,7 +419,6 @@ mod tests {
             let faulted = snapshot(read).with_faults(&faults(&["list-failed"]));
             assert_eq!(faulted.read, ListRead::Failed);
             assert!(faulted.rows.is_empty() && faulted.notices.is_empty());
-            assert_eq!(faulted.matching.map(|rows| rows.len()), Some(0));
         }
     }
 
@@ -377,7 +428,6 @@ mod tests {
         let faulted = snapshot(ListRead::Read).with_faults(&faults(&["list-empty"]));
         assert_eq!(faulted.read, ListRead::Read);
         assert!(faulted.rows.is_empty() && faulted.notices.is_empty());
-        assert_eq!(faulted.matching.map(|rows| rows.len()), Some(0));
         let waiting = snapshot(ListRead::Waiting).with_faults(&faults(&["list-empty"]));
         assert_eq!(waiting.read, ListRead::Waiting);
         assert_eq!(waiting.rows.len(), 1);

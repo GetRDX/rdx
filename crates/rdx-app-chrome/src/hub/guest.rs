@@ -61,7 +61,7 @@ pub enum ArmTarget {
 }
 
 /// A destructive guest link confirmation waiting for Cancel or Confirm.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GuestArm {
     target: ArmTarget,
 }

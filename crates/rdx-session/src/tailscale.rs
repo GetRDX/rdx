@@ -395,18 +395,25 @@ impl Authority {
         local_ip: IpAddr,
         peer: SocketAddr,
     ) -> Result<Verified, Unverified> {
-        let local = self.local().await?;
-        if !usable_ip(local_ip) || !usable_ip(peer.ip()) || !local.addresses.contains(&local_ip) {
+        if !usable_ip(local_ip) || !usable_ip(peer.ip()) {
+            let _ = self.local().await?;
             return Err(Error::Unauthorized.into());
         }
-        let own = self.tailscale.whois(Proto::Tcp, Subject::Address(local_ip));
-        let own = own.await?;
+        let (local, own, remote) = tokio::join!(
+            self.local(),
+            self.tailscale.whois(Proto::Tcp, Subject::Address(local_ip)),
+            self.tailscale.whois(Proto::Tcp, Subject::Socket(peer)),
+        );
+        let local = local?;
+        if !local.addresses.contains(&local_ip) {
+            return Err(Error::Unauthorized.into());
+        }
+        let own = own?;
         let own = parse_node(own.as_bytes(), local_ip, local.user_id, Endpoint::Local)?.node;
         if own.as_str() != local.node_id {
             return Err(Error::Unauthorized.into());
         }
-        let remote = self.tailscale.whois(Proto::Tcp, Subject::Socket(peer));
-        let remote = remote.await?;
+        let remote = remote?;
         let peer = read_peer(remote.as_bytes(), peer.ip(), local.user_id)?;
         Ok(Verified {
             connection: VerifiedConnection {
@@ -1267,6 +1274,166 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    struct BarrierTailscale {
+        barrier: Option<Arc<tokio::sync::Barrier>>,
+        status_queries: Arc<AtomicUsize>,
+        whois_queries: Arc<AtomicUsize>,
+        status: Vec<u8>,
+        own: Vec<u8>,
+        remote: Vec<u8>,
+    }
+
+    impl LocalTailscale for BarrierTailscale {
+        fn status(&self, _peers: Peers) -> local::Asked<'_, local::Answer> {
+            let barrier = self.barrier.clone();
+            let queries = Arc::clone(&self.status_queries);
+            let bytes = self.status.clone();
+            Box::pin(async move {
+                queries.fetch_add(1, Ordering::SeqCst);
+                if let Some(barrier) = barrier {
+                    barrier.wait().await;
+                }
+                local::Answer::new(bytes)
+            })
+        }
+
+        fn whois(&self, _proto: Proto, about: Subject) -> local::Asked<'_, local::Answer> {
+            let barrier = self.barrier.clone();
+            let queries = Arc::clone(&self.whois_queries);
+            let bytes = match about {
+                Subject::Address(_) => self.own.clone(),
+                Subject::Socket(_) => self.remote.clone(),
+            };
+            Box::pin(async move {
+                queries.fetch_add(1, Ordering::SeqCst);
+                if let Some(barrier) = barrier {
+                    barrier.wait().await;
+                }
+                local::Answer::new(bytes)
+            })
+        }
+
+        fn changes(&self) -> local::Changes {
+            local::Changes::none()
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_addresses_runs_queries_concurrently_and_checks_usable_ip_first() {
+        let local_ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let peer_addr: SocketAddr = "192.0.2.2:49152".parse().unwrap();
+        let status = serde_json::to_vec(&json!({
+            "BackendState": "Running",
+            "Self": {"ID": "host-fixture", "UserID": 7, "TailscaleIPs": ["192.0.2.1"]}
+        }))
+        .unwrap();
+        let own = serde_json::to_vec(&json!({
+            "Node": {"StableID": "host-fixture", "User": 7, "Addresses": ["192.0.2.1/32"], "MachineAuthorized": true},
+            "UserProfile": {"ID": 7}
+        }))
+        .unwrap();
+        let remote = serde_json::to_vec(&json!({
+            "Node": {"StableID": "peer-fixture", "User": 7, "Addresses": ["192.0.2.2/32"], "MachineAuthorized": true, "Hostinfo": {"OS": "linux"}},
+            "UserProfile": {"ID": 7},
+            "CapMap": { CAPABILITY: [] }
+        }))
+        .unwrap();
+        let unusable_status = Arc::new(AtomicUsize::new(0));
+        let unusable_whois = Arc::new(AtomicUsize::new(0));
+        let unusable = Authority::asking(Arc::new(BarrierTailscale {
+            barrier: None,
+            status_queries: Arc::clone(&unusable_status),
+            whois_queries: Arc::clone(&unusable_whois),
+            status: status.clone(),
+            own: own.clone(),
+            remote: remote.clone(),
+        }));
+        assert_eq!(
+            unusable
+                .verify_addresses("127.0.0.1".parse().unwrap(), peer_addr)
+                .await
+                .err(),
+            Some(Unverified::Unanswered(Error::Unauthorized))
+        );
+        assert_eq!(
+            unusable
+                .verify_addresses(local_ip, "127.0.0.1:49152".parse().unwrap())
+                .await
+                .err(),
+            Some(Unverified::Unanswered(Error::Unauthorized))
+        );
+        assert_eq!(unusable_status.load(Ordering::SeqCst), 2);
+        assert_eq!(unusable_whois.load(Ordering::SeqCst), 0);
+
+        let status_queries = Arc::new(AtomicUsize::new(0));
+        let whois_queries = Arc::new(AtomicUsize::new(0));
+        let authority = Authority::asking(Arc::new(BarrierTailscale {
+            barrier: Some(Arc::new(tokio::sync::Barrier::new(3))),
+            status_queries: Arc::clone(&status_queries),
+            whois_queries: Arc::clone(&whois_queries),
+            status: status.clone(),
+            own: own.clone(),
+            remote: remote.clone(),
+        }));
+        let verified = tokio::time::timeout(
+            Duration::from_secs(2),
+            authority.verify_addresses(local_ip, peer_addr),
+        )
+        .await
+        .expect("three verify_addresses queries must run concurrently")
+        .unwrap();
+        assert_eq!(status_queries.load(Ordering::SeqCst), 1);
+        assert_eq!(whois_queries.load(Ordering::SeqCst), 2);
+        assert_eq!(verified.connection.local_node, "host-fixture");
+        assert_eq!(verified.connection.remote_node, "peer-fixture");
+        assert_eq!(verified.platform, Some(PeerPlatform::Linux));
+        assert_eq!(verified.peer.capability, Capability::Full);
+
+        let wrong_own = serde_json::to_vec(&json!({
+            "Node": {"StableID": "other-host", "User": 7, "Addresses": ["192.0.2.1/32"], "MachineAuthorized": true},
+            "UserProfile": {"ID": 7}
+        }))
+        .unwrap();
+        let mismatched = Authority::asking(Arc::new(BarrierTailscale {
+            barrier: Some(Arc::new(tokio::sync::Barrier::new(3))),
+            status_queries: Arc::new(AtomicUsize::new(0)),
+            whois_queries: Arc::new(AtomicUsize::new(0)),
+            status: status.clone(),
+            own: wrong_own,
+            remote: remote.clone(),
+        }));
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                mismatched.verify_addresses(local_ip, peer_addr),
+            )
+            .await
+            .unwrap()
+            .err(),
+            Some(Unverified::Unanswered(Error::Unauthorized))
+        );
+
+        let wrong_local_ip: IpAddr = "192.0.2.9".parse().unwrap();
+        let unlisted = Authority::asking(Arc::new(BarrierTailscale {
+            barrier: Some(Arc::new(tokio::sync::Barrier::new(3))),
+            status_queries: Arc::new(AtomicUsize::new(0)),
+            whois_queries: Arc::new(AtomicUsize::new(0)),
+            status,
+            own,
+            remote,
+        }));
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                unlisted.verify_addresses(wrong_local_ip, peer_addr),
+            )
+            .await
+            .unwrap()
+            .err(),
+            Some(Unverified::Unanswered(Error::Unauthorized))
+        );
     }
 
     /// A question to the local Tailscale on Windows starts its program without a console

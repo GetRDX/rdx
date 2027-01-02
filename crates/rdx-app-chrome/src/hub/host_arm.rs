@@ -116,7 +116,7 @@ impl HostArm {
 }
 
 /// A destructive host confirmation waiting for Cancel or Confirm.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct HostArmAt {
     target: HostArm,
 }

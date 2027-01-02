@@ -276,10 +276,33 @@ impl Paint {
         let trigger = div()
             .id(row_id(id, "select"))
             .role(Role::ComboBox)
+            .aria_expanded(is_open)
             .aria_label(SharedString::from(format!("{name}: {current}")))
             .when_some(row.note.clone(), |el, note| {
                 el.aria_description(SharedString::from(note))
-            });
+            })
+            .on_key_down(cx.listener(
+                move |page: &mut SettingsPage, event: &gpui::KeyDownEvent, window, cx| {
+                    if event.keystroke.modifiers.modified() {
+                        return;
+                    }
+                    match event.keystroke.key.as_str() {
+                        "down" | "up" => {
+                            cx.stop_propagation();
+                            if is_open {
+                                page.focus_active_menu_option(id, window, cx);
+                            } else {
+                                page.open_menu_for(id, window, cx);
+                            }
+                        }
+                        "escape" if is_open => {
+                            cx.stop_propagation();
+                            page.close_menu(id, window, cx);
+                        }
+                        _ => {}
+                    }
+                },
+            ));
         let trigger = pressable(trigger, page.menu_triggers.get(&id), on_toggle);
         let chevron = if is_open { "\u{25b4}" } else { "\u{25be}" };
         let trigger = self.ringed(trigger, page_ring(self)).flex_none().child(
@@ -317,14 +340,43 @@ impl Paint {
                     .child(chevron),
             ),
         );
+        let count = options.len();
         let menu = is_open.then(|| {
             let items = options.iter().enumerate().map(|(index, option)| {
                 let is_chosen = *selected == Some(index);
+                let pressed_for_key = row.press_of(index);
                 let item = div()
                     .id(row_id(id, &format!("opt-{index}")))
                     .role(Role::RadioButton)
                     .aria_label(SharedString::from(option.clone()))
-                    .aria_toggled(toggled(is_chosen));
+                    .aria_toggled(toggled(is_chosen))
+                    .aria_position_in_set(index)
+                    .on_key_down(cx.listener(
+                        move |page: &mut SettingsPage, event: &gpui::KeyDownEvent, window, cx| {
+                            if event.keystroke.modifiers.modified() {
+                                return;
+                            }
+                            let key = event.keystroke.key.as_str();
+                            if let Some(next) = super::viewer::dropdown_step(key, index, count) {
+                                cx.stop_propagation();
+                                page.focus_menu_option(id, next, window, cx);
+                                return;
+                            }
+                            match key {
+                                "enter" | "space" => {
+                                    if let Some(pressed) = pressed_for_key.clone() {
+                                        cx.stop_propagation();
+                                        page.pick_menu_option(id, pressed, window, cx);
+                                    }
+                                }
+                                "escape" => {
+                                    cx.stop_propagation();
+                                    page.close_menu(id, window, cx);
+                                }
+                                _ => {}
+                            }
+                        },
+                    ));
                 let item = match row.press_of(index) {
                     Some(pressed) => {
                         let on_pick = press(cx, move |page: &mut SettingsPage, window, cx| {
@@ -334,19 +386,22 @@ impl Paint {
                     }
                     None => item.a11y_synthetic_children(mark_disabled),
                 };
-                self.typed(
-                    item.w_full()
-                        .min_h(rem(CONTROL_HEIGHT))
-                        .px(size(self.metrics.space_m))
-                        .rounded(size(RADIUS_CONTROL))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(size(self.metrics.space_s))
-                        .when(is_chosen, |el| el.bg(self.colour("bg/selected")))
-                        .hover(|s| s.bg(self.colour("bg/hover")))
-                        .text_color(self.colour("fg/primary")),
-                    self.types.body,
+                self.ringed(
+                    self.typed(
+                        item.w_full()
+                            .min_h(rem(CONTROL_HEIGHT))
+                            .px(size(self.metrics.space_m))
+                            .rounded(size(RADIUS_CONTROL))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(size(self.metrics.space_s))
+                            .when(is_chosen, |el| el.bg(self.colour("bg/selected")))
+                            .hover(|s| s.bg(self.colour("bg/hover")))
+                            .text_color(self.colour("fg/primary")),
+                        self.types.body,
+                    ),
+                    page_ring(self),
                 )
                 .child(SharedString::from(option.clone()))
                 .when(is_chosen, |el| {
@@ -359,10 +414,20 @@ impl Paint {
                 })
                 .into_any_element()
             });
+            let option_bounds = page.menu_option_bounds.clone();
             div()
+                .on_children_prepainted(move |placed, _, _| {
+                    let mut bounds = option_bounds.borrow_mut();
+                    bounds.clear();
+                    for (index, place) in placed.into_iter().enumerate() {
+                        bounds.insert(index, place);
+                    }
+                })
                 .id(row_id(id, "menu"))
                 .role(Role::RadioGroup)
                 .aria_label(SharedString::from(name))
+                .aria_size_of_set(count)
+                .track_scroll(&page.menu_scroll)
                 .mt(size(self.metrics.space_s))
                 .p(size(4))
                 .max_h(rem(224))

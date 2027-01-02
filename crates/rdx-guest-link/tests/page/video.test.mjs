@@ -841,3 +841,50 @@ test("video gates keyframe and 250 ms backpressure flushes on held.length when H
     globalThis.clearTimeout = origClearTimeout;
   }
 });
+
+test("probeVideo parallelizes fallback probes and preserves highest-priority supported config order", async () => {
+  const pending = new Map();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  class DelayedFallbackDecoder {
+    static isConfigSupported(config) {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (config.codec === "avc1.640034" && config.hardwareAcceleration === "prefer-hardware") {
+        inFlight -= 1;
+        return Promise.resolve({ supported: false, config });
+      }
+      if (config.codec.startsWith("avc1.")) {
+        return new Promise((resolve) => {
+          pending.set(`${config.codec}:${config.hardwareAcceleration ?? "sw"}`, (supported) => {
+            inFlight -= 1;
+            resolve({ supported, config });
+          });
+        });
+      }
+      inFlight -= 1;
+      return Promise.resolve({ supported: false, config });
+    }
+  }
+
+  const probePromise = probeVideo(DelayedFallbackDecoder);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(maxInFlight >= 4, "all H.264 fallback probes execute concurrently");
+  assert.ok(pending.has("avc1.64002a:prefer-hardware"));
+  assert.ok(pending.has("avc1.640034:sw"));
+
+  pending.get("avc1.640034:sw")(true);
+  pending.get("avc1.640028:sw")(true);
+  pending.get("avc1.42e028:prefer-hardware")(true);
+  pending.get("avc1.640028:prefer-hardware")(false);
+  pending.get("avc1.64002a:prefer-hardware")(true);
+
+  const result = await probePromise;
+  assert.deepEqual(result, {
+    h264: true,
+    hevc: false,
+    av1: false,
+    hevc444: false,
+    h264Hardware: true,
+  });
+});

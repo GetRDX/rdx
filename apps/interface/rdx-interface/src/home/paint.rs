@@ -1233,12 +1233,9 @@ impl Paint {
         cx: &mut Context<Home>,
     ) -> AnyElement {
         let shows = connect::row_shows(&rules::action_for(row), home.connects.state(&row.id));
-        let given = home
-            .given_names
-            .as_ref()
-            .and_then(|names| names.name_for(row.id.clone()));
+        let given = home.given_name_cache.get(&row.id).map(String::as_str);
         let has_apps = device_sheet::STREAMS_ONE_APP && can_list_apps(row);
-        let has_more = !device_sheet::actions(row, home.offers_with(given.is_some())).is_empty();
+        let has_more = device_sheet::has_actions(row, home.offers_with(given.is_some()));
         let focus = home.row_focus.get(&row.id);
         let stops = RowStops {
             lead: focus.map(|f| &f.lead),
@@ -1280,17 +1277,10 @@ impl Paint {
                 }),
             )
         })
-        .child(self.row_line(row, given.as_deref(), &shows, &stops, cx))
+        .child(self.row_line(row, given, &shows, &stops, cx))
         .children(
-            self.join_line(
-                row,
-                given.as_deref(),
-                &shows,
-                &stops,
-                home.told_lines.row(&row.id),
-                cx,
-            )
-            .map(|line| self.recorded_line(home, &row.id, line)),
+            self.join_line(row, given, &shows, &stops, home.told_lines.row(&row.id), cx)
+                .map(|line| self.recorded_line(home, &row.id, line)),
         )
         .child(self.rule(self.metrics.rule_hairline, "border/subtle"))
         .into_any_element()

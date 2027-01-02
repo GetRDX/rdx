@@ -598,11 +598,15 @@ impl Home {
         rename.is_saving = true;
         rename.failure = None;
         let generation = opened.generation;
+        let saved_name = name.clone();
         let saved = self.set_name_off_thread(names, row.id.clone(), name);
         cx.spawn_in(window, async move |home, cx| {
             let answer = saved.recv().await;
             let _ = home.update_in(cx, |home, window, cx| {
                 let failure = home.name_save_ended(answer);
+                if failure.is_none() {
+                    home.update_given_name_cache(&row.id, saved_name, cx);
+                }
                 match home.device_sheet.state.name_saved(generation, failure) {
                     NameSaved::Closed => {
                         home.sheet_closed(cx);
@@ -632,12 +636,16 @@ impl Home {
             return;
         };
         self.close_device_sheet(window, cx);
+        let row_id = row.id.clone();
         let saved = self.set_name_off_thread(names, row.id, None);
         cx.spawn(async move |home, cx| {
             let answer = saved.recv().await;
             let _ = home.update(cx, |home, cx| {
-                if let Some(sentence) = home.name_save_ended(answer) {
+                let failure = home.name_save_ended(answer);
+                if let Some(sentence) = failure {
                     home.told.tell(sentence, false);
+                } else {
+                    home.update_given_name_cache(&row_id, None, cx);
                 }
                 cx.notify();
             });

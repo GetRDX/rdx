@@ -4,26 +4,30 @@ import os
 import RDXCore
 
 public final class AppLogSink: LogSink {
+    private static let sessionLogger = Logger(subsystem: Identity.bundleIdentifier, category: "session")
+    private static let attemptLogger = Logger(subsystem: Identity.bundleIdentifier, category: "attempt")
+    private static let pathLogger = Logger(subsystem: Identity.bundleIdentifier, category: "path")
+    private static let inputLogger = Logger(subsystem: Identity.bundleIdentifier, category: "input")
+    private static let mediaLogger = Logger(subsystem: Identity.bundleIdentifier, category: "media")
+    private static let audioLogger = Logger(subsystem: Identity.bundleIdentifier, category: "audio")
+
     public init() {}
 
     public func log(level: LogLevel, category: LogCategory, message: String) {
-        DispatchQueue.main.async {
-            let name: String
-            switch category {
-            case .session: name = "session"
-            case .attempt: name = "attempt"
-            case .path: name = "path"
-            case .input: name = "input"
-            case .media: name = "media"
-            case .audio: name = "audio"
-            }
-            let logger = Logger(subsystem: Identity.bundleIdentifier, category: name)
-            switch level {
-            case .error: logger.error("\(message, privacy: .private)")
-            case .notice: logger.notice("\(message, privacy: .private)")
-            case .info: logger.info("\(message, privacy: .private)")
-            case .debug: logger.debug("\(message, privacy: .private)")
-            }
+        let logger: Logger
+        switch category {
+        case .session: logger = Self.sessionLogger
+        case .attempt: logger = Self.attemptLogger
+        case .path: logger = Self.pathLogger
+        case .input: logger = Self.inputLogger
+        case .media: logger = Self.mediaLogger
+        case .audio: logger = Self.audioLogger
+        }
+        switch level {
+        case .error: logger.error("\(message, privacy: .private)")
+        case .notice: logger.notice("\(message, privacy: .private)")
+        case .info: logger.info("\(message, privacy: .private)")
+        case .debug: logger.debug("\(message, privacy: .private)")
         }
     }
 }

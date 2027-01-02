@@ -19,7 +19,6 @@ use rdx_viewer_core::facade::{
     QualityMode, QualityNotice, QualityPreset, QualitySettings, QualityStatus, SessionState,
     SessionStats, ShortcutKeys, SoundPoint, StatRow, VideoCodec,
 };
-use rdx_words::app::KeyboardKind;
 
 use super::clipboard::ClipboardProgress;
 use super::displays;
@@ -511,7 +510,7 @@ impl SessionModel {
                 input,
                 self.is_this_device,
                 self.shortcut_keys,
-                KeyboardKind::Windows,
+                crate::words::KEYBOARD,
             )
         })
     }
@@ -2469,15 +2468,19 @@ mod tests {
             input: Some(InputState::Controlling),
             ..SessionModel::default()
         };
-        assert_eq!(
-            model.hint().as_deref(),
-            Some("Controlling · Escape goes remote · Ctrl+Alt+Shift+Escape releases")
+        #[cfg(target_os = "macos")]
+        let (standard, alt_shift) = (
+            "Controlling · Escape goes remote · Control+Option+Shift+Escape releases",
+            "Controlling · Escape goes remote · Option+Shift+Escape releases",
         );
+        #[cfg(not(target_os = "macos"))]
+        let (standard, alt_shift) = (
+            "Controlling · Escape goes remote · Ctrl+Alt+Shift+Escape releases",
+            "Controlling · Escape goes remote · Alt+Shift+Escape releases",
+        );
+        assert_eq!(model.hint().as_deref(), Some(standard));
         model.shortcut_keys = ShortcutKeys::AltShift;
-        assert_eq!(
-            model.hint().as_deref(),
-            Some("Controlling · Escape goes remote · Alt+Shift+Escape releases")
-        );
+        assert_eq!(model.hint().as_deref(), Some(alt_shift));
     }
 
     #[test]
@@ -2511,7 +2514,7 @@ mod tests {
         let early = card(state, context("Studio")).unwrap();
         assert_eq!(early.title.as_deref(), Some("Reconnecting…"));
         assert_eq!(early.sentence, None);
-        assert!(early.buttons.is_empty());
+        assert_eq!(actions(&early), [CardAction::Cancel]);
         let late = card(
             state,
             CardContext {

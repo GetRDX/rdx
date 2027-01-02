@@ -199,6 +199,7 @@ async fn handshake_one(
 }
 
 fn endpoint_for(addr: SocketAddr) -> Result<quinn::Endpoint, DialFault> {
+    const UDP_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
     let bind: SocketAddr = match addr {
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
@@ -208,6 +209,9 @@ fn endpoint_for(addr: SocketAddr) -> Result<quinn::Endpoint, DialFault> {
         .max_udp_payload_size(MTU)
         .map_err(|_| DialFault::Connect)?;
     let socket = std::net::UdpSocket::bind(bind).map_err(|_| DialFault::Connect)?;
+    let sock = socket2::SockRef::from(&socket);
+    let _ = sock.set_send_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+    let _ = sock.set_recv_buffer_size(UDP_SOCKET_BUFFER_BYTES);
     quinn::Endpoint::new(config, None, socket, Arc::new(quinn::TokioRuntime))
         .map_err(|_| DialFault::Connect)
 }

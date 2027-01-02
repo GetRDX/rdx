@@ -146,6 +146,11 @@ int rdx_clipboard_operation(int operation, uint64_t deadline, const uint8_t *inp
                     if (board.accessBehavior == NSPasteboardAccessBehaviorAlwaysDeny) return Denied;
                     if (board.accessBehavior != NSPasteboardAccessBehaviorAlwaysAllow) return SetupRequired;
                 }
+                if (capacity == 0) {
+                    if ([board availableTypeFromArray:@[NSPasteboardTypeString]]) return NoText;
+                    return [board availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF]]
+                        ? AccessAllowed : NoText;
+                }
                 return readPicture(board, deadline, output, capacity, output_length);
             }
             if (operation == 5) return writePicture(board, deadline, input, input_length);

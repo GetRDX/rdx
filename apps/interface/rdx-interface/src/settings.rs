@@ -180,6 +180,8 @@ pub struct SettingsPage {
     menu_triggers: HashMap<SettingId, FocusHandle>,
     /// Currently expanded viewer dropdown menu, if any.
     open_menu: Option<SettingId>,
+    menu_scroll: ScrollHandle,
+    menu_option_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     updates_focus: FocusHandle,
     check_focus: FocusHandle,
     /// The updater, which the home window keeps: Check for Updates… asks it, and its button
@@ -207,6 +209,7 @@ impl SettingsPage {
         hub: Entity<HubRunner>,
         updates: Entity<UpdateRunner>,
         faults: Faults,
+        settings_root: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -215,9 +218,7 @@ impl SettingsPage {
             .flat_map(|group| (0..group.len()).map(move |position| (group, position)))
             .map(|slot| (slot, cx.focus_handle()))
             .collect();
-        let editor = cx.new(|_| ViewerSettingsEditor::new(faults));
-        // Pre-load viewer settings at startup so the 19 rows are ready before Settings opens.
-        editor.update(cx, |editor, cx| editor.page_shown(cx));
+        let editor = cx.new(|_| ViewerSettingsEditor::new(faults, settings_root));
         let subscriptions = vec![
             cx.observe_global_in::<Appearance>(window, |page, window, cx| {
                 page.disarm(window, cx);
@@ -236,6 +237,8 @@ impl SettingsPage {
             viewer_focus: HashMap::new(),
             menu_triggers: HashMap::new(),
             open_menu: None,
+            menu_scroll: ScrollHandle::new(),
+            menu_option_bounds: Rc::default(),
             updates_focus: cx.focus_handle().tab_stop(true),
             check_focus: cx.focus_handle().tab_stop(true),
             updates,
@@ -263,16 +266,29 @@ impl SettingsPage {
     /// under the column, its armed block shows (whole where it fits, else from its question).
     /// Nothing moves when no control of the page holds it or it shows.
     pub fn reveal_focused(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(place) = self.focused_bounds(window, cx) else {
-            return;
-        };
-        let Some(shift) = shift_to_show(span(place), span(self.scroll.bounds())) else {
-            return;
-        };
-        let offset = self.scroll.offset();
-        self.scroll
-            .set_offset(point(offset.x, offset.y + px(shift)));
-        cx.notify();
+        let mut moved = false;
+        if let Some(open_id) = self.open_menu
+            && let Some((focused_id, index)) = self.focused_viewer(window)
+            && focused_id == open_id
+            && let Some(place) = self.menu_option_bounds.borrow().get(&index).copied()
+            && let Some(shift) = shift_to_show(span(place), span(self.menu_scroll.bounds()))
+        {
+            let offset = self.menu_scroll.offset();
+            self.menu_scroll
+                .set_offset(point(offset.x, offset.y + px(shift)));
+            moved = true;
+        }
+        if let Some(place) = self.focused_bounds(window, cx)
+            && let Some(shift) = shift_to_show(span(place), span(self.scroll.bounds()))
+        {
+            let offset = self.scroll.offset();
+            self.scroll
+                .set_offset(point(offset.x, offset.y + px(shift)));
+            moved = true;
+        }
+        if moved {
+            cx.notify();
+        }
     }
 
     /// Where the control that holds the keyboard was last prepainted.
@@ -331,11 +347,8 @@ impl SettingsPage {
     /// Handles Escape on Settings: closes an open dropdown menu first, then cancels any open
     /// inline confirmation. Returns true if an interaction was dismissed (stay on Settings).
     pub fn cancel_open_interaction(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if let Some(id) = self.open_menu.take() {
-            if let Some(trigger) = self.menu_triggers.get(&id).cloned() {
-                window.focus(&trigger, cx);
-            }
-            cx.notify();
+        if let Some(id) = self.open_menu {
+            self.close_menu(id, window, cx);
             return true;
         }
         let act = reset_all::disarm(&self.hub.read(cx).hub_now().reset_all_view());
@@ -347,13 +360,89 @@ impl SettingsPage {
     }
 
     pub fn disarm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_menu = None;
+        if let Some(id) = self.open_menu.take()
+            && self
+                .focused_viewer(window)
+                .is_some_and(|(focused_id, _)| focused_id == id)
+            && let Some(trigger) = self.menu_triggers.get(&id).cloned()
+        {
+            window.focus(&trigger, cx);
+        }
         let act = reset_all::disarm(&self.hub.read(cx).hub_now().reset_all_view());
         if let Some(act) = act {
             self.hub.update(cx, |hub, cx| {
                 hub.act(Page::Settings, act, "", "", window, cx)
             });
         }
+    }
+
+    fn active_menu_option(&self, id: SettingId, cx: &Context<Self>) -> usize {
+        self.editor
+            .read(cx)
+            .shown()
+            .row(id)
+            .map_or(0, |row| row.control.tab_stop())
+    }
+
+    pub(super) fn open_menu_for(
+        &mut self,
+        id: SettingId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.disarm(window, cx);
+        self.open_menu = Some(id);
+        self.menu_option_bounds.borrow_mut().clear();
+        self.menu_scroll.set_offset(point(px(0.), px(0.)));
+        let active = self.active_menu_option(id, cx);
+        if let Some(option) = self.viewer_focus.get(&(id, active)).cloned() {
+            window.focus(&option, cx);
+            self.should_reveal = true;
+        } else if let Some(trigger) = self.menu_triggers.get(&id).cloned() {
+            window.focus(&trigger, cx);
+            self.should_reveal = true;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_menu(
+        &mut self,
+        id: SettingId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_menu == Some(id) {
+            self.open_menu = None;
+        }
+        if let Some(trigger) = self.menu_triggers.get(&id).cloned() {
+            window.focus(&trigger, cx);
+            self.should_reveal = true;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn focus_menu_option(
+        &mut self,
+        id: SettingId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(option) = self.viewer_focus.get(&(id, index)).cloned() {
+            window.focus(&option, cx);
+            self.should_reveal = true;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn focus_active_menu_option(
+        &mut self,
+        id: SettingId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.active_menu_option(id, cx);
+        self.focus_menu_option(id, active, window, cx);
     }
 
     /// Toggles the dropdown menu for a viewer setting with 5+ options.
@@ -363,14 +452,11 @@ impl SettingsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let was_open = self.open_menu == Some(id);
-        self.disarm(window, cx);
-        self.open_menu = (!was_open).then_some(id);
-        if let Some(trigger) = self.menu_triggers.get(&id).cloned() {
-            window.focus(&trigger, cx);
-            self.should_reveal = true;
+        if self.open_menu == Some(id) {
+            self.close_menu(id, window, cx);
+        } else {
+            self.open_menu_for(id, window, cx);
         }
-        cx.notify();
     }
 
     /// Picks an option from an open dropdown menu, closes it, and returns focus to its trigger.
@@ -562,6 +648,8 @@ impl SettingsPage {
                 self.menu_triggers
                     .entry(row.id)
                     .or_insert_with(|| cx.focus_handle().tab_stop(true));
+            } else if self.open_menu == Some(row.id) {
+                self.open_menu = None;
             }
             for index in 0..count {
                 let handle = self

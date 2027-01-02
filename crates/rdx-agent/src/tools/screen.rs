@@ -126,16 +126,18 @@ impl Tools {
     }
 
     /// The screenshot an action appends: the whole picture as it is once the action shows.
-    pub(super) fn fresh_screenshot(&mut self) -> ToolResult {
-        let seen = self
+    pub(super) fn fresh_screenshot(&mut self, before_id: u64) -> ToolResult {
+        let frame = match self
             .driver
-            .frame()
+            .wait_frame(before_id, SETTLE_AFTER_ACTION)
             .map_err(|error| error.message)?
-            .map_or(0, |frame| frame.id);
-        self.driver
-            .wait_frame(seen, SETTLE_AFTER_ACTION)
-            .map_err(|error| error.message)?;
-        let frame = self.current_frame()?;
+        {
+            Some(frame) => {
+                picture::check(&frame)?;
+                frame
+            }
+            None => self.current_frame()?,
+        };
         let whole = Rect::whole(frame.width, frame.height);
         self.capture(&frame, whole, ShotSettings::default())
     }

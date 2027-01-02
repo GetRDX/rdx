@@ -179,6 +179,7 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
     /// Clearing the host's saved key runs off the main thread and has not answered yet.
     private var isForgettingKey = false
     private var clock: DispatchSourceTimer?
+    private var scheduledDeadlineMs: UInt64?
     private var isPinnedByChord = false
     /// The window is in full screen, from the transition's end to the start of the way out.
     private var isInFullScreen = false
@@ -604,7 +605,9 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         if command.printsStats { AppOutput.error(StatsLine.text(stats, displays: model.displayList)) }
         pollDisplays()
         pollAppWindow()
-        refreshChrome()
+        if model.isShowingStatistics || statsHost.wantsShown {
+            refreshChrome()
+        }
     }
 
     func received(cursor event: CursorEvent) {
@@ -782,11 +785,17 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         pillHost.frame = pill
         // The machine needs the rectangle valid before it can show the pill, and while hidden.
         pillMachine.pillBounds(left: pill.minX, top: pill.minY, width: pill.width, height: ChromeLayout.pillHeight)
-        toastHost.frame = ChromeLayout.toastFrame(bounds: bounds, pill: pill, size: toastHost.fittingSize)
-        statsHost.frame = ChromeLayout.statsFrame(bounds: bounds, pill: pill, size: statsHost.fittingSize)
-        let card = cardHost.fittingSize
-        cardHost.frame = NSRect(x: bounds.midX - card.width / 2, y: bounds.midY - card.height / 2,
-                                width: card.width, height: card.height)
+        if !toastHost.isHidden {
+            toastHost.frame = ChromeLayout.toastFrame(bounds: bounds, pill: pill, size: toastHost.fittingSize)
+        }
+        if !statsHost.isHidden {
+            statsHost.frame = ChromeLayout.statsFrame(bounds: bounds, pill: pill, size: statsHost.fittingSize)
+        }
+        if !cardHost.isHidden {
+            let card = cardHost.fittingSize
+            cardHost.frame = NSRect(x: bounds.midX - card.width / 2, y: bounds.midY - card.height / 2,
+                                    width: card.width, height: card.height)
+        }
     }
 
     func pillShownChanged(_ isShown: Bool) {
@@ -811,48 +820,64 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
     /// toast expiry, card reason delay, active display switch, or initial app-window wait).
     /// Cancels the timer when idle so the window wakes at 0 Hz with no background polling.
     private func scheduleClock() {
-        clock?.cancel()
-        clock = nil
-        guard !finished else { return }
+        guard !finished else {
+            clock?.cancel()
+            clock = nil
+            scheduledDeadlineMs = nil
+            return
+        }
         let now = Monotonic.nowMs()
         let buttonHeld = NSEvent.pressedMouseButtons != 0
-        var deadlines: [UInt64] = []
-        if let pillAt = pillMachine.nextTickMs() { deadlines.append(pillAt) }
+        var earliest: UInt64?
+        func consider(_ deadline: UInt64) {
+            earliest = earliest.map { min($0, deadline) } ?? deadline
+        }
+        if let pillAt = pillMachine.nextTickMs() { consider(pillAt) }
         if let toastAt = toastRules.nextDeadlineMs(
             now: now, pointerOver: model.isPointerOverToast, buttonHeld: buttonHeld
         ) {
-            deadlines.append(toastAt)
+            consider(toastAt)
         }
-        if let cardAt = cardRefreshAt { deadlines.append(cardAt) }
+        if let cardAt = cardRefreshAt { consider(cardAt) }
         if let switchUntil = displaySwitchUntil {
             if now < switchUntil {
-                deadlines.append(now + Self.displayPollMs)
+                consider(now + Self.displayPollMs)
             } else {
                 displaySwitchUntil = nil
             }
         }
         if isAppStream, !hasShownAppWindow, state.isRunning {
-            deadlines.append(now + Self.displayPollMs)
+            consider(now + Self.displayPollMs)
         }
         if model.openPopover == .microphone,
            (model.mic == .active || model.mic == .starting),
            state.isRunning {
-            deadlines.append(now + Self.micMeterPollMs)
+            consider(now + Self.micMeterPollMs)
         }
-        guard let earliest = deadlines.min() else { return }
+        if earliest == scheduledDeadlineMs { return }
+        scheduledDeadlineMs = earliest
+        guard let earliest else {
+            clock?.schedule(deadline: .distantFuture)
+            return
+        }
         let delayMs = earliest > now ? Int(min(earliest - now, UInt64(Int.max))) : 0
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + .milliseconds(delayMs), leeway: .milliseconds(5))
-        timer.setEventHandler { [weak self] in
-            MainActor.assumeIsolated { self?.tick() }
+        if let timer = clock {
+            timer.schedule(deadline: .now() + .milliseconds(delayMs), leeway: .milliseconds(5))
+        } else {
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + .milliseconds(delayMs), leeway: .milliseconds(5))
+            timer.setEventHandler { [weak self] in
+                MainActor.assumeIsolated { self?.tick() }
+            }
+            clock = timer
+            timer.resume()
         }
-        clock = timer
-        timer.resume()
     }
 
     /// Fires due one-shot UI deadlines (pill, toast, card, in-flight display switch, or initial
     /// app-window appearance) and schedules the next deadline, or goes idle at 0 Hz.
     private func tick() {
+        scheduledDeadlineMs = nil
         let now = Monotonic.nowMs()
         pillMachine.tick(nowMs: now)
         updateSystemKeys()
@@ -2097,6 +2122,7 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         updateSystemKeys()
         clock?.cancel()
         clock = nil
+        scheduledDeadlineMs = nil
         removeAppTab()
         bridge?.window = nil
         micBridge?.window = nil

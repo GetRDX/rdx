@@ -20,6 +20,16 @@ pub const MAX_PNG: usize = 16 * 1024 * 1024;
 const MAX_PIPE: usize = MAX_PNG.div_ceil(3) * 4 + MAX_TEXT * 6 + 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
+const POLLIN: i16 = 0x0001;
+const POLLOUT: i16 = 0x0004;
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    _revents: i16,
+}
+
 extern "C" {
     fn rdx_clipboard_now_ns() -> u64;
     fn rdx_clipboard_change_count() -> i64;
@@ -33,6 +43,7 @@ extern "C" {
         output_length: *mut usize,
     ) -> i32;
     fn fcntl(fd: i32, command: i32, ...) -> i32;
+    fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
 }
 
 /// A mark of the general pasteboard that changes whenever anything is written to it. It
@@ -285,6 +296,7 @@ fn supervise(
     let mut offset = 0;
     let mut response = Vec::new();
     let mut input = Some(input);
+    let mut buffer = [0u8; 65536];
     loop {
         if cancel.load(Ordering::Acquire) {
             return if write {
@@ -301,34 +313,79 @@ fn supervise(
             };
         }
         if let Some(pipe) = input.as_mut() {
-            match pipe.write(&request[offset..]) {
-                Ok(0) => return interrupted(),
-                Ok(count) => offset += count,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
-                Err(_) => return interrupted(),
+            while offset < request.len() {
+                if cancel.load(Ordering::Acquire) || deadline.expired() {
+                    break;
+                }
+                match pipe.write(&request[offset..]) {
+                    Ok(0) => return interrupted(),
+                    Ok(count) => offset += count,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => return interrupted(),
+                }
             }
             if offset == request.len() {
                 input.take();
             }
         }
-        let mut buffer = [0; 65536];
-        match output.read(&mut buffer) {
-            Ok(0) => {
-                return match serde_json::from_slice::<Outcome>(&response) {
-                    Ok(Outcome::Text { text }) if text.len() > MAX_TEXT => interrupted(),
-                    Ok(Outcome::Png { png }) if png.len() > MAX_PNG => interrupted(),
-                    Ok(outcome) => outcome,
-                    Err(_) => interrupted(),
-                };
+        loop {
+            if cancel.load(Ordering::Acquire) || deadline.expired() {
+                break;
             }
-            Ok(count) if response.len() + count <= MAX_PIPE => {
-                response.extend_from_slice(&buffer[..count])
+            match output.read(&mut buffer) {
+                Ok(0) => {
+                    return match serde_json::from_slice::<Outcome>(&response) {
+                        Ok(Outcome::Text { text }) if text.len() > MAX_TEXT => interrupted(),
+                        Ok(Outcome::Png { png }) if png.len() > MAX_PNG => interrupted(),
+                        Ok(outcome) => outcome,
+                        Err(_) => interrupted(),
+                    };
+                }
+                Ok(count) if response.len() + count <= MAX_PIPE => {
+                    response.extend_from_slice(&buffer[..count]);
+                }
+                Ok(_) => return interrupted(),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => return interrupted(),
             }
-            Ok(_) => return interrupted(),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
-            Err(_) => return interrupted(),
         }
-        thread::sleep(POLL_INTERVAL);
+        if cancel.load(Ordering::Acquire) {
+            return if write {
+                Outcome::Unknown {}
+            } else {
+                Outcome::Cancelled {}
+            };
+        }
+        let remaining_ns = deadline.0.saturating_sub(Deadline::now_ns());
+        if remaining_ns == 0 {
+            return if write {
+                Outcome::Unknown {}
+            } else {
+                Outcome::Expired {}
+            };
+        }
+        let timeout_ms = remaining_ns
+            .div_ceil(1_000_000)
+            .min(POLL_INTERVAL.as_millis() as u64) as i32;
+        let mut fds = [
+            PollFd {
+                fd: output.as_raw_fd(),
+                events: POLLIN,
+                _revents: 0,
+            },
+            PollFd {
+                fd: input.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: POLLOUT,
+                _revents: 0,
+            },
+        ];
+        let nfds = if input.is_some() { 2 } else { 1 };
+        let ready = unsafe { poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+        if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return interrupted();
+        }
     }
 }
 
@@ -372,39 +429,8 @@ fn execute(request: Request) -> Outcome {
     }
 }
 
-/// One native operation: 0 reads text, 1 writes it, 2 writes and reads back a unique
-/// pasteboard, 3 asks for access, 4 reads a picture and 5 writes one.
-fn native(operation: i32, deadline: Deadline, input: &[u8]) -> Outcome {
-    let input_limit = if operation == 5 { MAX_PNG } else { MAX_TEXT };
-    if input.len() > input_limit {
-        return Outcome::TooLarge {};
-    }
-    // Only a picture's read needs room for a picture.
-    let mut output = vec![0; if operation == 4 { MAX_PNG } else { MAX_TEXT }];
-    let mut length = 0;
-    // All buffers remain live, and native code returns at most the supplied output capacity.
-    let status = unsafe {
-        rdx_clipboard_operation(
-            operation,
-            deadline.0,
-            input.as_ptr(),
-            input.len(),
-            output.as_mut_ptr(),
-            output.len(),
-            &mut length,
-        )
-    };
+fn native_status(status: i32) -> Outcome {
     match status {
-        0 if length <= output.len() => {
-            output.truncate(length);
-            match operation {
-                2 if output == input => Outcome::Verified { bytes: length },
-                2 => Outcome::Failed {},
-                4 => Outcome::Png { png: output },
-                _ => String::from_utf8(output)
-                    .map_or(Outcome::Failed {}, |text| Outcome::Text { text }),
-            }
-        }
         1 => Outcome::Written {},
         2 => Outcome::NoText {},
         3 => Outcome::Denied {},
@@ -414,6 +440,71 @@ fn native(operation: i32, deadline: Deadline, input: &[u8]) -> Outcome {
         7 => Outcome::Unknown {},
         9 => Outcome::AccessAllowed {},
         _ => Outcome::Failed {},
+    }
+}
+
+/// One native operation: 0 reads text, 1 writes it, 2 writes and reads back a unique
+/// pasteboard, 3 asks for access, 4 reads a picture and 5 writes one.
+fn native(operation: i32, deadline: Deadline, input: &[u8]) -> Outcome {
+    let input_limit = if operation == 5 { MAX_PNG } else { MAX_TEXT };
+    if input.len() > input_limit {
+        return Outcome::TooLarge {};
+    }
+    let mut length = 0;
+    let capacity = match operation {
+        0 | 2 => MAX_TEXT,
+        4 => {
+            let mut probe = [0u8; 1];
+            let status = unsafe {
+                rdx_clipboard_operation(
+                    operation,
+                    deadline.0,
+                    input.as_ptr(),
+                    input.len(),
+                    probe.as_mut_ptr(),
+                    0,
+                    &mut length,
+                )
+            };
+            if status != 9 {
+                return native_status(status);
+            }
+            MAX_PNG
+        }
+        _ => 0,
+    };
+    let mut dummy = [0u8; 1];
+    let mut output = Vec::with_capacity(capacity);
+    let output_ptr = if capacity == 0 {
+        dummy.as_mut_ptr()
+    } else {
+        output.as_mut_ptr()
+    };
+    let status = unsafe {
+        rdx_clipboard_operation(
+            operation,
+            deadline.0,
+            input.as_ptr(),
+            input.len(),
+            output_ptr,
+            capacity,
+            &mut length,
+        )
+    };
+    match status {
+        0 if length <= capacity => {
+            unsafe {
+                output.set_len(length);
+            }
+            match operation {
+                2 if output == input => Outcome::Verified { bytes: length },
+                2 => Outcome::Failed {},
+                4 => Outcome::Png { png: output },
+                _ => String::from_utf8(output)
+                    .map_or(Outcome::Failed {}, |text| Outcome::Text { text }),
+            }
+        }
+        other => native_status(other),
     }
 }
 

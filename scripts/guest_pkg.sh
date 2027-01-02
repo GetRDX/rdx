@@ -33,9 +33,18 @@ if command -v rustup >/dev/null && ! rustup target list --installed 2>/dev/null 
   exit 1
 fi
 
-cargo build --locked --manifest-path "$ROOT/Cargo.toml" -p rdx-guest-page --target wasm32-unknown-unknown --release
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+CARGO_PROFILE_RELEASE_LTO=true \
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+CARGO_PROFILE_RELEASE_STRIP=symbols \
+  cargo build --locked --manifest-path "$ROOT/Cargo.toml" -p rdx-guest-page --target wasm32-unknown-unknown --release
 TARGET_DIR=$(cargo metadata --format-version 1 --no-deps --manifest-path "$ROOT/Cargo.toml" |
   python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 
 wasm-bindgen "$TARGET_DIR/wasm32-unknown-unknown/release/rdx_guest_page.wasm" \
   --target web --out-dir "$OUT" --out-name rdx_guest_page --no-typescript
+
+if command -v wasm-opt >/dev/null; then
+  wasm-opt -Oz "$OUT/rdx_guest_page_bg.wasm" -o "$OUT/rdx_guest_page_bg.wasm.opt"
+  mv "$OUT/rdx_guest_page_bg.wasm.opt" "$OUT/rdx_guest_page_bg.wasm"
+fi

@@ -112,7 +112,7 @@ fn an_answer_says_changed_exactly_where_the_page_draws_something_else() {
         })
     };
     let hevc = || Told::Codecs(Ok(Answer::DecodableCodecs { decodable: 0b010 }));
-    let mut editor = ViewerSettingsEditor::new(Faults::default());
+    let mut editor = ViewerSettingsEditor::new(Faults::default(), None);
 
     assert!(
         !editor.answered(Told::Folder(true)),

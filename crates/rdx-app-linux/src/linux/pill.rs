@@ -152,20 +152,25 @@ impl Pill {
 
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         bar.add_css_class("rdx-pill");
-        let revealer = gtk::Revealer::new();
-        revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
-        revealer.set_child(Some(&bar));
+        bar.set_halign(gtk::Align::Center);
         let hint = gtk::Label::new(None);
         hint.add_css_class("rdx-hint");
+        hint.set_halign(gtk::Align::Center);
         hint.set_can_target(false);
         hint.set_visible(false);
+        let tray = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        tray.set_halign(gtk::Align::Center);
+        tray.append(&bar);
+        tray.append(&hint);
+        let revealer = gtk::Revealer::new();
+        revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
+        revealer.set_child(Some(&tray));
         let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
         root.set_halign(gtk::Align::Center);
         root.set_valign(gtk::Align::Start);
         root.set_margin_top(6);
         root.append(&mic_indicator);
         root.append(&revealer);
-        root.append(&hint);
         let pill = Rc::new(Pill {
             root,
             mic_indicator,
@@ -208,6 +213,28 @@ impl Pill {
         self.sync_mic_indicator();
     }
 
+    pub fn focus_first(&self) -> bool {
+        self.buttons
+            .borrow()
+            .first()
+            .is_some_and(|(_, button)| button.grab_focus())
+    }
+
+    pub fn update_mic_meter(&self, percent: u32) {
+        let open = self.open.borrow();
+        let Some(open) = open.as_ref() else {
+            return;
+        };
+        if open.kind != Popover::Microphone {
+            return;
+        }
+        for widget in &open.rows {
+            if let RowWidget::Meter { bar, .. } = widget {
+                bar.set_value(f64::from(percent));
+            }
+        }
+    }
+
     fn sync_mic_indicator(&self) {
         let show = show_persistent_mic_indicator(self.mic_active.get(), self.is_shown());
         self.mic_indicator.set_visible(show);
@@ -219,6 +246,9 @@ impl Pill {
 
     /// Whether the bar is under this point of the overlay, with a margin around it.
     pub fn contains(&self, overlay: &impl IsA<gtk::Widget>, x: f64, y: f64) -> bool {
+        if !self.is_shown() {
+            return false;
+        }
         let Some(bounds) = self.root.compute_bounds(overlay) else {
             return false;
         };

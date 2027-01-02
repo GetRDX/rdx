@@ -70,9 +70,9 @@ pub fn modifier(modifier: LatchedModifier) -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
-const KEYBOARD: KeyboardKind = KeyboardKind::Apple;
+pub(crate) const KEYBOARD: KeyboardKind = KeyboardKind::Apple;
 #[cfg(not(target_os = "macos"))]
-const KEYBOARD: KeyboardKind = KeyboardKind::Windows;
+pub(crate) const KEYBOARD: KeyboardKind = KeyboardKind::Windows;
 
 /// The core words a command for a screen reader with its switch state ("Local pointer,
 /// off"); a row shows the state by its box instead, and the words without it.

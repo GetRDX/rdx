@@ -47,17 +47,20 @@ mod ui;
 mod web_password;
 
 use crate::launcher_owner::LauncherOwner;
-use app::{init, update, Msg};
+use app::{init, update, Effect, Msg};
 use effects::{panic_text, Workers};
 use launch_update::LaunchUpdate;
 use ratatui::{
     backend::CrosstermBackend,
-    crossterm::event::{self, Event},
+    crossterm::event::{self, Event, MouseEvent, MouseEventKind},
     layout::Size,
     Terminal,
 };
-use state::State;
+use state::{AccessShows, Foreground, Overlay, Session, State, Tab};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io::{self, IsTerminal, Stdout};
+use std::mem::{discriminant, Discriminant};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -124,6 +127,100 @@ fn event_loop(
     outcome
 }
 
+#[derive(PartialEq, Eq)]
+struct TickView {
+    quit_armed: bool,
+    notice: Option<(Instant, model::Tone, u64)>,
+    overlay: Option<Discriminant<Overlay>>,
+    session: Discriminant<Session>,
+    foreground: Foreground,
+    should_quit: bool,
+    log_len: usize,
+    devices_loading: bool,
+    tracking_loading: bool,
+    access_loading: bool,
+    snippet_loading: bool,
+    running: bool,
+    has_progress: bool,
+    is_shutting_down: bool,
+}
+
+impl TickView {
+    fn capture(state: &State) -> Self {
+        let notice = state.notice.as_ref().map(|notice| {
+            let mut hasher = DefaultHasher::new();
+            notice.text.hash(&mut hasher);
+            (notice.expires, notice.tone, hasher.finish())
+        });
+        Self {
+            quit_armed: state.is_quit_armed(),
+            notice,
+            overlay: state.overlay.as_ref().map(discriminant),
+            session: discriminant(&state.session),
+            foreground: state.foreground,
+            should_quit: state.should_quit,
+            log_len: state.log.len(),
+            devices_loading: state.devices.load.is_in_flight,
+            tracking_loading: state.tracking.load.is_in_flight,
+            access_loading: state.access.load.is_in_flight,
+            snippet_loading: state.access.snippet_load.is_in_flight,
+            running: state.running.is_some(),
+            has_progress: progress::shown(state).is_some(),
+            is_shutting_down: state.is_shutting_down(),
+        }
+    }
+}
+
+fn has_live_animation(state: &State) -> bool {
+    state.running.is_some()
+        || progress::shown(state).is_some()
+        || (state.tab == Tab::Devices
+            && (state.devices.load.is_in_flight
+                || !state.devices.load.is_loaded
+                || !state.has_lan_report))
+        || matches!(
+            &state.overlay,
+            Some(Overlay::Code | Overlay::HostCode { .. })
+        )
+        || (matches!(state.overlay, Some(Overlay::Track(_))) && state.tracking.load.is_in_flight)
+        || matches!(
+            state.overlay,
+            Some(Overlay::Access(card))
+                if match card.shows {
+                    AccessShows::Devices => state.access.load.is_in_flight,
+                    AccessShows::Snippet | AccessShows::Waiting => {
+                        state.access.snippet_load.is_in_flight
+                    }
+                }
+        )
+}
+
+fn is_mouse_moved(message: &Msg) -> bool {
+    matches!(
+        message,
+        Msg::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            ..
+        })
+    )
+}
+
+fn process_message(state: &mut State, message: Msg) -> (Vec<Effect>, bool) {
+    if is_mouse_moved(&message) {
+        if state.devices.wheel.is_none() {
+            return (Vec::new(), false);
+        }
+        return (update(state, message), false);
+    }
+    if matches!(message, Msg::Tick(_)) {
+        let before = TickView::capture(state);
+        let effects = update(state, message);
+        let dirty = has_live_animation(state) || before != TickView::capture(state);
+        return (effects, dirty);
+    }
+    (update(state, message), true)
+}
+
 fn drive(
     screen: &mut Screen,
     inbox: &Receiver<Msg>,
@@ -136,21 +233,31 @@ fn drive(
     state.theme = theme;
     workers.run(effects);
     let mut next_tick = Instant::now() + TICK;
+    let mut needs_draw = true;
     loop {
-        match draw(screen, &state) {
-            // Only now has the person seen what the state holds.
-            Ok(drawn) => host_code::after_draw(&mut state, drawn),
-            Err(error) => draw_failed(&mut state, workers, error)?,
+        if needs_draw {
+            match draw(screen, &state) {
+                // Only now has the person seen what the state holds.
+                Ok(drawn) => host_code::after_draw(&mut state, drawn),
+                Err(error) => draw_failed(&mut state, workers, error)?,
+            }
+            needs_draw = false;
         }
         let wait = next_tick.saturating_duration_since(Instant::now());
         let Some(first) = next_message(inbox, wait, &mut next_tick) else {
             return Ok(state.exit_error.take());
         };
         for message in std::iter::once(first).chain(inbox.try_iter()) {
-            workers.run(update(&mut state, message));
+            let (effects, dirty) = process_message(&mut state, message);
+            workers.run(effects);
+            needs_draw |= dirty;
         }
+        let was_shutting_down = state.is_shutting_down();
         if should_stop(&mut state, launcher, workers)? {
             return Ok(state.exit_error.take());
+        }
+        if !was_shutting_down && state.is_shutting_down() {
+            needs_draw = true;
         }
     }
 }
@@ -355,5 +462,68 @@ mod tests {
         state.should_quit = true;
         assert!(finish(&mut state, false).is_err());
         assert!(finish(&mut state, true).unwrap());
+    }
+
+    #[test]
+    fn idle_tick_skips_redraw_and_active_animation_or_expiry_redraws() {
+        use crate::tui::model::Tone;
+        use crate::tui::state::{Reload, RunningCommand};
+        let mut state = state();
+        state.devices.load.is_loaded = true;
+        state.devices.load.is_in_flight = false;
+        state.has_lan_report = true;
+        let t0 = state.now;
+        state.next_refresh = t0 + Duration::from_secs(60);
+        state.next_host_poll = t0 + Duration::from_secs(60);
+        state.next_lan_retry = t0 + Duration::from_secs(60);
+
+        let (_, dirty) = process_message(&mut state, Msg::Tick(t0 + Duration::from_millis(100)));
+        assert!(!dirty);
+
+        state.running = Some(RunningCommand {
+            label: "check".into(),
+            reload: Reload::Nothing,
+        });
+        let (_, dirty) = process_message(&mut state, Msg::Tick(t0 + Duration::from_millis(200)));
+        assert!(dirty);
+        state.running = None;
+
+        state.notify("hello", Tone::Good);
+        let expires = state.notice.as_ref().unwrap().expires;
+        let (_, dirty) = process_message(&mut state, Msg::Tick(t0 + Duration::from_millis(300)));
+        assert!(!dirty);
+        let (_, dirty) = process_message(&mut state, Msg::Tick(expires));
+        assert!(dirty);
+        assert!(state.notice.is_none());
+    }
+
+    #[test]
+    fn mouse_moved_is_ignored_without_wheel_and_clears_wheel_without_redraw() {
+        use ratatui::crossterm::event::KeyModifiers;
+        let mut state = state();
+        let moved = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        let (effects, dirty) = process_message(&mut state, Msg::Mouse(moved));
+        assert!(effects.is_empty());
+        assert!(!dirty);
+
+        let scroll = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        let (_, dirty) = process_message(&mut state, Msg::Mouse(scroll));
+        assert!(dirty);
+        assert!(state.devices.wheel.is_some());
+
+        let (_, dirty) = process_message(&mut state, Msg::Mouse(moved));
+        assert!(!dirty);
+        assert!(state.devices.wheel.is_none());
     }
 }

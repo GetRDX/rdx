@@ -541,6 +541,7 @@ pub struct Session {
     direct_outbound: mpsc::Sender<Outbound>,
     control_outbound: mpsc::Sender<Outbound>,
     clipboard_outbound: mpsc::Sender<Outbound>,
+    clipboard_written: Option<Wake>,
     still_outbound: mpsc::Sender<Outbound>,
     /// What is called each time a still signal was written ([`Session::wake_on_still_written`]).
     still_written: Option<Wake>,
@@ -1314,6 +1315,7 @@ impl Session {
             direct_outbound,
             control_outbound,
             clipboard_outbound,
+            clipboard_written: None,
             still_outbound,
             still_written: None,
             inbound,
@@ -1616,7 +1618,21 @@ impl Session {
         message: ClipboardMessage,
     ) -> Result<Option<SendReceipt>, Error> {
         let signal = Signal::Clipboard { message };
-        self.enqueue_beside(signal, &self.clipboard_receipts, &self.clipboard_outbound)
+        self.check_open()?;
+        if self.has_said_stopped {
+            return Err(Error::InvalidProtocol);
+        }
+        self.validate_outbound(&signal)?;
+        let Ok(permit) = self.clipboard_receipts.clone().try_acquire_owned() else {
+            return Ok(None);
+        };
+        let written = self.clipboard_written.clone();
+        self.queue(signal, permit, &self.clipboard_outbound, written)
+            .map(Some)
+    }
+
+    pub fn wake_on_clipboard_written(&mut self, wake: Wake) {
+        self.clipboard_written = Some(wake);
     }
 
     /// One message of a still (`crate::still`) as a still signal, on a lane of its own of one
@@ -3867,6 +3883,40 @@ mod tests {
         ));
         assert_eq!(second.complete().await, Ok(()));
         session.close().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clipboard_lane_wakes_sender_once_written() {
+        let (mut host, mut peer) = end_of(Transport::Direct, Role::Host, &[FEATURE_CLIPBOARD]);
+        let woken = Arc::new(tokio::sync::Notify::new());
+        let wakes = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (wake, count) = (woken.clone(), wakes.clone());
+        host.wake_on_clipboard_written(Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            wake.notify_one();
+        }));
+        for chunk in 0..3u8 {
+            let mut receipt = host
+                .enqueue_clipboard(clipboard_chunk(vec![chunk; 64]))
+                .unwrap()
+                .unwrap();
+            assert!(host
+                .enqueue_clipboard(clipboard_chunk(vec![chunk; 64]))
+                .unwrap()
+                .is_none());
+            let waited = timeout(Duration::from_secs(5), woken.notified()).await;
+            assert!(waited.is_ok());
+            assert_eq!(receipt.try_complete(), Ok(Some(())));
+            assert!(matches!(
+                read_envelope(&mut peer).await.signal,
+                Signal::Clipboard { .. }
+            ));
+        }
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::Acquire), 3);
+        let answer = host.enqueue_direct(&rdxi(DM_ANSWER, 56)).unwrap().unwrap();
+        answer.complete().await.unwrap();
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::Acquire), 3);
+        host.close().await.unwrap();
     }
 
     #[tokio::test]

@@ -17,9 +17,20 @@ const COPY_DIAGNOSTICS_LABEL = "Copy diagnostics";
 const COPY_DIAGNOSTICS_COPIED = "Copied";
 const COPY_DIAGNOSTICS_FAILED = "Copy failed";
 const COPY_FEEDBACK_MS = 2000;
+const POINTER_LOCK_TITLE_OFF = "Pointer lock, off — lock cursor on right/middle drag for relative mouse input";
+const POINTER_LOCK_TITLE_ON = "Pointer lock, on — right/middle drag locks cursor for relative mouse input (Esc to release)";
+const MIC_SETTINGS_LABEL = "Microphone settings";
 
 const ICONS = {
   statistics: ["M2.5 11.5A5.5 5.5 0 0 1 13.5 11.5", "M8 11.5L10.6 7.2"],
+  quality: [
+    "M2.5 5H4.5",
+    "M4.5 5A1.5 1.5 0 1 0 7.5 5A1.5 1.5 0 1 0 4.5 5",
+    "M7.5 5H13.5",
+    "M2.5 11H8.5",
+    "M8.5 11A1.5 1.5 0 1 0 11.5 11A1.5 1.5 0 1 0 8.5 11",
+    "M11.5 11H13.5",
+  ],
   enterFullscreen: ["M2.5 6V2.5H6", "M10 2.5H13.5V6", "M13.5 10V13.5H10", "M6 13.5H2.5V10"],
   exitFullscreen: ["M6 2.5V6H2.5", "M10 2.5V6H13.5", "M13.5 10H10V13.5", "M2.5 10H6V13.5"],
   disconnect: ["M3.5 3.5L12.5 12.5", "M12.5 3.5L3.5 12.5"],
@@ -79,13 +90,14 @@ function figure(value, digits, unit = "") {
 /// `onDisconnect()` runs when the person presses Disconnect; `getStats(now)` gives the figures
 /// of the session now, or null before there is one; `onCopyDiagnostics()` returns the
 /// privacy-safe diagnostics text snapshot to copy.
-export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundToggle, onCopyDiagnostics = null }) {
+export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundToggle, onCopyDiagnostics = null, onStatsOpenChange = null }) {
   let quality = null;
   let qualityWords = null;
   let supportsSharp = false;
   let micTools = null;
   let micState = null;
   let micHasInputKeys = false;
+  let lastMicIcon = "micOff";
   const root = make("div", "chrome");
   const anchor = button("anchor", "Show toolbar", "chevron");
   const micAnchorDot = make("span", "mic-anchor-dot");
@@ -100,6 +112,7 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
   const popover = make("div", "stats");
   const card = make("div", "card");
   card.setAttribute("role", "dialog");
+  card.setAttribute("aria-modal", "true");
   // What Escape runs on the current card: its `isCancel` action, if it has one.
   let cancelAction = null;
   // Each card shown has its own number, so that a card shown over another is not hidden for the one it
@@ -116,7 +129,7 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
 
   const statistics = button("", "Statistics", "statistics");
   statistics.setAttribute("aria-expanded", "false");
-  const qualityButton = button("", "", "statistics");
+  const qualityButton = button("", "", "quality");
   qualityButton.hidden = true;
   const soundToggle = button("", "Mute sound", "sound");
   soundToggle.setAttribute("aria-pressed", "false");
@@ -125,11 +138,12 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
   const micToggle = button("mic-toggle", "Microphone", "micOff");
   micToggle.setAttribute("aria-pressed", "false");
   micToggle.hidden = true;
-  const micMenuButton = button("mic-menu", "Microphone", "micMenu");
+  const micMenuButton = button("mic-menu", MIC_SETTINGS_LABEL, "micMenu");
   micMenuButton.setAttribute("aria-haspopup", "true");
   micMenuButton.setAttribute("aria-expanded", "false");
   micMenuButton.hidden = true;
   const pointerLockButton = button("", "Pointer lock, off", "pointerLock");
+  pointerLockButton.setAttribute("title", POINTER_LOCK_TITLE_OFF);
   pointerLockButton.setAttribute("aria-pressed", "false");
   pointerLockButton.hidden = true;
   let isPointerLockOn = false;
@@ -287,6 +301,8 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
   let micOpen = false;
   let isPttHeld = false;
 
+  let qualityControls = null;
+
   function controlRow(label, input, value = null) {
     const row = make(input.tagName === "DIV" ? "div" : "label", "quality-row");
     const name = make("span");
@@ -296,93 +312,232 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
     if (value) control.append(value);
     row.append(name, control);
     qualityRows.append(row);
-    return input;
+    return { row, name, input };
   }
 
-  function option(select, value, text) {
-    const item = document.createElement("option");
-    item.value = String(value);
-    item.textContent = text;
-    select.append(item);
+  function syncOptions(select, items) {
+    const existing = select.children;
+    let same = existing.length === items.length;
+    if (same) {
+      for (let i = 0; i < items.length; i += 1) {
+        if (existing[i].value !== String(items[i][0]) || existing[i].textContent !== items[i][1]) {
+          same = false;
+          break;
+        }
+      }
+    }
+    if (same) return;
+    if (existing.length > items.length) {
+      if (typeof existing[existing.length - 1].remove === "function") {
+        while (existing.length > items.length) {
+          existing[existing.length - 1].remove();
+        }
+      } else {
+        select.replaceChildren(...existing.slice(0, items.length));
+      }
+    }
+    for (let i = 0; i < items.length; i += 1) {
+      const valueStr = String(items[i][0]);
+      const text = items[i][1];
+      let item = select.children[i];
+      if (!item) {
+        item = document.createElement("option");
+        select.append(item);
+      }
+      if (item.value !== valueStr) item.value = valueStr;
+      if (item.textContent !== text) item.textContent = text;
+    }
+  }
+
+  function priorityLabels() {
+    return [
+      qualityWords.performance,
+      qualityWords.leaningPerformance,
+      qualityWords.balanced,
+      qualityWords.leaningQuality,
+      qualityWords.qualityPriority,
+    ];
   }
 
   function changeQuality(changes) {
     if (quality.change(changes)) qualityNotice.textContent = qualityWords.applying;
   }
 
-  function renderQuality() {
-    if (!quality) return;
-    const available = quality.available();
-    const settings = quality.requested();
-    const current = quality.effective();
-    qualityTitle.textContent = qualityWords.quality;
-    qualityNotice.textContent = available
-      ? (quality.pending() ? qualityWords.applying : "")
-      : qualityWords.hostUnsupported;
-    qualityRows.replaceChildren();
+  function ensureQualityControls() {
+    if (qualityControls) return qualityControls;
     const mode = document.createElement("select");
-    option(mode, false, qualityWords.auto);
-    option(mode, true, qualityWords.manual);
-    mode.value = String(settings.manual);
-    mode.disabled = !available;
-    controlRow(qualityWords.mode, mode).addEventListener("change", () => changeQuality({ manual: mode.value === "true" }));
+    const modeRow = controlRow("", mode);
+    mode.addEventListener("change", () => changeQuality({ manual: mode.value === "true" }));
 
     const presets = make("div", "quality-presets");
-    const nativeSize = current ? ` ${current.native_width}×${current.native_height}` : "";
-    for (const [value, text] of [["Native", qualityWords.native + nativeSize], ["SharpText", qualityWords.sharpText], ["SmoothMotion", qualityWords.smoothMotion], ["LowBandwidth", qualityWords.lowBandwidth]]) {
+    const presetButtons = [];
+    for (const presetValue of ["Native", "SharpText", "SmoothMotion", "LowBandwidth"]) {
       const item = make("button", "quality-preset");
       item.type = "button";
-      item.textContent = text;
-      item.disabled = !available;
       item.addEventListener("click", () => {
-        quality.applyPreset(value);
-        renderQuality();
+        quality.applyPreset(presetValue);
+        renderQuality({ forceValues: true });
       });
       presets.append(item);
+      presetButtons.push([presetValue, item]);
     }
-    controlRow(qualityWords.presets, presets);
+    const presetsRow = controlRow("", presets);
 
     const priority = document.createElement("input");
     const priorityValue = make("output", "quality-value");
-    priority.type = "range"; priority.min = "0"; priority.max = "4"; priority.step = "1"; priority.value = settings.priority; priority.disabled = !available;
-    const priorities = [qualityWords.performance, qualityWords.leaningPerformance, qualityWords.balanced, qualityWords.leaningQuality, qualityWords.qualityPriority];
-    priorityValue.textContent = priorities[settings.priority];
-    controlRow(qualityWords.priority, priority, priorityValue).addEventListener("input", () => {
-      priorityValue.textContent = priorities[Number(priority.value)];
+    priority.type = "range";
+    priority.min = "0";
+    priority.max = "4";
+    priority.step = "1";
+    const priorityRow = controlRow("", priority, priorityValue);
+    priority.addEventListener("input", () => {
+      priorityValue.textContent = priorityLabels()[Number(priority.value)];
       changeQuality({ priority: Number(priority.value) });
     });
 
     const scale = document.createElement("input");
     const scaleValue = make("output", "quality-value");
-    scale.type = "range"; scale.min = "100"; scale.max = "1000"; scale.step = "50"; scale.value = settings.scale_permille; scale.disabled = !available;
-    scaleValue.textContent = `${settings.scale_permille / 10} %`;
-    controlRow(qualityWords.resolution, scale, scaleValue).addEventListener("input", () => {
+    scale.type = "range";
+    scale.min = "100";
+    scale.max = "1000";
+    scale.step = "50";
+    const scaleRow = controlRow("", scale, scaleValue);
+    scale.addEventListener("input", () => {
       scaleValue.textContent = `${Number(scale.value) / 10} %`;
       changeQuality({ scale_permille: Number(scale.value) });
     });
 
     const fps = document.createElement("select");
-    for (const value of [0, 15, 30, 60, 120]) option(fps, value, value === 0 ? qualityWords.noLimit : `${value} fps`);
-    fps.value = String(settings.max_fps); fps.disabled = !available;
-    controlRow(qualityWords.frameRate, fps).addEventListener("change", () => changeQuality({ max_fps: Number(fps.value) }));
+    const fpsRow = controlRow("", fps);
+    fps.addEventListener("change", () => changeQuality({ max_fps: Number(fps.value) }));
+
     const bitrate = document.createElement("select");
-    for (const value of [0, 1000, 2000, 4000, 8000, 16000]) option(bitrate, value, value === 0 ? qualityWords.noLimit : `${value / 1000} Mbps`);
-    bitrate.value = String(settings.max_bitrate_kbps); bitrate.disabled = !available || current?.bitrate_kbps === 0;
-    controlRow(qualityWords.bitrate, bitrate).addEventListener("change", () => changeQuality({ max_bitrate_kbps: Number(bitrate.value) }));
-    const audio = document.createElement("input"); audio.type = "checkbox"; audio.checked = settings.reduce_audio; audio.disabled = !available || current?.audio === 0;
-    controlRow(qualityWords.reduceSound, audio).addEventListener("change", () => changeQuality({ reduce_audio: audio.checked }));
+    const bitrateRow = controlRow("", bitrate);
+    bitrate.addEventListener("change", () => changeQuality({ max_bitrate_kbps: Number(bitrate.value) }));
+
+    const audio = document.createElement("input");
+    audio.type = "checkbox";
+    const audioRow = controlRow("", audio);
+    audio.addEventListener("change", () => changeQuality({ reduce_audio: audio.checked }));
+
     const filter = document.createElement("select");
-    option(filter, "auto", qualityWords.filterAuto);
-    option(filter, "bilinear", qualityWords.filterBilinear);
-    if (supportsSharp) option(filter, "sharp", qualityWords.filterSharp);
-    filter.value = quality.filter();
-    controlRow(qualityWords.filter, filter).addEventListener("change", () => quality.setFilter(filter.value));
+    const filterRow = controlRow("", filter);
+    filter.addEventListener("change", () => quality.setFilter(filter.value));
+
+    const effective = make("p", "quality-effective");
+    effective.hidden = true;
+    qualityRows.append(effective);
+
+    qualityControls = {
+      modeRow,
+      mode,
+      presetsRow,
+      presetButtons,
+      priorityRow,
+      priority,
+      priorityValue,
+      scaleRow,
+      scale,
+      scaleValue,
+      fpsRow,
+      fps,
+      bitrateRow,
+      bitrate,
+      audioRow,
+      audio,
+      filterRow,
+      filter,
+      effective,
+    };
+    return qualityControls;
+  }
+
+  function renderQuality({ forceValues = false } = {}) {
+    if (!quality) return;
+    const controls = ensureQualityControls();
+    const available = quality.available();
+    const settings = quality.requested();
+    const current = quality.effective();
+    const isActive = (el) => !forceValues && document.activeElement === el;
+
+    qualityTitle.textContent = qualityWords.quality;
+    qualityNotice.textContent = available
+      ? (quality.pending() ? qualityWords.applying : "")
+      : qualityWords.hostUnsupported;
+
+    controls.modeRow.name.textContent = qualityWords.mode;
+    syncOptions(controls.mode, [
+      [false, qualityWords.auto],
+      [true, qualityWords.manual],
+    ]);
+    if (!isActive(controls.mode)) controls.mode.value = String(settings.manual);
+    controls.mode.disabled = !available;
+
+    controls.presetsRow.name.textContent = qualityWords.presets;
+    const nativeSize = current ? ` ${current.native_width}×${current.native_height}` : "";
+    const presetLabels = {
+      Native: qualityWords.native + nativeSize,
+      SharpText: qualityWords.sharpText,
+      SmoothMotion: qualityWords.smoothMotion,
+      LowBandwidth: qualityWords.lowBandwidth,
+    };
+    for (const [presetValue, item] of controls.presetButtons) {
+      item.textContent = presetLabels[presetValue];
+      item.disabled = !available;
+    }
+
+    const priorities = priorityLabels();
+    controls.priorityRow.name.textContent = qualityWords.priority;
+    if (!isActive(controls.priority)) {
+      controls.priority.value = String(settings.priority);
+      controls.priorityValue.textContent = priorities[settings.priority];
+    }
+    controls.priority.disabled = !available;
+
+    controls.scaleRow.name.textContent = qualityWords.resolution;
+    if (!isActive(controls.scale)) {
+      controls.scale.value = String(settings.scale_permille);
+      controls.scaleValue.textContent = `${settings.scale_permille / 10} %`;
+    }
+    controls.scale.disabled = !available;
+
+    controls.fpsRow.name.textContent = qualityWords.frameRate;
+    syncOptions(
+      controls.fps,
+      [0, 15, 30, 60, 120].map((value) => [value, value === 0 ? qualityWords.noLimit : `${value} fps`]),
+    );
+    if (!isActive(controls.fps)) controls.fps.value = String(settings.max_fps);
+    controls.fps.disabled = !available;
+
+    controls.bitrateRow.name.textContent = qualityWords.bitrate;
+    syncOptions(
+      controls.bitrate,
+      [0, 1000, 2000, 4000, 8000, 16000].map((value) => [value, value === 0 ? qualityWords.noLimit : `${value / 1000} Mbps`]),
+    );
+    if (!isActive(controls.bitrate)) controls.bitrate.value = String(settings.max_bitrate_kbps);
+    controls.bitrate.disabled = !available || current?.bitrate_kbps === 0;
+
+    controls.audioRow.name.textContent = qualityWords.reduceSound;
+    if (!isActive(controls.audio)) controls.audio.checked = settings.reduce_audio;
+    controls.audio.disabled = !available || current?.audio === 0;
+
+    controls.filterRow.name.textContent = qualityWords.filter;
+    const filterItems = [
+      ["auto", qualityWords.filterAuto],
+      ["bilinear", qualityWords.filterBilinear],
+    ];
+    if (supportsSharp) filterItems.push(["sharp", qualityWords.filterSharp]);
+    syncOptions(controls.filter, filterItems);
+    if (!isActive(controls.filter)) controls.filter.value = quality.filter();
+
     if (current) {
-      const effective = make("p", "quality-effective");
       const audioText = [qualityWords.soundUnavailable, qualityWords.soundFull, qualityWords.soundReduced, qualityWords.soundPaused][current.audio];
       const target = current.bitrate_kbps === 0 ? qualityWords.unavailable : `${current.bitrate_kbps / 1000} Mbps`;
-      effective.textContent = `${qualityWords.currentOutput} ${current.width}×${current.height} · ${qualityWords.enforcedFrameLimit} ${current.fps} fps · ${qualityWords.targetBitrate} ${target} · ${audioText}`;
-      qualityRows.append(effective);
+      controls.effective.textContent = `${qualityWords.currentOutput} ${current.width}×${current.height} · ${qualityWords.enforcedFrameLimit} ${current.fps} fps · ${qualityWords.targetBitrate} ${target} · ${audioText}`;
+      controls.effective.hidden = false;
+    } else {
+      controls.effective.textContent = "";
+      controls.effective.hidden = true;
     }
   }
 
@@ -407,8 +562,8 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
       micAnchorDot.setAttribute("aria-label", words.micLive);
       micAnchorDot.setAttribute("title", words.micLive);
       micPanel.setAttribute("aria-label", words.microphone);
-      micMenuButton.setAttribute("aria-label", `${words.microphone} ${words.micMode}`);
-      micMenuButton.setAttribute("title", words.microphone);
+      micMenuButton.setAttribute("aria-label", MIC_SETTINGS_LABEL);
+      micMenuButton.setAttribute("title", MIC_SETTINGS_LABEL);
     }
     if (!visible) {
       if (micOpen) setMicOpen(false);
@@ -422,7 +577,11 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
     micToggle.setAttribute("aria-pressed", String(isOn));
     micToggle.classList.toggle("is-live", isOn);
     micToggle.classList.toggle("is-unavailable", isBlocked);
-    micToggle.replaceChildren(icon(isOn ? "mic" : "micOff"));
+    const nextMicIcon = isOn ? "mic" : "micOff";
+    if (nextMicIcon !== lastMicIcon) {
+      lastMicIcon = nextMicIcon;
+      micToggle.replaceChildren(icon(nextMicIcon));
+    }
 
     micTitle.textContent = words.microphone;
     micBadge.textContent = state.isLive ? words.micLive : (isOn ? words.micOn : words.micMuted);
@@ -443,19 +602,26 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
     micMeter.setAttribute("value", String(meterPct));
 
     micModeLabel.textContent = words.micMode;
-    micModeSelect.replaceChildren();
-    option(micModeSelect, "toggle", words.continuous);
-    option(micModeSelect, "ptt", words.holdToTalk);
-    micModeSelect.value = state.mode === "ptt" ? "ptt" : "toggle";
+    syncOptions(micModeSelect, [
+      ["toggle", words.continuous],
+      ["ptt", words.holdToTalk],
+    ]);
+    const nextMicMode = state.mode === "ptt" ? "ptt" : "toggle";
+    if (document.activeElement !== micModeSelect && micModeSelect.value !== nextMicMode) {
+      micModeSelect.value = nextMicMode;
+    }
     micModeSelect.disabled = isBlocked;
 
     micDeviceLabel.textContent = words.inputDevice;
-    micDeviceSelect.replaceChildren();
-    option(micDeviceSelect, "", words.defaultInput);
+    const deviceOptions = [["", words.defaultInput]];
     for (const dev of state.devices ?? []) {
-      option(micDeviceSelect, dev.deviceId, dev.label);
+      deviceOptions.push([dev.deviceId, dev.label]);
     }
-    micDeviceSelect.value = state.selectedDeviceId ?? "";
+    syncOptions(micDeviceSelect, deviceOptions);
+    const nextDeviceId = state.selectedDeviceId ?? "";
+    if (document.activeElement !== micDeviceSelect && micDeviceSelect.value !== nextDeviceId) {
+      micDeviceSelect.value = nextDeviceId;
+    }
     micDeviceSelect.disabled = isBlocked;
 
     micNoiseLabel.textContent = words.noiseSuppression ?? "";
@@ -540,7 +706,7 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
   }
 
   function holdOpen() {
-    step(() => bar.interactionOpen(isPopoverOpen || micOpen || (isUsingKeyboard && isFocusInside), now()));
+    step(() => bar.interactionOpen(isPopoverOpen || qualityOpen || micOpen || (isUsingKeyboard && isFocusInside), now()));
   }
 
   function resetCopyLabel() {
@@ -635,6 +801,7 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
     statistics.setAttribute("aria-expanded", String(isOpen));
     clearTimeout(refresh);
     refresh = null;
+    onStatsOpenChange?.(isOpen);
     if (isOpen) {
       refreshFigures();
     } else {
@@ -649,6 +816,7 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
     qualityPanel.hidden = !isOpen;
     qualityButton.setAttribute("aria-expanded", String(isOpen));
     if (isOpen) {
+      setPopover(false);
       setMicOpen(false);
       renderQuality();
     }
@@ -672,7 +840,9 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
 
   function renderFullscreen() {
     const isOn = Boolean(document.fullscreenElement);
-    fullscreen.setAttribute("aria-label", `Fullscreen, ${isOn ? "on" : "off"}`);
+    const label = `Fullscreen, ${isOn ? "on" : "off"}`;
+    fullscreen.setAttribute("aria-label", label);
+    fullscreen.setAttribute("title", label);
     fullscreen.replaceChildren(icon(isOn ? "exitFullscreen" : "enterFullscreen"));
   }
 
@@ -732,7 +902,7 @@ export function createChrome({ onDisconnect, getStats, onPointerLock, onSoundTog
   function renderPointerLock() {
     const label = `Pointer lock, ${isPointerLockOn ? "on" : "off"}`;
     pointerLockButton.setAttribute("aria-label", label);
-    pointerLockButton.setAttribute("title", label);
+    pointerLockButton.setAttribute("title", isPointerLockOn ? POINTER_LOCK_TITLE_ON : POINTER_LOCK_TITLE_OFF);
     pointerLockButton.setAttribute("aria-pressed", String(isPointerLockOn));
     pointerLockButton.classList.toggle("is-active", isPointerLockOn);
   }

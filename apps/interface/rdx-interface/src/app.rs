@@ -165,8 +165,6 @@ fn bind_keys(cx: &mut App) {
     pairing::paint::bind_keys(cx);
     #[cfg(target_os = "macos")]
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-    // Settings was a window of its own on macOS; elsewhere it is a page, and Escape leaves it.
-    #[cfg(not(target_os = "macos"))]
     {
         use crate::home::LeaveSettings;
         cx.bind_keys([KeyBinding::new("escape", LeaveSettings, context)]);
