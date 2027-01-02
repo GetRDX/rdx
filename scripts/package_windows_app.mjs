@@ -216,7 +216,7 @@ function appPin({ manifest, entries, archive, baseUrl }) {
     baseUrl && /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/releases$/.test(baseUrl)
   );
   const url = isGithubReleases
-    ? `${baseUrl}/download/v${manifest.version}/archive-${archive.sha256}.tar.gz`
+    ? `${baseUrl}/download/v${manifest.version}/update-component-${archive.sha256}.tar.gz`
     : baseUrl
       ? `${baseUrl}/components/archive-${archive.sha256}.tar.gz`
       : "";
