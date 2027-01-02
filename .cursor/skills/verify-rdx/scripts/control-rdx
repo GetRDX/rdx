@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""Drive the rdx CLI and TUI for verification. Standard library only."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+SKILL_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = SKILL_ROOT.parents[2]
+DEFAULT_BIN = REPO_ROOT / "target" / "debug" / "rdx"
+TMUX_CONF = Path("/exec-daemon/tmux.portal.conf")
+READY_MARKERS = ("1 Devices", "3 Doctor", "Type / for commands")
+
+
+def utc_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def die(message: str, code: int = 1) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def run_dir() -> Path:
+    value = os.environ.get("RDX_VERIFY_RUN")
+    if not value:
+        die("RDX_VERIFY_RUN is unset. Run control-rdx launch and export the printed values.")
+    path = Path(value)
+    if not path.is_dir():
+        die(f"RDX_VERIFY_RUN does not exist: {path}")
+    return path
+
+
+def evidence_dir() -> Path:
+    value = os.environ.get("RDX_VERIFY_EVIDENCE")
+    if value:
+        path = Path(value)
+    else:
+        path = run_dir() / "evidence"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def state_dir() -> Path:
+    value = os.environ.get("RDX_STATE_DIR")
+    if not value:
+        die("RDX_STATE_DIR is unset. Use the isolated directory printed by launch.")
+    return Path(value)
+
+
+def binary() -> Path:
+    value = os.environ.get("RDX_VERIFY_BIN")
+    path = Path(value) if value else DEFAULT_BIN
+    if not path.is_file():
+        die(f"rdx binary not found: {path}")
+    return path
+
+
+def tmux_base() -> list[str]:
+    cmd = ["tmux"]
+    if TMUX_CONF.is_file():
+        cmd.extend(["-f", str(TMUX_CONF)])
+    return cmd
+
+
+def session_name() -> str:
+    run_id = os.environ.get("RDX_VERIFY_ID") or run_dir().name
+    return f"rdx-verify-{run_id}"
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def git_revision() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+            text=True,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
+def workspace_version() -> str:
+    cargo = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    for line in cargo.splitlines():
+        if line.startswith("version = "):
+            return line.split("=", 1)[1].strip().strip('"')
+    die("Could not read workspace version from Cargo.toml")
+    raise AssertionError
+
+
+def rustc_version() -> tuple[str, tuple[int, int, int]]:
+    output = subprocess.check_output(["rustc", "--version"], text=True).strip()
+    parts = output.split()
+    if len(parts) < 2:
+        die(f"Could not parse rustc version: {output}")
+    numbers = parts[1].split("-")[0].split(".")
+    triple = tuple(int(piece) for piece in numbers[:3])
+    while len(triple) < 3:
+        triple = (*triple, 0)
+    return output, triple  # type: ignore[return-value]
+
+
+def write_json(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def append_drive(record: dict) -> None:
+    log = evidence_dir() / "drives.jsonl"
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+def isolated_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["RDX_STATE_DIR"] = str(state_dir())
+    env["RDX_NO_AUTO_UPDATE"] = "1"
+    env.pop("RDX_AUTO_UPDATE", None)
+    return env
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    rustc_line, rustc_triple = rustc_version()
+    if rustc_triple < (1, 88, 0):
+        die(
+            f"{rustc_line} is older than the workspace rust-version 1.88. "
+            "Install a stable toolchain >= 1.88 before launch."
+        )
+
+    run_id = args.run_id or f"{utc_stamp()}-{os.getpid()}"
+    root = Path(args.root) if args.root else Path("/tmp") / f"rdx-verify-{run_id}"
+    scratch = root / "scratch"
+    evidence = root / "evidence"
+    state = scratch / "state"
+    scratch.mkdir(parents=True, exist_ok=True)
+    evidence.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+
+    binary_path = Path(args.binary) if args.binary else DEFAULT_BIN
+    if args.build or not binary_path.is_file():
+        env = os.environ.copy()
+        env.setdefault("RDX_BUILD_CHANNEL", "development")
+        build = subprocess.run(
+            ["cargo", "build", "--locked", "-p", "rdx"],
+            cwd=REPO_ROOT,
+            env=env,
+            check=False,
+        )
+        if build.returncode != 0:
+            die("cargo build --locked -p rdx failed", build.returncode)
+        binary_path = DEFAULT_BIN
+    if not binary_path.is_file():
+        die(f"rdx binary not found after launch: {binary_path}")
+
+    version = subprocess.run(
+        [str(binary_path), "--version"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    (evidence / "launch-version.stdout").write_text(version.stdout, encoding="utf-8")
+    (evidence / "launch-version.stderr").write_text(version.stderr, encoding="utf-8")
+    if version.returncode != 0:
+        die("rdx --version failed during launch", version.returncode)
+
+    expected = workspace_version()
+    if expected not in version.stdout:
+        die(
+            f"rdx --version did not contain workspace version {expected}: {version.stdout!r}"
+        )
+
+    meta = {
+        "run_id": run_id,
+        "repo": str(REPO_ROOT),
+        "revision": git_revision(),
+        "rustc": rustc_line,
+        "binary": str(binary_path.resolve()),
+        "binary_sha256": sha256_file(binary_path),
+        "version_stdout": version.stdout.strip(),
+        "state_dir": str(state.resolve()),
+        "scratch": str(scratch.resolve()),
+        "evidence": str(evidence.resolve()),
+        "tmux_session": f"rdx-verify-{run_id}",
+        "launched_at": datetime.now(timezone.utc).isoformat(),
+    }
+    write_json(evidence / "launch.json", meta)
+    write_json(root / "run.json", meta)
+
+    print(f"export RDX_VERIFY_ID={run_id}")
+    print(f"export RDX_VERIFY_RUN={root}")
+    print(f"export RDX_VERIFY_EVIDENCE={evidence}")
+    print(f"export RDX_VERIFY_BIN={binary_path.resolve()}")
+    print(f"export RDX_STATE_DIR={state.resolve()}")
+    print(f"export RDX_NO_AUTO_UPDATE=1")
+    print(f"# ready: {version.stdout.strip()}", file=sys.stderr)
+    print(f"# evidence: {evidence}", file=sys.stderr)
+    return 0
+
+
+def cmd_doctor(_: argparse.Namespace) -> int:
+    binary_path = binary()
+    state = state_dir()
+    evidence = evidence_dir()
+    env = isolated_env()
+    before = sorted(p.name for p in state.iterdir()) if state.exists() else []
+
+    version = subprocess.run(
+        [str(binary_path), "--version"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    doctor = subprocess.run(
+        [str(binary_path), "doctor", "--json"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    (evidence / "doctor.stdout.json").write_text(doctor.stdout, encoding="utf-8")
+    (evidence / "doctor.stderr").write_text(doctor.stderr, encoding="utf-8")
+    after = sorted(p.name for p in state.iterdir()) if state.exists() else []
+
+    report: dict = {}
+    checks: list[dict] = []
+
+    def check(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": ok, "detail": detail})
+
+    check("version_exit_0", version.returncode == 0, f"exit {version.returncode}")
+    expected = workspace_version()
+    check(
+        "version_matches_workspace",
+        expected in version.stdout,
+        version.stdout.strip(),
+    )
+    check("doctor_exit_0", doctor.returncode == 0, f"exit {doctor.returncode}")
+    check("doctor_stderr_empty", doctor.stderr == "", doctor.stderr)
+    try:
+        report = json.loads(doctor.stdout)
+        parsed = True
+    except json.JSONDecodeError as error:
+        parsed = False
+        check("doctor_json", False, str(error))
+    if parsed:
+        check("schema_version_1", report.get("schema_version") == 1, str(report.get("schema_version")))
+        check("version_field", report.get("version") == expected, str(report.get("version")))
+        capabilities = report.get("capabilities") or {}
+        check(
+            "diagnostics_available",
+            capabilities.get("diagnostics") == "available",
+            str(capabilities.get("diagnostics")),
+        )
+        check(
+            "device_listing_available",
+            capabilities.get("device_listing") == "available",
+            str(capabilities.get("device_listing")),
+        )
+        check(
+            "authenticated_readiness_unknown",
+            capabilities.get("authenticated_readiness") == "unknown",
+            str(capabilities.get("authenticated_readiness")),
+        )
+        platform = report.get("platform") or {}
+        check("platform_present", bool(platform.get("os") and platform.get("arch")), str(platform))
+    check("state_dir_is_isolated", state.is_dir(), str(state))
+    check(
+        "doctor_created_no_state_files",
+        before == after,
+        f"before={before} after={after}",
+    )
+
+    payload = {
+        "binary": str(binary_path),
+        "binary_sha256": sha256_file(binary_path),
+        "version_stdout": version.stdout.strip(),
+        "state_dir": str(state),
+        "report": report,
+        "checks": checks,
+        "ok": all(item["ok"] for item in checks),
+    }
+    write_json(evidence / "doctor.json", payload)
+    print(json.dumps({"ok": payload["ok"], "checks": checks}, indent=2))
+    return 0 if payload["ok"] else 1
+
+
+def cmd_cli(args: argparse.Namespace) -> int:
+    binary_path = binary()
+    evidence = evidence_dir()
+    stamp = utc_stamp()
+    slug = "-".join(args.rdx_args)[:80].replace("/", "_") or "summary"
+    out_dir = evidence / "cli" / f"{stamp}-{slug}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    command = [str(binary_path), *args.rdx_args]
+    completed = subprocess.run(
+        command,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=isolated_env(),
+    )
+    (out_dir / "stdout").write_text(completed.stdout, encoding="utf-8")
+    (out_dir / "stderr").write_text(completed.stderr, encoding="utf-8")
+    record = {
+        "kind": "cli",
+        "command": command,
+        "exit_code": completed.returncode,
+        "stdout_path": str(out_dir / "stdout"),
+        "stderr_path": str(out_dir / "stderr"),
+        "state_dir": str(state_dir()),
+    }
+    write_json(out_dir / "result.json", record)
+    append_drive(record)
+    sys.stdout.write(completed.stdout)
+    sys.stderr.write(completed.stderr)
+    return completed.returncode
+
+
+def tmux_has_session(name: str) -> bool:
+    result = subprocess.run(
+        [*tmux_base(), "has-session", "-t", f"={name}"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode == 0
+
+
+def cmd_tui_start(_: argparse.Namespace) -> int:
+    name = session_name()
+    if tmux_has_session(name):
+        die(f"TUI session {name} is already running. Stop it before starting another.")
+    binary_path = binary()
+    env_prefix = (
+        f"export RDX_STATE_DIR={state_dir()} RDX_NO_AUTO_UPDATE=1; "
+        f"exec {binary_path} tui"
+    )
+    start = subprocess.run(
+        [
+            *tmux_base(),
+            "new-session",
+            "-d",
+            "-s",
+            name,
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "-c",
+            str(REPO_ROOT),
+            "--",
+            "bash",
+            "-lc",
+            env_prefix,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if start.returncode != 0:
+        die(start.stderr or "tmux new-session failed", start.returncode)
+
+    pane = ""
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        pane = capture_pane(name)
+        if all(marker in pane for marker in READY_MARKERS):
+            break
+        time.sleep(0.2)
+    evidence = evidence_dir() / "tui"
+    evidence.mkdir(parents=True, exist_ok=True)
+    (evidence / "start.txt").write_text(pane, encoding="utf-8")
+    ready = all(marker in pane for marker in READY_MARKERS)
+    write_json(
+        evidence / "start.json",
+        {"session": name, "ready": ready, "markers": list(READY_MARKERS)},
+    )
+    sys.stdout.write(pane)
+    if not ready:
+        die("TUI started but the ready markers were not visible", 1)
+    return 0
+
+
+def capture_pane(name: str) -> str:
+    result = subprocess.run(
+        [*tmux_base(), "capture-pane", "-t", f"{name}:0.0", "-p"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        die(result.stderr or f"could not capture tmux session {name}", result.returncode)
+    return result.stdout
+
+
+def cmd_tui_capture(args: argparse.Namespace) -> int:
+    name = session_name()
+    if not tmux_has_session(name):
+        die(f"TUI session {name} is not running")
+    pane = capture_pane(name)
+    path = Path(args.path) if args.path else evidence_dir() / "tui" / f"capture-{utc_stamp()}.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(pane, encoding="utf-8")
+    sys.stdout.write(pane)
+    print(f"# wrote {path}", file=sys.stderr)
+    return 0
+
+
+def cmd_tui_keys(args: argparse.Namespace) -> int:
+    name = session_name()
+    if not tmux_has_session(name):
+        die(f"TUI session {name} is not running")
+    send = [*tmux_base(), "send-keys", "-t", f"{name}:0.0"]
+    if args.literal:
+        send.extend(["-l", args.keys])
+    else:
+        send.append(args.keys)
+    result = subprocess.run(send, check=False, capture_output=True, text=True)
+    if result.returncode != 0:
+        die(result.stderr or "tmux send-keys failed", result.returncode)
+    time.sleep(args.wait)
+    pane = capture_pane(name)
+    sys.stdout.write(pane)
+    return 0
+
+
+def cmd_tui_stop(_: argparse.Namespace) -> int:
+    name = session_name()
+    evidence = evidence_dir() / "tui"
+    evidence.mkdir(parents=True, exist_ok=True)
+    if not tmux_has_session(name):
+        write_json(evidence / "stop.json", {"session": name, "already_stopped": True})
+        return 0
+    pane_before = capture_pane(name)
+    (evidence / "before-stop.txt").write_text(pane_before, encoding="utf-8")
+    subprocess.run(
+        [*tmux_base(), "send-keys", "-t", f"{name}:0.0", "C-c"],
+        check=False,
+    )
+    time.sleep(0.3)
+    subprocess.run(
+        [*tmux_base(), "send-keys", "-t", f"{name}:0.0", "C-c"],
+        check=False,
+    )
+    deadline = time.time() + 4
+    while time.time() < deadline and tmux_has_session(name):
+        time.sleep(0.2)
+    stopped = not tmux_has_session(name)
+    if not stopped:
+        # Kill only the session this run created.
+        subprocess.run(
+            [*tmux_base(), "kill-session", "-t", f"={name}"],
+            check=False,
+        )
+        stopped = not tmux_has_session(name)
+    write_json(
+        evidence / "stop.json",
+        {"session": name, "stopped": stopped, "quit": "Ctrl+C twice"},
+    )
+    return 0 if stopped else 1
+
+
+def cmd_cleanup(_: argparse.Namespace) -> int:
+    root = run_dir()
+    evidence = evidence_dir()
+    scratch = root / "scratch"
+    tui_status = cmd_tui_stop(argparse.Namespace())
+    removed = False
+    if scratch.exists():
+        shutil.rmtree(scratch)
+        removed = not scratch.exists()
+    payload = {
+        "cleaned_at": datetime.now(timezone.utc).isoformat(),
+        "scratch_removed": removed or not scratch.exists(),
+        "evidence_exists": evidence.is_dir(),
+        "evidence": str(evidence),
+        "tui_stop_exit": tui_status,
+        "run": str(root),
+    }
+    write_json(evidence / "cleanup.json", payload)
+    print(json.dumps(payload, indent=2))
+    if not payload["evidence_exists"]:
+        die("cleanup removed evidence; that is a verification failure")
+    return 0 if payload["scratch_removed"] and tui_status == 0 else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="control-rdx")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    launch = sub.add_parser("launch", help="Build if needed and create an isolated run")
+    launch.add_argument("--binary", help="Existing rdx binary to drive")
+    launch.add_argument("--root", help="Run directory (default /tmp/rdx-verify-<id>)")
+    launch.add_argument("--run-id", help="Stable run id")
+    launch.add_argument(
+        "--build",
+        action="store_true",
+        help="Rebuild target/debug/rdx even if it already exists",
+    )
+    launch.set_defaults(func=cmd_launch)
+
+    doctor = sub.add_parser("doctor", help="Read-only check that this run is worth driving")
+    doctor.set_defaults(func=cmd_doctor)
+
+    cli = sub.add_parser("cli", help="Run one isolated rdx command")
+    cli.add_argument("rdx_args", nargs=argparse.REMAINDER)
+    cli.set_defaults(func=cmd_cli)
+
+    tui = sub.add_parser("tui", help="Drive rdx tui in this run's tmux session")
+    tui_sub = tui.add_subparsers(dest="tui_command", required=True)
+    tui_start = tui_sub.add_parser("start")
+    tui_start.set_defaults(func=cmd_tui_start)
+    tui_capture = tui_sub.add_parser("capture")
+    tui_capture.add_argument("--path")
+    tui_capture.set_defaults(func=cmd_tui_capture)
+    tui_keys = tui_sub.add_parser("keys")
+    tui_keys.add_argument("keys")
+    tui_keys.add_argument("--literal", action="store_true")
+    tui_keys.add_argument("--wait", type=float, default=0.4)
+    tui_keys.set_defaults(func=cmd_tui_keys)
+    tui_stop = tui_sub.add_parser("stop")
+    tui_stop.set_defaults(func=cmd_tui_stop)
+
+    cleanup = sub.add_parser("cleanup", help="Stop this run's TUI and remove scratch state")
+    cleanup.set_defaults(func=cmd_cleanup)
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.command == "cli" and args.rdx_args and args.rdx_args[0] == "--":
+        args.rdx_args = args.rdx_args[1:]
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    sys.exit(main())
