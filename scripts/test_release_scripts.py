@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+import base64
 import hashlib
 import json
 import os
@@ -18,7 +18,7 @@ for extra in (SCRIPTS_DIR, RELEASE_DIR):
 import build_macos
 import build_windows
 import common
-import publish_r2
+import publish_github
 
 
 class ReleaseCommonTests(unittest.TestCase):
@@ -30,8 +30,24 @@ class ReleaseCommonTests(unittest.TestCase):
             common.verify_tag_matches_version(version, "refs/tags/v9.9.9")
 
     def test_base_url_and_team_id_validation(self):
-        self.assertEqual(common.normalize_base_url(None), "https://dl.getrdx.io")
+        self.assertEqual(common.normalize_base_url(None), "https://github.com/GetRDX/rdx/releases")
+        self.assertEqual(
+            common.default_release_base_url({"GITHUB_REPOSITORY": "example-org/rdx"}),
+            "https://github.com/example-org/rdx/releases",
+        )
+        self.assertEqual(common.default_release_base_url({}), "https://github.com/GetRDX/rdx/releases")
         self.assertEqual(common.normalize_base_url("https://dl.example.com/"), "https://dl.example.com")
+        self.assertTrue(common.is_github_releases_base("https://github.com/GetRDX/rdx/releases"))
+        self.assertFalse(common.is_github_releases_base("https://dl.example.com"))
+        sha = "a" * 64
+        self.assertEqual(
+            common.component_archive_url("https://github.com/GetRDX/rdx/releases", "0.3.0", sha),
+            f"https://github.com/GetRDX/rdx/releases/download/v0.3.0/archive-{sha}.tar.gz",
+        )
+        self.assertEqual(
+            common.component_archive_url("https://dl.example.com", "0.3.0", sha),
+            f"https://dl.example.com/components/archive-{sha}.tar.gz",
+        )
         for bad in (
             "http://dl.example.com",
             "https://user:pass@dl.example.com",
@@ -115,34 +131,38 @@ class ReleaseCommonTests(unittest.TestCase):
             self.assertEqual(doc["channel"], "release")
 
         sha = "a" * 64
-        catalog = build_windows.build_windows_host_catalog(
-            {
-                "version": "0.3.0",
-                "hashes": {"archive": sha},
-                "component": {"control_protocol": 4, "session_protocol": 4, "media_abi": 6},
-                "package": {
-                    "compressed_bytes": 1234,
-                    "tree_sha256": "b" * 64,
-                    "manifest_sha256": "c" * 64,
-                    "host_sha256": "d" * 64,
-                    "media_sha256": "e" * 64,
-                    "startup_sha256": "f" * 64,
-                },
+        report = {
+            "version": "0.3.0",
+            "hashes": {"archive": sha},
+            "component": {"control_protocol": 4, "session_protocol": 4, "media_abi": 6},
+            "package": {
+                "compressed_bytes": 1234,
+                "tree_sha256": "b" * 64,
+                "manifest_sha256": "c" * 64,
+                "host_sha256": "d" * 64,
+                "media_sha256": "e" * 64,
+                "startup_sha256": "f" * 64,
             },
-            "https://dl.example.com",
+        }
+        gh_catalog = build_windows.build_windows_host_catalog(report, "https://github.com/GetRDX/rdx/releases")
+        self.assertEqual(gh_catalog["schema_version"], 2)
+        self.assertEqual(
+            gh_catalog["url"],
+            f"https://github.com/GetRDX/rdx/releases/download/v0.3.0/archive-{sha}.tar.gz",
         )
-        self.assertEqual(catalog["schema_version"], 2)
-        self.assertEqual(catalog["url"], f"https://dl.example.com/components/archive-{sha}.tar.gz")
-        self.assertEqual(catalog["startup_sha256"], "f" * 64)
+        self.assertEqual(gh_catalog["startup_sha256"], "f" * 64)
+
+        custom_catalog = build_windows.build_windows_host_catalog(report, "https://dl.example.com")
+        self.assertEqual(custom_catalog["url"], f"https://dl.example.com/components/archive-{sha}.tar.gz")
 
 
-class PublishR2Tests(unittest.TestCase):
-    def _stage_all_targets(self, root, version):
+class PublishGithubTests(unittest.TestCase):
+    def _stage_all_targets(self, root, version, *, linux_app_prefix="RDX-App-linux"):
         specs = {
             "macos-arm64": ("rdx-macos-arm64.tar.gz", "RDX-macos-arm64.zip"),
             "windows-x64": ("rdx-windows-x64.zip", "RDX-App-windows-x64.zip"),
-            "linux-x64": ("rdx-linux-x64.tar.gz", "RDX-linux-x64.tar.gz"),
-            "linux-arm64": ("rdx-linux-arm64.tar.gz", "RDX-linux-arm64.tar.gz"),
+            "linux-x64": ("rdx-linux-x64.tar.gz", f"{linux_app_prefix}-x64.tar.gz"),
+            "linux-arm64": ("rdx-linux-arm64.tar.gz", f"{linux_app_prefix}-arm64.tar.gz"),
         }
         for target, (cli_name, app_name) in specs.items():
             tdir = root / f"release-{target}"
@@ -189,52 +209,43 @@ class PublishR2Tests(unittest.TestCase):
         os.chmod(wrapper, 0o755)
         return wrapper
 
-    def test_sigv4_headers_format(self):
-        headers = publish_r2.sigv4_headers(
-            method="PUT",
-            host="0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
-            uri_path="/rdx-releases/latest.json",
-            payload_sha256="a" * 64,
-            content_length=42,
-            content_type="application/json",
-            cache_control=publish_r2.LATEST_CACHE_CONTROL,
-            access_key="SYNTHETICACCESSKEY",
-            secret_key="SYNTHETICSECRETKEY",
-            now=datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
-        )
-        self.assertEqual(headers["x-amz-date"], "20260102T030405Z")
-        self.assertEqual(headers["x-amz-content-sha256"], "a" * 64)
-        self.assertEqual(headers["Cache-Control"], publish_r2.LATEST_CACHE_CONTROL)
-        self.assertIn(
-            "AWS4-HMAC-SHA256 Credential=SYNTHETICACCESSKEY/20260102/auto/s3/aws4_request, "
-            "SignedHeaders=cache-control;content-length;content-type;host;x-amz-content-sha256;x-amz-date, "
-            "Signature=",
-            headers["Authorization"],
-        )
-
-    def test_collect_release_plan_requires_all_targets_and_valid_digests(self):
+    def test_collect_release_plan_requires_all_targets_valid_digests_and_unique_names(self):
         version = common.workspace_version()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._stage_all_targets(root, version)
-            plan = publish_r2.collect_release_plan(root, version)
+            plan = publish_github.collect_release_plan(root, version)
             self.assertEqual(plan["manifest"]["schema"], 1)
             self.assertEqual(plan["manifest"]["channel"], "release")
             self.assertEqual(plan["manifest"]["version"], version)
             self.assertNotIn("revision", plan["manifest"])
             self.assertNotIn("committed", plan["manifest"])
-            self.assertEqual(sorted(plan["manifest"]["artifacts"]), sorted(publish_r2.REQUIRED_TARGETS))
-            self.assertEqual(sorted(plan["manifest"]["apps"]), sorted(publish_r2.REQUIRED_TARGETS))
+            self.assertEqual(sorted(plan["manifest"]["artifacts"]), sorted(publish_github.REQUIRED_TARGETS))
+            self.assertEqual(sorted(plan["manifest"]["apps"]), sorted(publish_github.REQUIRED_TARGETS))
+            self.assertEqual(
+                plan["manifest"]["artifacts"]["macos-arm64"]["url"],
+                f"download/v{version}/rdx-macos-arm64.tar.gz",
+            )
+            self.assertEqual(
+                plan["manifest"]["apps"]["linux-x64"]["url"],
+                f"download/v{version}/RDX-App-linux-x64.tar.gz",
+            )
             self.assertEqual(len(plan["component_uploads"]), 4)
+            self.assertTrue(all(name.startswith("archive-") for name in plan["component_uploads"]))
 
             (root / "release-linux-x64" / "rdx-linux-x64.tar.gz").write_bytes(b"tampered")
             with self.assertRaises(common.ReleaseError):
-                publish_r2.collect_release_plan(root, version)
+                publish_github.collect_release_plan(root, version)
 
-    def test_publish_verifies_key_and_uploads_latest_last(self):
-        import base64
+        with tempfile.TemporaryDirectory() as tmp:
+            colliding = Path(tmp)
+            self._stage_all_targets(colliding, version, linux_app_prefix="RDX-linux")
+            with self.assertRaises(common.ReleaseError):
+                publish_github.collect_release_plan(colliding, version)
 
+    def test_publish_creates_draft_uploads_assets_and_publishes_atomically(self):
         version = common.workspace_version()
+        tag = f"v{version}"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             staged = root / "staged"
@@ -246,53 +257,99 @@ class PublishR2Tests(unittest.TestCase):
             pub_file.write_text(expected_pub + "\n", encoding="utf-8")
             signer = self._make_fake_signer(root, expected_pub)
 
-            uploaded = []
+            events = []
+            existing_releases = []
 
-            def fake_uploader(**kwargs):
-                uploaded.append((kwargs["key"], kwargs["cache_control"], kwargs["payload_sha256"]))
+            def fake_api(*, method, path, token, payload=None, attempts=4):
+                events.append((method, path, payload))
+                if method == "GET" and path.endswith("/releases?per_page=100&page=1"):
+                    return list(existing_releases)
+                if method == "POST" and path.endswith("/releases"):
+                    return {"id": 42, "tag_name": payload["tag_name"], "draft": True}
+                if method == "GET" and path.endswith("/releases/99/assets?per_page=100"):
+                    return [{"id": 7, "name": "manifest.json"}]
+                if method == "DELETE":
+                    return None
+                if method == "PATCH":
+                    return {"id": 42, "draft": False}
+                raise AssertionError(f"unexpected API call: {method} {path}")
 
-            env_keys = (
-                "R2_ACCOUNT_ID",
-                "R2_BUCKET",
-                "R2_ACCESS_KEY_ID",
-                "R2_SECRET_ACCESS_KEY",
-                "RDX_UPDATE_SIGNING_KEY",
-            )
+            def fake_uploader(*, repo, release_id, asset_name, file_path, token, api_request, attempts=4):
+                events.append(("UPLOAD", release_id, asset_name))
+                return {"name": asset_name}
+
+            env_keys = ("GITHUB_REPOSITORY", "GITHUB_TOKEN", "RDX_UPDATE_SIGNING_KEY")
             old_env = {k: os.environ.get(k) for k in env_keys}
-            os.environ["R2_ACCOUNT_ID"] = "0123456789abcdef0123456789abcdef"
-            os.environ["R2_BUCKET"] = "rdx-release-test"
-            os.environ["R2_ACCESS_KEY_ID"] = "SYNTHETICACCESSKEY"
-            os.environ["R2_SECRET_ACCESS_KEY"] = "SYNTHETICSECRETKEY"
+            os.environ["GITHUB_REPOSITORY"] = "GetRDX/rdx"
+            os.environ["GITHUB_TOKEN"] = "synthetic-github-token"
             os.environ["RDX_UPDATE_SIGNING_KEY"] = base64.b64encode(key_bytes).decode("ascii")
             try:
                 out_dir = root / "out"
-                publish_r2.publish(
+                publish_github.publish(
                     staged_dir=staged,
                     out_dir=out_dir,
                     dry_run=False,
                     signer_path=signer,
                     public_key_path=pub_file,
-                    uploader=fake_uploader,
+                    api_request=fake_api,
+                    asset_uploader=fake_uploader,
                 )
-                keys = [item[0] for item in uploaded]
-                self.assertEqual(keys[-3:], [f"v{version}/manifest.json", f"v{version}/manifest.json.sig", "latest.json"])
-                self.assertTrue(all(k.startswith("components/") for k in keys[:4]))
-                self.assertEqual(uploaded[-1][1], publish_r2.LATEST_CACHE_CONTROL)
-                self.assertTrue(all(item[1] == publish_r2.IMMUTABLE_CACHE_CONTROL for item in uploaded[:-1]))
+                self.assertEqual(events[0], ("GET", "/repos/GetRDX/rdx/releases?per_page=100&page=1", None))
+                self.assertEqual(events[1][0], "POST")
+                self.assertTrue(events[1][2]["draft"])
+                self.assertEqual(events[1][2]["tag_name"], tag)
+                uploaded_names = [e[2] for e in events if e[0] == "UPLOAD"]
+                self.assertIn("manifest.json", uploaded_names)
+                self.assertIn("manifest.json.sig", uploaded_names)
+                self.assertIn("latest.json", uploaded_names)
+                self.assertIn("SHA256SUMS", uploaded_names)
+                self.assertIn("RDX-App-linux-x64.tar.gz", uploaded_names)
+                self.assertEqual(events[-1][0], "PATCH")
+                self.assertEqual(events[-1][1], "/repos/GetRDX/rdx/releases/42")
+                self.assertFalse(events[-1][2]["draft"])
                 self.assertTrue((out_dir / "manifest.json").is_file())
                 self.assertTrue((out_dir / "manifest.json.sig").is_file())
+                self.assertTrue((out_dir / "SHA256SUMS").is_file())
 
-                uploaded.clear()
-                os.environ["RDX_UPDATE_SIGNING_KEY"] = base64.b64encode(b"different-key").decode("ascii")
+                events.clear()
+                existing_releases[:] = [{"id": 99, "tag_name": tag, "draft": True}]
+                publish_github.publish(
+                    staged_dir=staged,
+                    dry_run=False,
+                    signer_path=signer,
+                    public_key_path=pub_file,
+                    api_request=fake_api,
+                    asset_uploader=fake_uploader,
+                )
+                self.assertIn(("DELETE", "/repos/GetRDX/rdx/releases/assets/7", None), events)
+                self.assertEqual(events[-1][1], "/repos/GetRDX/rdx/releases/99")
+
+                events.clear()
+                existing_releases[:] = [{"id": 100, "tag_name": tag, "draft": False}]
                 with self.assertRaises(common.ReleaseError):
-                    publish_r2.publish(
+                    publish_github.publish(
                         staged_dir=staged,
                         dry_run=False,
                         signer_path=signer,
                         public_key_path=pub_file,
-                        uploader=fake_uploader,
+                        api_request=fake_api,
+                        asset_uploader=fake_uploader,
                     )
-                self.assertEqual(uploaded, [])
+                self.assertFalse(any(e[0] in ("POST", "UPLOAD", "PATCH") for e in events))
+
+                events.clear()
+                existing_releases.clear()
+                os.environ["RDX_UPDATE_SIGNING_KEY"] = base64.b64encode(b"different-key").decode("ascii")
+                with self.assertRaises(common.ReleaseError):
+                    publish_github.publish(
+                        staged_dir=staged,
+                        dry_run=False,
+                        signer_path=signer,
+                        public_key_path=pub_file,
+                        api_request=fake_api,
+                        asset_uploader=fake_uploader,
+                    )
+                self.assertEqual(events, [])
             finally:
                 for k, v in old_env.items():
                     if v is None:

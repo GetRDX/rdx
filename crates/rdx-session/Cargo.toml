@@ -62,7 +62,7 @@ libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 # The `tailscale` lookup compares file owners with this account in every build, also without LAN.
 libc = "0.2"
-zbus = { version = "=5.19.0", default-features = false, features = ["tokio"], optional = true }
+zbus = { version = "=5.19.3", default-features = false, features = ["tokio"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]

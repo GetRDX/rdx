@@ -212,12 +212,19 @@ export function interfaceExecutable(bytes) {
 /** The one pin the CLI compiles for the app, in the shape of its ArtifactPin. */
 function appPin({ manifest, entries, archive, baseUrl }) {
   const root = APP_ROOTS[manifest.channel];
+  const isGithubReleases = Boolean(
+    baseUrl && /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/releases$/.test(baseUrl)
+  );
+  const url = isGithubReleases
+    ? `${baseUrl}/download/v${manifest.version}/archive-${archive.sha256}.tar.gz`
+    : baseUrl
+      ? `${baseUrl}/components/archive-${archive.sha256}.tar.gz`
+      : "";
   return {
     component: manifest.component, version: manifest.version, rust_target: TARGET,
     component_architecture: manifest.architecture, control_protocol: manifest.control_protocol,
     owner_wire: manifest.owner_wire, session_protocol: manifest.session_protocol, direct_version: manifest.direct_version,
-    // Without a base the pin has no source and the CLI installs the app only from its seeded cache.
-    app_name: root, url: baseUrl ? `${baseUrl}/components/archive-${archive.sha256}.tar.gz` : "",
+    app_name: root, url,
     compressed_bytes: archive.compressedBytes, archive_sha256: archive.sha256,
     tree_sha256: treeDigest(entries, root), max_expanded_bytes: archive.expandedBytes,
     max_entries: entries.length + 1, max_file_bytes: Math.max(...entries.map(entry => entry.size)),

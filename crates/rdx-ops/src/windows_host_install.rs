@@ -1165,15 +1165,16 @@ async fn download(
 ) -> io::Result<Vec<u8>> {
     let bytes = catalog.compressed_bytes;
     let seconds = ((bytes.saturating_mul(8) / (512 * 1024)).saturating_add(60)).clamp(60, 7200);
+    let url = catalog.url()?;
     let client = crate::http::client_builder()
         .ok_or_else(|| invalid("Windows host HTTPS client unavailable"))?
         .https_only(true)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(seconds))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(crate::http::download_redirect_policy(&url))
         .build()
         .map_err(|_| invalid("Windows host HTTPS client unavailable"))?;
-    let request = client.get(catalog.url()?).send();
+    let request = client.get(url).send();
     tokio::pin!(request);
     let mut response = loop {
         tokio::select! {

@@ -13,7 +13,9 @@ from urllib.parse import urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_RELEASE_BASE_URL = "https://dl.getrdx.io"
+DEFAULT_RELEASE_BASE_URL = "https://github.com/GetRDX/rdx/releases"
+GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
+GITHUB_RELEASES_BASE_RE = re.compile(r"^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/releases\Z")
 TEAM_ID_RE = re.compile(r"^[A-Z0-9]{10}\Z")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 SEMVER_RE = re.compile(
@@ -49,6 +51,25 @@ def verify_tag_matches_version(version, github_ref=None):
     expected = f"v{version}"
     if tag != expected:
         raise ReleaseError(f"release tag {tag!r} does not match workspace version {expected!r}")
+
+
+def is_github_releases_base(base_url):
+    return bool(GITHUB_RELEASES_BASE_RE.fullmatch(base_url.rstrip("/")))
+
+
+def default_release_base_url(env=None):
+    source = os.environ if env is None else env
+    repo = source.get("GITHUB_REPOSITORY", "").strip()
+    if repo and GITHUB_REPO_RE.fullmatch(repo):
+        return f"https://github.com/{repo}/releases"
+    return DEFAULT_RELEASE_BASE_URL
+
+
+def component_archive_url(base_url, version, archive_sha):
+    trimmed = base_url.rstrip("/")
+    if is_github_releases_base(trimmed):
+        return f"{trimmed}/download/v{version}/archive-{archive_sha}.tar.gz"
+    return f"{trimmed}/components/archive-{archive_sha}.tar.gz"
 
 
 def normalize_base_url(raw=None):
