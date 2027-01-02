@@ -129,6 +129,16 @@ impl Pacer {
         }
     }
 
+    pub fn set_datagram_size(&mut self, datagram_size: usize) {
+        self.datagram_size = datagram_size;
+        self.pace_max = if datagram_size >= DATAGRAM_LAN as usize {
+            PACE_MAX_LAN
+        } else {
+            PACE_MAX_DEFAULT
+        };
+        self.pace_bps = self.pace_bps.clamp(self.pace_min, self.pace_max);
+    }
+
     pub fn learned(&self) -> PaceLearned {
         PaceLearned {
             pace_bps: self.pace_bps,

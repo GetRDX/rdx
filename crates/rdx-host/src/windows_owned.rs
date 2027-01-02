@@ -56,8 +56,8 @@ const PREFLIGHT_INTERVAL: Duration = Duration::from_secs(15);
 const PREFLIGHT_RETRY: Duration = Duration::from_secs(5);
 const PREFLIGHT_FRESHNESS: Duration = Duration::from_secs(30);
 const PREFLIGHT_RUN_LIMIT: Duration = Duration::from_secs(20);
-const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
-const REFRESH_LIMIT: Duration = Duration::from_secs(2);
+const REFRESH_INTERVAL: Duration = rdx_host::tailscale_policy::TAILNET_CLI_REFRESH_INTERVAL;
+const REFRESH_LIMIT: Duration = rdx_host::tailscale_policy::TAILNET_REFRESH_TIMEOUT;
 /// Consecutive tailnet `Error::Io` failures before dropping and rebinding the listener.
 const TAILNET_IO_REBIND_THRESHOLD: u32 = 8;
 
@@ -74,7 +74,7 @@ const SAME_PEER_TAKEOVER_WAIT: Duration = Duration::from_secs(4);
 /// How long the host waits for a look for its Tailscale program, which its loop waits for.
 /// One that takes longer says nothing new; the look goes on away from the loop and ends with
 /// what it asked.
-const LOOKUP_LIMIT: Duration = Duration::from_secs(2);
+const LOOKUP_LIMIT: Duration = rdx_host::tailscale_policy::TAILNET_REFRESH_TIMEOUT;
 /// How long a host that is stopping waits for the save of the devices it refused last. That
 /// waits for the disk, and nothing that stops the host should wait long with it.
 const ASKED_SAVE_WAIT: Duration = Duration::from_secs(1);
@@ -462,7 +462,14 @@ impl HostRuntime {
         if self.tailnet.is_none() {
             self.say_lookup().await;
         }
-        let mut refresh_at = TokioInstant::now() + REFRESH_INTERVAL;
+        let mut refresh_at = TokioInstant::now()
+            + match &self.tailnet {
+                Some(listener) => rdx_host::tailscale_policy::tailnet_refresh_interval(
+                    listener.has_live_changes(),
+                ),
+                None => REFRESH_INTERVAL,
+            };
+        let mut lan_refresh_at = TokioInstant::now() + REFRESH_INTERVAL;
         let mut bind_failures = 0u32;
         let mut tailnet_io_errors = 0u32;
         let mut tailnet_backoff_until: Option<TokioInstant> = None;
@@ -549,9 +556,16 @@ impl HostRuntime {
                         && self.serves_direct_now();
                     self.availability.sample(ready);
                     self.note_unpaired();
+                    let lan_refreshed = if TokioInstant::now() >= lan_refresh_at {
+                        self.refresh_lan().await;
+                        lan_refresh_at = TokioInstant::now() + REFRESH_INTERVAL;
+                        true
+                    } else {
+                        false
+                    };
                     let pairing = self.lan.pairing().await;
                     let has_guest_changed = self.guest.take_change();
-                    if pairing != self.pairing || has_guest_changed {
+                    if lan_refreshed || pairing != self.pairing || has_guest_changed {
                         self.pairing = pairing;
                         self.publish(self.occupancy())?;
                     }
@@ -560,6 +574,7 @@ impl HostRuntime {
                 Event::RefreshTick { is_timed } => {
                     is_timed_refresh = is_timed;
                     self.refresh_lan().await;
+                    lan_refresh_at = TokioInstant::now() + REFRESH_INTERVAL;
                     self.publish(self.occupancy())?;
                     refresh = Some(if let Some(listener) = &self.tailnet {
                         let request = listener.refresh_request();
@@ -634,14 +649,18 @@ impl HostRuntime {
                         tailnet_backoff_until = None;
                     }
                     self.refresh_lan().await;
+                    lan_refresh_at = TokioInstant::now() + REFRESH_INTERVAL;
                     // A refresh that a tick asked for does not move the timed pass, unless
                     // it left the host without a listener to bind again.
                     if is_timed_refresh || self.tailnet.is_none() {
                         refresh_at = TokioInstant::now()
-                            + if self.tailnet.is_some() {
-                                REFRESH_INTERVAL
-                            } else {
-                                TailnetListener::bind_retry_delay(bind_failures)
+                            + match &self.tailnet {
+                                Some(listener) => {
+                                    rdx_host::tailscale_policy::tailnet_refresh_interval(
+                                        listener.has_live_changes(),
+                                    )
+                                }
+                                None => TailnetListener::bind_retry_delay(bind_failures),
                             };
                     }
                     self.publish(self.occupancy())?;

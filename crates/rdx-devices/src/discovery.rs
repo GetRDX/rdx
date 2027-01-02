@@ -29,7 +29,7 @@ pub mod tailnet;
 pub use once::read_once;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub use online::{tailnet_update, TailnetUpdate};
-pub use path::ListedPath;
+pub use path::{ListedPath, ListedRoute};
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);

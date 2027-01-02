@@ -934,7 +934,7 @@ async fn one_subscription_serves_every_reader_and_ends_with_the_last() {
         let asked = bench.server.questions();
         assert_eq!(asked.len(), 1);
         let expected = format!(
-            "GET {BUS}?mask=36886 HTTP/1.1\r\nHost: local-tailscaled.sock\r\n{authorization}\r\n"
+            "GET {BUS}?mask=307222 HTTP/1.1\r\nHost: local-tailscaled.sock\r\n{authorization}\r\n"
         );
         assert_eq!(String::from_utf8_lossy(&asked[0].bytes), expected);
 
@@ -1062,5 +1062,232 @@ async fn a_notification_makes_the_watch_ask_again_and_only_the_answer_ends_a_ses
             );
             watch.abort();
         }
+    }
+}
+
+#[test]
+fn watch_bus_mask_excludes_obsolete_bits_and_includes_required_flags() {
+    let mask = super::bus::MASK;
+    assert_eq!(mask, 307_222);
+    assert_eq!(mask & (1 << 3), 0);
+    assert_eq!(mask & (1 << 8), 0);
+    for bit in [1, 2, 4, 12, 13, 15, 18] {
+        assert_ne!(mask & (1 << bit), 0, "missing bit {bit}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_watch_bus_does_not_disconnect_spuriously_and_reconnects_on_daemon_restart() {
+    use tokio::io::AsyncWriteExt;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let first_close = Arc::new(tokio::sync::Notify::new());
+
+    struct Restarting {
+        attempts: Arc<AtomicUsize>,
+        first_close: Arc<tokio::sync::Notify>,
+    }
+
+    impl Connector for Restarting {
+        type Stream = tokio::io::DuplexStream;
+
+        fn connect(&self) -> Connecting<'_, Self::Stream> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            let close_signal = Arc::clone(&self.first_close);
+            let (client, mut server) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                if read_request(&mut server).await.is_none() {
+                    return;
+                }
+                let _ = server.write_all(&bus_head()).await;
+                let _ = server
+                    .write_all(&chunk(format!("{STATE}\n").as_bytes()))
+                    .await;
+                if attempt == 0 {
+                    close_signal.notified().await;
+                    let _ = server.shutdown().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            });
+            Box::pin(async { Ok(Connected::new(client)) })
+        }
+    }
+
+    let api = ApiTailscale::new(Restarting {
+        attempts: Arc::clone(&attempts),
+        first_close: Arc::clone(&first_close),
+    });
+    let mut changes = api.changes();
+    changes.changed().await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    let idle_wait = tokio::time::timeout(Duration::from_secs(3600), changes.changed()).await;
+    assert!(idle_wait.is_err());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    first_close.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), changes.changed())
+        .await
+        .unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn prefs_endpoint_decodes_tolerantly_and_redacts_debug() {
+    use crate::tailscale::local::LocalPrefs;
+
+    let body = br#"{"ShieldsUp":true,"RouteAll":true,"ExitNodeID":"exit-1","ExitNodeIP":"192.0.2.99","CorpDNS":true,"UnknownFutureField":[1,2,3]}"#;
+    let bench = bench(move |_| vec![Step::Send(ok(body))]);
+    let prefs = bench.api.prefs().await.unwrap();
+    assert_eq!(
+        prefs,
+        LocalPrefs {
+            shields_up: true,
+            route_all: true,
+            exit_node_id: Some("exit-1".to_owned()),
+            exit_node_ip: Some("192.0.2.99".to_owned()),
+            corp_dns: true,
+        }
+    );
+    let questions = bench.server.questions();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].target, "/localapi/v0/prefs");
+    assert!(questions[0]
+        .bytes
+        .starts_with(b"GET /localapi/v0/prefs HTTP/1.1\r\n"));
+
+    let debug = format!("{prefs:?}");
+    assert!(!debug.contains("192.0.2.99"));
+    assert!(!debug.contains("exit-1"));
+
+    let empty =
+        LocalPrefs::parse(br#"{"ExitNodeID":"","ExitNodeIP":null,"ShieldsUp":null}"#).unwrap();
+    assert_eq!(empty, LocalPrefs::default());
+    assert_eq!(LocalPrefs::parse(b"[]"), Err(NoAnswer::DaemonUnavailable));
+}
+
+#[tokio::test]
+async fn ping_endpoint_uses_post_and_decodes_reports_tolerantly() {
+    use crate::tailscale::local::PingReport;
+    use std::net::IpAddr;
+
+    let reply = br#"{"Endpoint":"192.0.2.10:41641","PeerRelay":"","DERPRegionID":0,"DERPRegionCode":"","LatencySeconds":0.0125,"Err":""}"#;
+    let bench = bench(move |_| vec![Step::Send(ok(reply))]);
+    let ip4: IpAddr = "192.0.2.10".parse().unwrap();
+    let report = bench.api.ping(ip4).await.unwrap();
+    assert_eq!(report.endpoint.as_deref(), Some("192.0.2.10:41641"));
+    assert_eq!(report.peer_relay, None);
+    assert_eq!(report.derp_region_id, None);
+    assert_eq!(report.derp_region_code, None);
+    assert_eq!(report.latency_ms, Some(12.5));
+    assert_eq!(report.err, None);
+
+    let ip6: IpAddr = "2001:db8::5".parse().unwrap();
+    let _ = bench.api.ping(ip6).await.unwrap();
+    let questions = bench.server.questions();
+    assert_eq!(
+        String::from_utf8_lossy(&questions[0].bytes),
+        "POST /localapi/v0/ping?ip=192.0.2.10&type=disco HTTP/1.1\r\nHost: local-tailscaled.sock\r\nContent-Length: 0\r\n\r\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&questions[1].bytes),
+        "POST /localapi/v0/ping?ip=2001%3Adb8%3A%3A5&type=disco HTTP/1.1\r\nHost: local-tailscaled.sock\r\nContent-Length: 0\r\n\r\n"
+    );
+
+    let debug = format!("{report:?}");
+    assert!(!debug.contains("192.0.2.10"));
+
+    let derp = PingReport::parse(
+        br#"{"PeerRelay":"192.0.2.11:40000:7","DERPRegionID":4,"DERPRegionCode":"fra","LatencySeconds":0.045,"Err":""}"#,
+    )
+    .unwrap();
+    assert_eq!(derp.peer_relay.as_deref(), Some("192.0.2.11:40000:7"));
+    assert_eq!(derp.derp_region_id, Some(4));
+    assert_eq!(derp.derp_region_code.as_deref(), Some("fra"));
+    assert_eq!(derp.latency_ms, Some(45.0));
+
+    let failed = PingReport::parse(br#"{"Err":"timeout","LatencySeconds":0.0}"#).unwrap();
+    assert_eq!(failed.err.as_deref(), Some("timeout"));
+    assert_eq!(failed.latency_ms, None);
+    assert!(!format!("{failed:?}").contains("timeout"));
+    assert_eq!(PingReport::parse(b"[]"), Err(NoAnswer::DaemonUnavailable));
+}
+
+#[tokio::test]
+async fn peer_path_by_id_uses_endpoint_directly_and_falls_back_to_status_on_404() {
+    use crate::{
+        tailscale::local::{PeerPath, RelayRegion, Route},
+        NodeId,
+    };
+
+    let node = NodeId::try_from("peer-42".to_owned()).unwrap();
+    let direct_bench = bench(|question| {
+        if question.target == "/localapi/v0/peer-by-id?id=peer-42" {
+            vec![Step::Send(ok(
+                br#"{"ID":"peer-42","Online":true,"Active":true,"CurAddr":"192.0.2.7:41641"}"#,
+            ))]
+        } else {
+            vec![Step::Send(refusal(500, "unexpected"))]
+        }
+    });
+    let found = direct_bench.api.peer_path_by_id(&node).await.unwrap();
+    assert_eq!(
+        found,
+        Some(PeerPath {
+            route: Route::Direct,
+            last_handshake: None,
+            online: true,
+        })
+    );
+    assert_eq!(direct_bench.server.questions().len(), 1);
+
+    let fallback_bench = bench(|question| match question.target.as_str() {
+        "/localapi/v0/peer-by-id?id=peer-42" => vec![Step::Send(refusal(404, "Not Found"))],
+        "/localapi/v0/status" => vec![Step::Send(ok(
+            br#"{"Peer":{"k":{"ID":"peer-42","Online":true,"Active":true,"Relay":"fra"}}}"#,
+        ))],
+        _ => vec![Step::Send(refusal(500, "unexpected"))],
+    });
+    let found = fallback_bench.api.peer_path_by_id(&node).await.unwrap();
+    assert_eq!(
+        found,
+        Some(PeerPath {
+            route: Route::Relayed {
+                region: RelayRegion::new("fra"),
+            },
+            last_handshake: None,
+            online: true,
+        })
+    );
+    let targets: Vec<String> = fallback_bench
+        .server
+        .questions()
+        .into_iter()
+        .map(|q| q.target)
+        .collect();
+    assert_eq!(
+        targets,
+        ["/localapi/v0/peer-by-id?id=peer-42", "/localapi/v0/status"]
+    );
+}
+
+#[tokio::test]
+async fn probe_answers_distinguishes_401_from_other_failures() {
+    use super::{probe_answers, ProbeReply};
+
+    for (reply, expected) in [
+        (ok(GOOD), ProbeReply::Answered),
+        (refusal(401, "Unauthorized"), ProbeReply::Unauthorized),
+        (
+            refusal(500, "Internal Server Error"),
+            ProbeReply::Unavailable,
+        ),
+        (ok(b"[]"), ProbeReply::Unavailable),
+    ] {
+        let server = StandIn::start(move |_| vec![Step::Send(reply.clone())]);
+        let connector = server.connector(None);
+        let verified = connector.connect().await.unwrap();
+        assert_eq!(probe_answers(verified, PATIENT).await, expected);
     }
 }

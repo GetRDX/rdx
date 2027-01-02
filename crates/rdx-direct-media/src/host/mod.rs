@@ -18,6 +18,7 @@ pub(crate) use attempt::AdmitFrame;
 pub(crate) use attempt::VideoStep;
 pub use mic::{MicPacket, MicReceiver, MIC_QUEUE_FRAMES};
 pub use quality::{Capture, QualityStats};
+pub use rdx_input::quality::TailscaleRoute;
 
 /// Called from Direct media threads. Must be cheap, non-blocking and safe to call repeatedly.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -385,6 +386,8 @@ pub struct HostStats {
     pub mic_packets_received: u64,
     pub mic_bytes_received: u64,
     pub mic_packets_dropped: u64,
+    pub datagram_size: u32,
+    pub mtu_step_downs: u64,
 }
 
 /// Drop stops the attempt, joins threads, zeroizes keys.
@@ -641,6 +644,10 @@ impl HostController {
     /// counts as absent.
     pub fn set_quality(&mut self, request: rdx_input::quality::Request) {
         self.runtime.set_quality(request);
+    }
+
+    pub fn set_host_tailscale_route(&mut self, route: Option<TailscaleRoute>) {
+        self.runtime.set_host_tailscale_route(route);
     }
 
     /// The capture as the owner applied it: the display's native size, native fitted into the

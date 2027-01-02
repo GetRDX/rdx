@@ -297,6 +297,32 @@ pub fn open_apps_for(name: &str) -> String {
     format!("Apps on {name}")
 }
 
+pub const JOIN_TAILSCALE_NOT_INSTALLED: &str =
+    "Tailscale isn't installed on this computer. Install Tailscale and sign in, then try again.";
+pub const JOIN_TAILSCALE_NOT_RUNNING: &str =
+    "Tailscale isn't running on this computer. Start Tailscale, then try again.";
+pub const JOIN_TAILSCALE_SIGNED_OUT: &str =
+    "Tailscale is signed out on this computer. Sign in to Tailscale, then try again.";
+pub const JOIN_TAILSCALE_WAITING_APPROVAL: &str = "This computer is waiting for approval in Tailscale. Approve it in your Tailscale admin console, then try again.";
+pub const JOIN_TAILSCALE_KEY_EXPIRED: &str =
+    "This computer's Tailscale key has expired. Re-authenticate in Tailscale, then try again.";
+pub const JOIN_TAILSCALE_TAGGED: &str = "This computer is a tagged Tailscale device, so RDX hosts refuse it unless delegated access is enabled.";
+pub const JOIN_TAILSCALE_SHARED: &str =
+    "This computer is a shared Tailscale device, so RDX hosts cannot admit it.";
+pub const JOIN_TAILSCALE_REFUSED: &str = "RDX found Tailscale on this computer but can't use it safely. Reinstall Tailscale from its official installer, then try again.";
+pub const JOIN_TAILSCALE_NOT_PERMITTED: &str = "This device doesn't have the \"getrdx.io/cap/rdx\" grant for that host. Add the grant in your Tailscale Access Controls, then try again.";
+pub const JOIN_TAILSCALE_HOST_KEY_MISMATCH: &str = "That computer didn't prove to be the host whose key this computer saved. Clear the saved key if RDX was reset there, then try again.";
+pub const JOIN_TAILSCALE_WRONG_TAILNET: &str =
+    "That name belongs to another tailnet. Check the computer's Tailscale name, then try again.";
+pub const JOIN_TAILSCALE_THIS_COMPUTER: &str =
+    "That name points to this computer. Choose another computer to connect to.";
+pub const JOIN_TAILSCALE_AMBIGUOUS: &str = "More than one Tailscale device matches that name. Use its full Tailscale name, then try again.";
+pub const JOIN_TAILSCALE_RELAYED_TIMEOUT: &str = "The connection timed out over a Tailscale relay. Check that the host is on and that UDP connections can reach it, then try again.";
+pub const JOIN_TAILSCALE_PORT_BLOCKED: &str = "That computer didn't answer on RDX's port. Check that RDX Host is running there and that Tailscale policy and firewall rules allow port 49379.";
+pub const OPEN_TAILSCALE_ACLS: &str = "Open Tailscale Access Controls";
+pub const COPY_JSON_GRANT: &str = "Copy JSON Grant";
+pub const TAILSCALE_GRANTS_MISSING: &str = "Tailscale is running, but no devices have the \"getrdx.io/cap/rdx\" grant yet. Add the grant in Tailscale Access Controls so your devices can connect.";
+
 pub fn cancel_connecting_to(name: &str) -> String {
     format!("Cancel connecting to {name}")
 }
@@ -383,6 +409,24 @@ mod tests {
             UPDATE_INSTALLING,
             UPDATE_NOTE_PACKAGE,
             AUTO_UPDATE_CHECK_NOTE_PACKAGE,
+            JOIN_TAILSCALE_NOT_INSTALLED,
+            JOIN_TAILSCALE_NOT_RUNNING,
+            JOIN_TAILSCALE_SIGNED_OUT,
+            JOIN_TAILSCALE_WAITING_APPROVAL,
+            JOIN_TAILSCALE_KEY_EXPIRED,
+            JOIN_TAILSCALE_TAGGED,
+            JOIN_TAILSCALE_SHARED,
+            JOIN_TAILSCALE_REFUSED,
+            JOIN_TAILSCALE_NOT_PERMITTED,
+            JOIN_TAILSCALE_HOST_KEY_MISMATCH,
+            JOIN_TAILSCALE_WRONG_TAILNET,
+            JOIN_TAILSCALE_THIS_COMPUTER,
+            JOIN_TAILSCALE_AMBIGUOUS,
+            JOIN_TAILSCALE_RELAYED_TIMEOUT,
+            JOIN_TAILSCALE_PORT_BLOCKED,
+            OPEN_TAILSCALE_ACLS,
+            COPY_JSON_GRANT,
+            TAILSCALE_GRANTS_MISSING,
         ] {
             for word in ["rdx ", "command", "terminal", "exit", "--"] {
                 assert!(!sentence.contains(word), "{word}: {sentence}");

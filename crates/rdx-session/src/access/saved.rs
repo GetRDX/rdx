@@ -26,6 +26,7 @@
 //! | `guest-direct-p2p.json` | a command or surface on the host | that command, and a host that goes by the setting (see [`guest_p2p`]) |
 mod asked;
 pub mod audio;
+pub mod delegated;
 pub mod elevation;
 pub mod guest_p2p;
 mod key;

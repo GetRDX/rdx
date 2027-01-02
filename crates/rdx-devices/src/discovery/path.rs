@@ -24,7 +24,7 @@ pub struct ListedPath {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum ListedRoute {
+pub enum ListedRoute {
     Direct,
     Relayed,
     PeerRelay,
@@ -47,6 +47,30 @@ impl ListedPath {
             region,
             last_handshake: path.last_handshake,
         })
+    }
+
+    pub fn route(&self) -> ListedRoute {
+        self.route
+    }
+
+    pub fn region(&self) -> Option<&str> {
+        self.region.as_deref()
+    }
+
+    pub fn last_handshake(&self) -> Option<Duration> {
+        self.last_handshake
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.route == ListedRoute::Direct
+    }
+
+    pub fn is_peer_relay(&self) -> bool {
+        self.route == ListedRoute::PeerRelay
+    }
+
+    pub fn is_relayed(&self) -> bool {
+        self.route == ListedRoute::Relayed
     }
 
     /// How long ago the last handshake was, as of the status that was read. None where the

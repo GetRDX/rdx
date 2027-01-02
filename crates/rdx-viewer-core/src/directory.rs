@@ -25,12 +25,13 @@ mod worker;
 use crate::facade::{
     DeviceGlyph, DeviceGroup, DeviceRow, DeviceStatus, DirectoryError, DirectoryEvents,
     GroupNotice, HiddenGroup, ListRead, LocalNetworkAccess, LocalNetworkAlert, PlatformServices,
-    Target,
+    TailscaleFilterMode, Target,
 };
 use crate::pairing::{Entry, Known};
 use rdx_devices::device_groups::Hidden;
-use rdx_devices::discovery::{safe_text, LanCheck, NoProgram};
+use rdx_devices::discovery::{self, safe_text, LanCheck, NoProgram};
 use rdx_devices::rows::{self, Group, ListedEntry, NearbyTrust, SourceKind, StatusKind};
+use rdx_devices::tracked_devices::Tracked;
 use rdx_devices::updates::REFRESH_INTERVAL;
 use rdx_session::lan::PairingCode;
 use rdx_session::{Error, HostObservation, LocalTailscale, PublicTarget};
@@ -541,6 +542,11 @@ pub(crate) enum Ask {
     LetIn(String),
     /// A group was hidden (true) or shown: saved beside the viewer's settings.
     Hide(Group, bool),
+    FilterMode(TailscaleFilterMode),
+    ToggleTracked {
+        row_id: String,
+        name: String,
+    },
     /// A join the shell started began (true), or ended: while any is pending, no pass has the
     /// pairing store.
     Hold(bool),
@@ -554,6 +560,8 @@ pub(crate) struct Directory {
     listed: Mutex<Listed>,
     /// The groups left out of the rows and notices a shell is given.
     hidden: Mutex<Hidden>,
+    tracked: Mutex<Tracked>,
+    filter_mode: Mutex<TailscaleFilterMode>,
     /// Whether a pass has read the list, or the latest could not.
     read: Mutex<ListRead>,
     asks: mpsc::UnboundedSender<Ask>,
@@ -598,6 +606,8 @@ impl Directory {
         let directory = Arc::new(Self {
             listed: Mutex::new(Listed::default()),
             hidden: Mutex::new(Hidden::NONE),
+            tracked: Mutex::new(Tracked::default()),
+            filter_mode: Mutex::new(TailscaleFilterMode::All),
             read: Mutex::new(ListRead::Waiting),
             asks,
             entries: AtomicU64::new(0),
@@ -654,14 +664,94 @@ impl Directory {
         is_changed
     }
 
+    pub(crate) fn tracked(&self) -> Tracked {
+        self.tracked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn hold_tracked(&self, tracked: Tracked) -> bool {
+        let mut held = self.tracked.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_changed = *held != tracked;
+        *held = tracked;
+        is_changed
+    }
+
+    pub(crate) fn is_tracked(&self, row_id: &str) -> bool {
+        let Some(node) = discovery::tailscale_node(row_id) else {
+            return false;
+        };
+        self.tracked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(node)
+    }
+
+    pub(crate) fn tracked_count(&self) -> u32 {
+        u32::try_from(
+            self.tracked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+        )
+        .unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn filter_mode(&self) -> TailscaleFilterMode {
+        *self
+            .filter_mode
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn hold_filter_mode(&self, mode: TailscaleFilterMode) -> bool {
+        let mut held = self
+            .filter_mode
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let is_changed = *held != mode;
+        *held = mode;
+        is_changed
+    }
+
+    pub(crate) fn set_filter_mode(&self, mode: TailscaleFilterMode) {
+        self.hold_filter_mode(mode);
+        self.ask(Ask::FilterMode(mode));
+    }
+
+    pub(crate) fn toggle_tracked(&self, row_id: String, name: String) {
+        self.ask(Ask::ToggleTracked { row_id, name });
+    }
+
     fn is_shown(hidden: Hidden, group: DeviceGroup) -> bool {
         !hidden.is_hidden(library_group(group))
     }
 
+    fn matches_filter_mode(mode: TailscaleFilterMode, tracked: &Tracked, row: &DeviceRow) -> bool {
+        if row.group == DeviceGroup::Local {
+            return true;
+        }
+        match mode {
+            TailscaleFilterMode::All => true,
+            TailscaleFilterMode::Tracked => {
+                discovery::tailscale_node(&row.id).is_some_and(|node| tracked.contains(node))
+            }
+            TailscaleFilterMode::RdxHosts => {
+                row.group == DeviceGroup::Tailscale
+                    || row.note.as_deref() == Some(discovery::WAS_RDX_HOST)
+            }
+        }
+    }
+
     pub(crate) fn rows(&self, filter: &str) -> Vec<DeviceRow> {
         let hidden = self.hidden();
+        let mode = self.filter_mode();
+        let tracked = self.tracked();
         let mut rows = self.listed().rows_holding(filter);
-        rows.retain(|row| Self::is_shown(hidden, row.group));
+        rows.retain(|row| {
+            Self::is_shown(hidden, row.group) && Self::matches_filter_mode(mode, &tracked, row)
+        });
         rows
     }
 

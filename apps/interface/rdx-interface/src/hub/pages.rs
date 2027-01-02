@@ -343,10 +343,18 @@ impl<B: Bridge> Pages<B> {
         effects
     }
 
+    pub(super) fn refresh_tailscale_health(&self) {
+        let _ = self.workers.refresh_tailscale_health();
+    }
+
     /// What a job's thread told.
     pub(super) fn heard(&mut self, now: u64, heard: Heard<B>) -> Effects {
         match heard {
             Heard::Outcome(outcome) => self.outcome(now, outcome),
+            Heard::TailscaleHealth(health) => Effects {
+                changed: self.hub.set_tailscale_health(health),
+                ..Effects::default()
+            },
             Heard::Offer(offer) => {
                 let answer = offer.answer().clone();
                 if matches!(answer, Answer::PairingCode(_)) {

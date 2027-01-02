@@ -121,16 +121,18 @@ pub(crate) fn desktop_service(
 /// for it (§23.10): a `direct` session that settled `audio`, which only a host built with
 /// `direct-audio` answers.
 pub(crate) fn carries_sound(session: &Session) -> bool {
+    let policy = rdx_host::tailscale_policy::SessionPolicy::for_session(session);
     cfg!(feature = "direct-audio")
         && session.transport() == rdx_session::Transport::Direct
-        && session.features().contains(rdx_session::FEATURE_AUDIO)
+        && policy.should_enable_audio(session.features().contains(rdx_session::FEATURE_AUDIO))
 }
 
 /// Whether `session` settled `microphone` so its host setting session stays tracked.
 pub(crate) fn carries_mic(session: &Session) -> bool {
+    let policy = rdx_host::tailscale_policy::SessionPolicy::for_session(session);
     cfg!(feature = "direct-audio")
         && session.transport() == rdx_session::Transport::Direct
-        && session.features().contains(rdx_session::FEATURE_MICROPHONE)
+        && policy.should_enable_mic(session.features().contains(rdx_session::FEATURE_MICROPHONE))
 }
 
 /// Whether this host can capture the computer's sound, asked once as it starts: only a host
@@ -235,7 +237,14 @@ async fn serve(
     let limits = Limits::from_now();
     let started_us = rdx_direct_media::now_us();
     let capture = Arc::new(DirectCapture::default());
-    let shared = Shared::new(desktop, session.features(), &capture, mic_active);
+    let policy = rdx_host::tailscale_policy::SessionPolicy::for_session(&session);
+    let shared = Shared::new(
+        desktop,
+        session.features(),
+        &capture,
+        mic_active,
+        policy.allows_input(),
+    );
     shared.desktop.channel_changed(true);
     let pump = Pump::spawn(&shared);
     let wake = SenderWake::default();
@@ -406,6 +415,7 @@ impl Shared {
         features: &Features,
         capture: &Arc<DirectCapture>,
         mic_active: Arc<AtomicBool>,
+        allow_control: bool,
     ) -> Arc<Self> {
         let backend = crate::direct_media::encoder_backend();
         let sizing = Sizing {
@@ -426,7 +436,7 @@ impl Shared {
             stopping: AtomicBool::new(false),
             host_stopping: AtomicBool::new(false),
             fault: OnceLock::new(),
-            input: features.contains(FEATURE_INPUT).then(Input::default),
+            input: (features.contains(FEATURE_INPUT) && allow_control).then(Input::default),
             sizing: Mutex::new(sizing),
             sampling_fps: crate::direct_media::bounded_rate(backend, capture_fps),
             cursor_settled: features.contains(FEATURE_CURSOR),

@@ -138,6 +138,7 @@ pub(crate) struct Counters {
     pub mic_packets: u64,
     pub mic_bytes: u64,
     pub mic_dropped: u64,
+    pub mtu_step_downs: u64,
 }
 
 pub(crate) struct Reservoirs {
@@ -333,6 +334,7 @@ pub(crate) struct HostEngine {
     constrained_ms: u64,
     last_reason: Reason,
     last_bitrate: (u32, u8, u64),
+    last_datagram_size: u32,
     /// The codec of the newest accepted offer.
     last_codec: Option<VideoCodec>,
     ready: bool,
@@ -404,6 +406,7 @@ impl HostEngine {
             constrained_ms: 0,
             last_reason: Reason::None,
             last_bitrate: (BITRATE_START, MAX_QP, PACE_START),
+            last_datagram_size: 0,
             last_codec: None,
             ready: false,
             random: SystemRandom::new(),
@@ -531,6 +534,15 @@ impl HostEngine {
     /// The newest QUALITY_REQUEST. Kept, and applied once the session settled `quality`.
     pub fn set_quality(&mut self, now: i64, request: rdx_input::quality::Request) {
         self.quality.request(request, now);
+        self.quality_step(now);
+    }
+
+    pub fn set_host_tailscale_route(
+        &mut self,
+        now: i64,
+        route: Option<rdx_input::quality::TailscaleRoute>,
+    ) {
+        self.quality.set_host_tailscale_route(route);
         self.quality_step(now);
     }
 
@@ -1010,6 +1022,12 @@ impl HostEngine {
             adaptive_fec: self.adaptive_fec,
             unpadded_shards: self.unpadded_shards,
             takes_mic: self.takes_mic,
+            is_tailscale: pending.bound.is_none()
+                && pending
+                    .targets
+                    .first()
+                    .copied()
+                    .is_some_and(crate::addr::is_tailnet),
         }));
         self.last_codec = Some(pending.codec);
         self.current_offer_id = Some(offer.offer_id);
@@ -1170,6 +1188,7 @@ impl HostEngine {
         };
         if self.counters.validated != validated_before {
             self.note_path_class();
+            self.quality_step(now);
         }
         let value = match result {
             Ok(value) => Some(value),
@@ -1268,6 +1287,9 @@ impl HostEngine {
             attempt.max_qp(now),
             attempt.pace_bps(),
         );
+        if attempt.is_sized() {
+            self.last_datagram_size = attempt.datagram_size as u32;
+        }
         self.refresh_ready(now);
     }
 
@@ -1401,9 +1423,9 @@ impl HostEngine {
         })
     }
 
-    pub fn on_send_report(&mut self, now: i64, serial: u64, report: SendReport) {
+    pub fn on_send_report(&mut self, now: i64, serial: u64, report: SendReport, bytes: usize) {
         self.with_attempt(now, Some(serial), |attempt, ctx| {
-            attempt.on_send_report(ctx, now, report)
+            attempt.on_send_report(ctx, now, report, bytes)
         });
     }
 
@@ -1657,6 +1679,12 @@ impl HostEngine {
             mic_packets_received: c.mic_packets,
             mic_bytes_received: c.mic_bytes,
             mic_packets_dropped: c.mic_dropped,
+            datagram_size: live
+                .filter(|attempt| attempt.is_sized())
+                .map_or(self.last_datagram_size, |attempt| {
+                    attempt.datagram_size as u32
+                }),
+            mtu_step_downs: c.mtu_step_downs,
         }
     }
 }

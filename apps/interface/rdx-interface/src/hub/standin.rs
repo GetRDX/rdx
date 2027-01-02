@@ -1152,6 +1152,50 @@ impl Bridge for Live {
         }
     }
 
+    fn ask_status_detailed(
+        &self,
+    ) -> Result<(Answer, Option<rdx_app_chrome::hub::TailscaleHealthInfo>), Fault> {
+        match self {
+            Self::Client(client) => Bridge::ask_status_detailed(client),
+            Self::StandIn(stand_in) => {
+                let answer = stand_in.ask(&Request::Status)?;
+                Ok((
+                    answer,
+                    Some(rdx_app_chrome::hub::TailscaleHealthInfo {
+                        found: true,
+                        running: true,
+                        causes: Vec::new(),
+                        shields_up: Some(false),
+                        route_all: Some(false),
+                        exit_node_active: false,
+                        peer_count: Some(2),
+                        granted_peer_count: Some(1),
+                        delegated_opt_in: false,
+                        lines: vec![rdx_words::interface::STAND_IN_TAILSCALE_LINE.to_owned()],
+                    }),
+                ))
+            }
+        }
+    }
+
+    fn tailscale_health(&self) -> Option<rdx_app_chrome::hub::TailscaleHealthInfo> {
+        match self {
+            Self::Client(client) => Bridge::tailscale_health(client),
+            Self::StandIn(_) => Some(rdx_app_chrome::hub::TailscaleHealthInfo {
+                found: true,
+                running: true,
+                causes: Vec::new(),
+                shields_up: Some(false),
+                route_all: Some(false),
+                exit_node_active: false,
+                peer_count: Some(2),
+                granted_peer_count: Some(1),
+                delegated_opt_in: false,
+                lines: vec![rdx_words::interface::STAND_IN_TAILSCALE_LINE.to_owned()],
+            }),
+        }
+    }
+
     fn ask_within(&self, request: &Request, limit: Duration) -> Result<Answer, Fault> {
         match self {
             Self::Client(client) => Bridge::ask_within(client, request, limit),

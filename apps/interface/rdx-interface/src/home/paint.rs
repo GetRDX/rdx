@@ -29,7 +29,7 @@ use rdx_app_chrome::device_sheet::can_list_apps;
 use rdx_app_chrome::home::{self as rules, HomeSection, Mark};
 use rdx_app_chrome::hub::{Page, Reading, local_network_state};
 use rdx_viewer_core::facade::{
-    DeviceGlyph, DeviceGroup, DeviceRow, LocalNetworkAlert, group_title,
+    DeviceGlyph, DeviceGroup, DeviceRow, LocalNetworkAlert, TailscaleFilterMode, group_title,
 };
 use rdx_words::{app, app_shell, interface};
 use std::ops::Deref;
@@ -81,6 +81,7 @@ pub(super) fn shows_computers(page: Page) -> bool {
 /// lead, which holds the row's words and sits beside the buttons, and each button.
 struct RowStops<'a> {
     lead: Option<&'a FocusHandle>,
+    track: Option<&'a FocusHandle>,
     go: Option<&'a FocusHandle>,
     apps: Option<&'a FocusHandle>,
     more: Option<&'a FocusHandle>,
@@ -809,6 +810,43 @@ impl Paint {
             Some(&home.list_controls.refresh),
             Some(press(cx, |home, window, cx| home.refresh_list(window, cx))),
         );
+        let active_mode = home
+            .directory
+            .as_ref()
+            .map_or(TailscaleFilterMode::All, |dir| dir.filter_mode());
+        let tracked_count = home.directory.as_ref().map_or(0, |dir| dir.tracked_count());
+        let filter_buttons: Vec<AnyElement> = TailscaleFilterMode::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, mode)| {
+                let base_label = rules::filter_mode_label(mode);
+                let label: SharedString =
+                    if mode == TailscaleFilterMode::Tracked && tracked_count > 0 {
+                        format!("{base_label} ({tracked_count})").into()
+                    } else {
+                        base_label.into()
+                    };
+                let look = if mode == active_mode {
+                    self.primary_button_look("bg/base")
+                } else {
+                    self.page_button_look()
+                };
+                let focus = home.list_controls.filter_modes.get(index);
+                let on_press = home.directory.is_some().then(|| {
+                    press(cx, move |home, _, cx| {
+                        home.set_tailscale_filter_mode(mode, cx)
+                    })
+                });
+                self.button_with(
+                    ("tailscale-filter", index),
+                    label.clone(),
+                    label,
+                    look,
+                    focus,
+                    on_press,
+                )
+            })
+            .collect();
         div()
             .flex()
             .flex_wrap()
@@ -822,6 +860,7 @@ impl Paint {
                     .min_w_0()
                     .child(self.search(home, window, cx)),
             )
+            .children(filter_buttons)
             .child(groups)
             .child(refresh)
             .children(paste)
@@ -1237,8 +1276,15 @@ impl Paint {
         let has_apps = device_sheet::STREAMS_ONE_APP && can_list_apps(row);
         let has_more = device_sheet::has_actions(row, home.offers_with(given.is_some()));
         let focus = home.row_focus.get(&row.id);
+        let is_tailscale = rules::is_tailscale_row(row);
+        let is_tracked = is_tailscale
+            && home
+                .directory
+                .as_ref()
+                .is_some_and(|dir| dir.is_tracked(row.id.clone()));
         let stops = RowStops {
             lead: focus.map(|f| &f.lead),
+            track: is_tailscale.then(|| focus.map(|f| &f.track)).flatten(),
             go: focus.map(|f| &f.go),
             apps: has_apps.then(|| focus.map(|f| &f.apps)).flatten(),
             more: has_more.then(|| focus.map(|f| &f.more)).flatten(),
@@ -1277,7 +1323,7 @@ impl Paint {
                 }),
             )
         })
-        .child(self.row_line(row, given, &shows, &stops, cx))
+        .child(self.row_line(row, given, is_tracked, &shows, &stops, cx))
         .children(
             self.join_line(row, given, &shows, &stops, home.told_lines.row(&row.id), cx)
                 .map(|line| self.recorded_line(home, &row.id, line)),
@@ -1286,17 +1332,11 @@ impl Paint {
         .into_any_element()
     }
 
-    /// A row's line: its words (the lead, named as the row is and the Tab stop that is the
-    /// window's handle `Home::row_focus`, which the window uses to know which row has the
-    /// keyboard; busy while the row connects, as the lead is what a screen reader reads when it
-    /// holds the keyboard), its status and its end, which wrap as one line. The lead is a
-    /// section, not a group: Orca says a focused panel (a group) only when nothing comes before
-    /// it, so a Tab into the row from the row above was said as the list alone, while it says a
-    /// focused section's name always.
     fn row_line(
         &self,
         row: &DeviceRow,
         given: Option<&str>,
+        is_tracked: bool,
         shows: &RowShows,
         stops: &RowStops,
         cx: &mut Context<Home>,
@@ -1373,7 +1413,7 @@ impl Paint {
             .py(size(ROW_PADDING))
             .child(words)
             .child(status)
-            .child(self.row_end(row, given, shows, stops, cx))
+            .child(self.row_end(row, given, is_tracked, shows, stops, cx))
             .into_any_element()
     }
 
@@ -1433,11 +1473,37 @@ impl Paint {
         &self,
         row: &DeviceRow,
         given: Option<&str>,
+        is_tracked: bool,
         shows: &RowShows,
         stops: &RowStops,
         cx: &mut Context<Home>,
     ) -> AnyElement {
         let more = self.more_slot(row, given, stops.more, cx);
+        let track = stops.track.map(|focus| {
+            let row_id = row.id.clone();
+            let row_name = row.name.clone();
+            let label = if is_tracked { "Tracked" } else { "Track" };
+            let spoken = format!(
+                "{} {}",
+                if is_tracked { "Untrack" } else { "Track" },
+                given.unwrap_or(&row.name)
+            );
+            let look = if is_tracked {
+                self.primary_button_look("bg/base")
+            } else {
+                self.page_button_look()
+            };
+            self.button_with(
+                "row-track",
+                label.into(),
+                spoken.into(),
+                look,
+                Some(focus),
+                Some(press(cx, move |home, _, cx| {
+                    home.toggle_tracked_device(&row_id, &row_name, cx)
+                })),
+            )
+        });
         if let Some(refusal) = &shows.refusal {
             return div()
                 .flex()
@@ -1457,6 +1523,7 @@ impl Paint {
                     .flex_1()
                     .min_w_0(),
                 )
+                .children(track)
                 .children(more)
                 .into_any_element();
         }
@@ -1490,7 +1557,8 @@ impl Paint {
         } else {
             end.flex_none()
         };
-        end.children(apps)
+        end.children(track)
+            .children(apps)
             .child(go)
             .children(more)
             .into_any_element()
@@ -1612,6 +1680,25 @@ impl Paint {
         // Their names say which computer, as Connect's does.
         let spoken =
             |label: &str| SharedString::from(format!("{label} {}", given.unwrap_or(&row.name)));
+        let quick_actions: Vec<AnyElement> = failure
+            .actions
+            .iter()
+            .enumerate()
+            .map(|(index, action)| {
+                let row_id = row_id.clone();
+                let action = *action;
+                let label = action.label();
+                self.button(
+                    ("failure-action", index),
+                    label.into(),
+                    spoken(label),
+                    self.page_button_look(),
+                    Some(press(cx, move |home, window, cx| {
+                        home.run_failure_action(&row_id, action, window, cx)
+                    })),
+                )
+            })
+            .collect();
         let retry = failure.can_retry.then(|| {
             let row_id = row_id.clone();
             self.button_with(
@@ -1656,7 +1743,6 @@ impl Paint {
                         .gap(size(self.metrics.space_s))
                         .child(self.mark(colour(failed.mark)))
                         .child(
-                            // A told live region, so a failure is said where it appears.
                             self.voiced_sentence(
                                 "failure",
                                 words,
@@ -1671,7 +1757,9 @@ impl Paint {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap(size(self.metrics.space_s))
+                        .children(quick_actions)
                         .children(retry)
                         .child(dismiss),
                 )

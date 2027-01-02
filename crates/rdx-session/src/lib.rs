@@ -1,5 +1,5 @@
 pub mod access;
-pub use access::Role;
+pub use access::{GrantedPolicy, ParsedCapability, PeerStanding, Role};
 mod availability;
 pub use availability::{AvailabilityClock, AvailabilityTiming};
 #[cfg(feature = "experimental-lan")]
@@ -45,8 +45,8 @@ pub mod still;
 mod tailscale;
 pub use tailscale::local::{
     find as find_local_tailscale, peer_paths, Answer, ApiEndpoint, Asked, Changes, EndpointRefusal,
-    LocalTailscale, NoAnswer, NoLocalTailscale, PeerPath, Peers, Proto, RelayRegion, Route,
-    Subject, TailscaleBackend, TailscaleSource, MAX_ANSWER,
+    LocalPrefs, LocalTailscale, NoAnswer, NoLocalTailscale, PeerPath, Peers, PingReport, Proto,
+    RelayRegion, Route, Subject, TailscaleBackend, TailscaleSource, MAX_ANSWER,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub use tailscale::TailscaleRefusal;

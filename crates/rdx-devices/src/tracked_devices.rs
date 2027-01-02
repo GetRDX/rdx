@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-const FILE_NAME: &str = "tracked-devices.json";
+pub const FILE_NAME: &str = "tracked-devices.json";
 const SCHEMA_VERSION: u8 = 1;
 /// Machines tracked at once.
 const MAX_ENTRIES: usize = 256;
@@ -126,6 +126,57 @@ pub fn change(dir: &Path, change: &Change) -> Result<Tracked, &'static str> {
         write(dir, &tracked).map_err(|_| NOT_SAVED)?;
     }
     Ok(tracked)
+}
+
+pub fn add(dir: &Path, node: &str, name: &str) -> Result<Tracked, &'static str> {
+    change(
+        dir,
+        &Change::Add {
+            node: node.to_owned(),
+            name: name.to_owned(),
+        },
+    )
+}
+
+pub fn remove(dir: &Path, node: &str) -> Result<Tracked, &'static str> {
+    change(
+        dir,
+        &Change::Remove {
+            node: node.to_owned(),
+        },
+    )
+}
+
+pub fn toggle(dir: &Path, node: &str, name: &str) -> Result<(Tracked, bool), &'static str> {
+    let current = read(dir).map_err(|_| UNCHANGED)?;
+    if current.contains(node) {
+        let updated = remove(dir, node)?;
+        Ok((updated, false))
+    } else {
+        let updated = add(dir, node, name)?;
+        Ok((updated, true))
+    }
+}
+
+pub fn state_dir() -> Result<std::path::PathBuf, &'static str> {
+    if let Some(path) = std::env::var_os("RDX_STATE_DIR") {
+        return Ok(std::path::PathBuf::from(path));
+    }
+    let home = || std::env::var_os("HOME").map(std::path::PathBuf::from);
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|p| std::path::PathBuf::from(p).join("rdx"))
+            .ok_or("Local application data directory is unavailable.")
+    } else if cfg!(target_os = "macos") {
+        home()
+            .map(|p| p.join("Library/Application Support/rdx"))
+            .ok_or("Home directory is unavailable.")
+    } else {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(|p| std::path::PathBuf::from(p).join("rdx"))
+            .or_else(|| home().map(|p| p.join(".local/state/rdx")))
+            .ok_or("State directory is unavailable.")
+    }
 }
 
 #[cfg(test)]
@@ -302,5 +353,20 @@ mod tests {
             assert_eq!(read(&state.0), Ok(Tracked::default()), "{bad:?}");
         }
         assert_eq!(fs::read_dir(&state.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn toggle_adds_and_removes_tracked_device() {
+        let state = TempDir::new();
+        let (tracked, now_tracked) = toggle(&state.0, "node-a", "Studio").unwrap();
+        assert!(now_tracked);
+        assert!(tracked.contains("node-a"));
+        let (tracked, now_tracked) = toggle(&state.0, "node-a", "Studio").unwrap();
+        assert!(!now_tracked);
+        assert!(!tracked.contains("node-a"));
+        let added = super::add(&state.0, "node-b", "Den").unwrap();
+        assert!(added.contains("node-b"));
+        let removed = super::remove(&state.0, "node-b").unwrap();
+        assert!(removed.is_empty());
     }
 }

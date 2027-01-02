@@ -26,7 +26,10 @@ use super::{
     listed, Ask, Directory, Holding, Loaded, Nearby, NearbyHost, Pace, Probe, Read, Search, Sources,
 };
 use crate::clock;
-use crate::facade::{DirectoryError, DirectoryEvents, LogCategory, PairingState, PlatformServices};
+use crate::facade::{
+    DirectoryError, DirectoryEvents, LogCategory, PairingState, PlatformServices,
+    TailscaleFilterMode,
+};
 use crate::log::Log;
 use crate::pairing::{
     self, Entry, Known, Opening, Remembered, CHECK_OPENS_WITHIN, PAIRING_OPENS_WITHIN,
@@ -38,7 +41,7 @@ use rdx_devices::discovery::{
 };
 use rdx_devices::rows::{self, Group, SourceKind, StatusKind};
 use rdx_devices::settle::{follow, rows_loaded, settle_answer};
-use rdx_devices::tracked_devices::Tracked;
+use rdx_devices::tracked_devices::{self, Change as TrackedChange, Tracked};
 use rdx_devices::updates::{forward, REFRESH_INTERVAL};
 use rdx_session::lan::discovery::{
     eligible_route, Browser, LocalNetwork, LocalNetworkWatch, Record, Snapshot,
@@ -178,6 +181,7 @@ struct Halfway {
 struct Machines {
     devices: Vec<rows::DeviceRow>,
     tailscale: Option<String>,
+    tracked: Tracked,
 }
 
 enum Done {
@@ -313,7 +317,13 @@ impl Worker {
         // Read here, on the directory's thread, before the first rows are given. The shell
         // is told at once, so that its filter follows them while no pass has read the list.
         let saved = seen.as_deref().map(device_groups::load);
-        if saved.is_some_and(|hidden| directory.hold_hidden(hidden)) {
+        let mut notify = saved.is_some_and(|hidden| directory.hold_hidden(hidden));
+        let tracked = load_tracked(seen.as_deref());
+        if !tracked.is_empty() {
+            notify |= directory.hold_tracked(tracked);
+            notify |= directory.hold_filter_mode(TailscaleFilterMode::Tracked);
+        }
+        if notify {
             events.on_rows();
         }
         Self {
@@ -390,19 +400,14 @@ impl Worker {
         }
     }
 
-    /// Follows the changes of the local Tailscale the lookup gives as the directory starts.
-    /// One asked through its command gives none, and where none is asked there is nothing
-    /// to follow: the timed pass is then the whole mechanism.
     fn follow_changes(&self) {
         let (sources, ticked) = (self.sources.clone(), self.ticked.clone());
-        tokio::spawn(async move {
-            let Ok(Ok(tailscale)) = spawn_blocking(move || sources.tailscale()).await else {
-                return;
-            };
-            // The subscription is a task on the runtime that asked for it: this one.
-            let changes = tailscale.changes();
-            forward(changes, move || ticked.send(()).is_ok()).await;
-        });
+        tokio::spawn(follow_changes_with(
+            sources,
+            ticked,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        ));
     }
 
     fn start(&mut self, read: Read) {
@@ -415,8 +420,12 @@ impl Worker {
                 let unasked = self.refusing.unasked(Instant::now());
                 let was_offline = self.offline_machines();
                 let (sources, seen) = (self.sources.clone(), self.seen.clone());
+                let mode = self.directory.filter_mode();
+                let cached_tracked = self.directory.tracked();
                 let job = self.jobs.spawn(async move {
-                    let reading = move || read_tailnet(sources, unasked, was_offline, seen);
+                    let reading = move || {
+                        read_tailnet(sources, unasked, was_offline, seen, mode, cached_tracked)
+                    };
                     Done::Tailnet(spawn_blocking(reading).await.ok().flatten())
                 });
                 self.reading = Some((job.id(), Read::Tailnet));
@@ -544,8 +553,11 @@ impl Worker {
         });
         let unasked = self.refusing.unasked(Instant::now());
         let (sources, seen) = (self.sources.clone(), self.seen.clone());
+        let mode = self.directory.filter_mode();
+        let cached_tracked = self.directory.tracked();
         let job = self.jobs.spawn(async move {
-            let reading = move || read_machines(sources, unasked, own, seen, saved);
+            let reading =
+                move || read_machines(sources, unasked, own, seen, saved, mode, cached_tracked);
             Done::Pass(spawn_blocking(reading).await.ok().flatten())
         });
         self.reading = Some((job.id(), Read::Pass));
@@ -631,7 +643,9 @@ impl Worker {
         let Machines {
             mut devices,
             tailscale,
+            tracked,
         } = machines;
+        let tracked_changed = self.directory.hold_tracked(tracked);
         let now = Instant::now();
         let asking = (&mut self.refusing, &self.let_in);
         rows_loaded(&mut devices, asking, self.passes, now);
@@ -646,6 +660,9 @@ impl Worker {
             unchecked,
         };
         self.publish(true);
+        if tracked_changed {
+            self.events.on_rows();
+        }
     }
 
     /// A pass could not read the list. The rows stay as they were, and the shell is told
@@ -759,6 +776,8 @@ impl Worker {
             }
             Ask::LetIn(row) => self.let_in(&row),
             Ask::Hide(group, hidden) => self.hide(group, hidden),
+            Ask::FilterMode(mode) => self.set_filter_mode(mode),
+            Ask::ToggleTracked { row_id, name } => self.toggle_tracked(&row_id, &name),
             Ask::Hold(true) => self.hold(),
             Ask::Hold(false) => self.release(),
             // The loop ends on it before it comes here.
@@ -797,6 +816,48 @@ impl Worker {
             None => {}
         }
         self.events.on_rows();
+    }
+
+    fn set_filter_mode(&mut self, mode: TailscaleFilterMode) {
+        self.directory.hold_filter_mode(mode);
+        self.events.on_rows();
+        self.pace.asked(clock::now());
+    }
+
+    fn toggle_tracked(&mut self, row_id: &str, name: &str) {
+        let Some(node) = discovery::tailscale_node(row_id) else {
+            return;
+        };
+        let updated = match self.seen.as_deref() {
+            Some(dir) => match tracked_devices::toggle(dir, node, name) {
+                Ok((tracked, _)) => tracked,
+                Err(_) => {
+                    self.log
+                        .notice(LogCategory::Session, "tracked devices not saved".to_owned());
+                    return;
+                }
+            },
+            None => {
+                let mut current = self.directory.tracked();
+                let change = if current.contains(node) {
+                    TrackedChange::Remove {
+                        node: node.to_owned(),
+                    }
+                } else {
+                    TrackedChange::Add {
+                        node: node.to_owned(),
+                        name: name.to_owned(),
+                    }
+                };
+                if current.apply(&change).is_err() {
+                    return;
+                }
+                current
+            }
+        };
+        self.directory.hold_tracked(updated);
+        self.events.on_rows();
+        self.pace.asked(clock::now());
     }
 
     /// A join the shell started is pending: no pass has the store until it ends. A check that
@@ -1001,24 +1062,97 @@ async fn read_unlocked(
     }
 }
 
-/// The second half of a pass, by the library's own calls in the library's order: the list,
-/// the saved pairings merged in, then the sort. It runs a runtime of its own, so it is
-/// called on a thread that is in none.
+fn load_tracked(seen: Option<&std::path::Path>) -> Tracked {
+    seen.and_then(|dir| tracked_devices::read(dir).ok())
+        .unwrap_or_default()
+}
+
+fn effective_tracked(seen: Option<&std::path::Path>, cached: Tracked) -> Tracked {
+    match seen {
+        Some(dir) => tracked_devices::read(dir).unwrap_or(cached),
+        None => cached,
+    }
+}
+
+fn probe_tracked_for(mode: TailscaleFilterMode, tracked: &Tracked) -> Tracked {
+    match mode {
+        TailscaleFilterMode::All => Tracked::default(),
+        TailscaleFilterMode::Tracked | TailscaleFilterMode::RdxHosts => tracked.clone(),
+    }
+}
+
+async fn follow_changes_with(
+    sources: Arc<dyn Sources>,
+    ticked: mpsc::UnboundedSender<()>,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+) {
+    let mut backoff = initial_backoff;
+    let mut was_missing = false;
+    loop {
+        if ticked.is_closed() {
+            return;
+        }
+        let lookup = sources.clone();
+        let found = spawn_blocking(move || lookup.tailscale()).await;
+        match found {
+            Ok(Ok(tailscale)) => {
+                backoff = initial_backoff;
+                if was_missing {
+                    was_missing = false;
+                    if ticked.send(()).is_err() {
+                        return;
+                    }
+                }
+                let changes = tailscale.changes();
+                let tx = ticked.clone();
+                tokio::select! {
+                    biased;
+                    () = ticked.closed() => return,
+                    () = forward(changes, move || tx.send(()).is_ok()) => {}
+                }
+            }
+            Ok(Err(_)) => {
+                was_missing = true;
+            }
+            Err(_) => return,
+        }
+        let wait = backoff;
+        backoff = backoff.saturating_mul(2).min(max_backoff);
+        tokio::select! {
+            biased;
+            () = ticked.closed() => return,
+            () = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
 fn read_machines(
     sources: Arc<dyn Sources>,
     unasked: Vec<String>,
     own: Vec<IpAddr>,
     seen: Option<PathBuf>,
     saved: io::Result<SavedLan>,
+    mode: TailscaleFilterMode,
+    cached_tracked: Tracked,
 ) -> Option<Machines> {
     let tailscale = sources.tailscale().map(discovery::read_once);
     let none = tailscale.as_ref().err().cloned();
     let asked = tailscale.as_ref().ok().cloned();
     let probe = checks(sources, &tailscale);
-    // The app tracks no machines and keeps no remembered history: it has no root for them.
-    let (tracked, history) = (Tracked::default(), LoadedHistory::default());
-    let seen = seen.as_deref();
-    let listed = discovery::list(&tracked, &unasked, tailscale, &own, seen, history, probe);
+    let seen_path = seen.as_deref();
+    let tracked = effective_tracked(seen_path, cached_tracked);
+    let probe_tracked = probe_tracked_for(mode, &tracked);
+    let history = LoadedHistory::default();
+    let listed = discovery::list(
+        &probe_tracked,
+        &unasked,
+        tailscale,
+        &own,
+        seen_path,
+        history,
+        probe,
+    );
     let mut report = listed.ok()?;
     discovery::merge_owner_devices(&mut report, saved);
     discovery::sort_devices(&mut report.devices);
@@ -1030,11 +1164,10 @@ fn read_machines(
     Some(Machines {
         tailscale: said_of_tailscale(none, asked, has_machines),
         devices,
+        tracked,
     })
 }
 
-/// The status check of each machine of a pass, through the Tailscale the pass read its
-/// machines from. A pass without one has no machine to check.
 fn checks(
     sources: Arc<dyn Sources>,
     tailscale: &Result<Arc<dyn LocalTailscale>, NoProgram>,
@@ -1046,9 +1179,6 @@ fn checks(
     }
 }
 
-/// What stands in the Tailscale group's place where no machine is listed: why no Tailscale
-/// is asked, in the one pair of sentences every surface says it in, or what the one that
-/// was asked says of itself. None where it runs: the group is then only empty.
 fn said_of_tailscale(
     none: Option<NoProgram>,
     asked: Option<Arc<dyn LocalTailscale>>,
@@ -1061,6 +1191,12 @@ fn said_of_tailscale(
         return Some(none.lines().join(" "));
     }
     let status = discovery::read_status(Ok(asked?));
+    if let Ok(bytes) = &status {
+        let causes = status_cause_lines(bytes);
+        if !causes.is_empty() {
+            return Some(causes.join(" "));
+        }
+    }
     match discovery::tailscale_state_from(&status) {
         TailscaleState::Running => None,
         TailscaleState::NotRunning => Some(TAILSCALE_NOT_RUNNING.to_owned()),
@@ -1071,25 +1207,270 @@ fn said_of_tailscale(
     }
 }
 
-/// One status read for a change of the local Tailscale, by the library's own call. It runs
-/// a runtime of its own, so it is called on a thread that is in none.
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<JsonValue> {
+        if depth > 64 {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => self.parse_string().map(JsonValue::String),
+            b't' => self.eat(b"true").then_some(JsonValue::Bool(true)),
+            b'f' => self.eat(b"false").then_some(JsonValue::Bool(false)),
+            b'n' => self.eat(b"null").then_some(JsonValue::Null),
+            b'-' | b'0'..=b'9' => self.parse_number().map(JsonValue::Number),
+            _ => None,
+        }
+    }
+
+    fn eat(&mut self, expected: &[u8]) -> bool {
+        if self.bytes.get(self.pos..self.pos + expected.len()) == Some(expected) {
+            self.pos += expected.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.peek()? != b'"' {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = self.bytes.get(self.pos..self.pos + 4)?;
+                            let hex_str = std::str::from_utf8(hex).ok()?;
+                            let code = u32::from_str_radix(hex_str, 16).ok()?;
+                            self.pos += 4;
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                0x00..=0x1f => return None,
+                _ if b < 0x80 => out.push(char::from(b)),
+                _ => {
+                    let start = self.pos - 1;
+                    let rest = std::str::from_utf8(&self.bytes[start..]).ok()?;
+                    let ch = rest.chars().next()?;
+                    self.pos = start + ch.len_utf8();
+                    out.push(ch);
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<f64> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let mut digits = false;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+            digits = true;
+        }
+        if !digits {
+            return None;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()?
+            .parse::<f64>()
+            .ok()
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<JsonValue> {
+        self.pos += 1;
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b']' => {
+                    self.pos += 1;
+                    return Some(JsonValue::Array(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<JsonValue> {
+        self.pos += 1;
+        let mut fields = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(JsonValue::Object(fields));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek()? != b':' {
+                return None;
+            }
+            self.pos += 1;
+            let value = self.parse_value(depth)?;
+            fields.push((key, value));
+            self.skip_ws();
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Some(JsonValue::Object(fields));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn object_field<'a>(fields: &'a [(String, JsonValue)], name: &str) -> Option<&'a JsonValue> {
+    fields
+        .iter()
+        .rev()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value)
+}
+
+fn status_cause_lines(bytes: &[u8]) -> Vec<&'static str> {
+    let mut parser = JsonParser::new(bytes);
+    let Some(JsonValue::Object(root)) = parser.parse_value(0) else {
+        return Vec::new();
+    };
+    let mut causes = Vec::new();
+    if let Some(JsonValue::String(state)) = object_field(&root, "BackendState") {
+        match state.as_str() {
+            "Stopped" => causes.push("Tailscale is stopped on this computer."),
+            "NeedsLogin" => causes.push("Tailscale is signed out on this computer."),
+            "NeedsMachineAuth" => {
+                causes.push("Tailscale is waiting for approval on this computer.");
+            }
+            _ => {}
+        }
+    }
+    if let Some(JsonValue::Object(local)) = object_field(&root, "Self") {
+        if matches!(object_field(local, "Expired"), Some(JsonValue::Bool(true))) {
+            causes.push("This computer's Tailscale key has expired.");
+        }
+        if matches!(object_field(local, "Tags"), Some(JsonValue::Array(tags)) if !tags.is_empty()) {
+            causes.push("This computer is a tagged Tailscale device, so no RDX host lets it in and it lets nobody in.");
+        }
+        if matches!(object_field(local, "Sharer"), Some(JsonValue::Number(sharer)) if *sharer != 0.0)
+        {
+            causes.push("This computer is a shared Tailscale device, so no RDX host lets it in and it lets nobody in.");
+        }
+    }
+    causes
+}
+
 fn read_tailnet(
     sources: Arc<dyn Sources>,
     unasked: Vec<String>,
     was_offline: BTreeSet<String>,
     seen: Option<PathBuf>,
+    mode: TailscaleFilterMode,
+    cached_tracked: Tracked,
 ) -> Option<TailnetUpdate> {
     let tailscale = sources.tailscale().map(discovery::read_once);
     let probe = checks(sources, &tailscale);
-    let tracked = Tracked::default();
-    let seen = seen.as_deref();
-    discovery::tailnet_update(&tracked, &unasked, &was_offline, tailscale, seen, probe).ok()
+    let seen_path = seen.as_deref();
+    let tracked = effective_tracked(seen_path, cached_tracked);
+    let probe_tracked = probe_tracked_for(mode, &tracked);
+    discovery::tailnet_update(
+        &probe_tracked,
+        &unasked,
+        &was_offline,
+        tailscale,
+        seen_path,
+        probe,
+    )
+    .ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rdx_session::lan::discovery::POLICY_DENIED;
+    use rdx_session::{Answer, Asked, Changes, NoAnswer, Peers, Proto, Subject};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn snapshot(records: usize, partial: bool, error: Option<i32>) -> Snapshot {
         let record = |id| Record {
@@ -1104,6 +1485,122 @@ mod tests {
             partial,
             error,
         }
+    }
+
+    struct StubTailscale {
+        status: Vec<u8>,
+        rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl LocalTailscale for StubTailscale {
+        fn status(&self, _: Peers) -> Asked<'_, Answer> {
+            Box::pin(std::future::ready(Answer::new(self.status.clone())))
+        }
+
+        fn whois(&self, _: Proto, _: Subject) -> Asked<'_, Answer> {
+            Box::pin(std::future::ready(Err(NoAnswer::DaemonUnavailable)))
+        }
+
+        fn changes(&self) -> Changes {
+            match self.rx.lock().unwrap().take() {
+                Some(rx) => Changes::new(rx),
+                None => Changes::none(),
+            }
+        }
+    }
+
+    struct FlakySources {
+        attempts: AtomicUsize,
+        fail_until: usize,
+        rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl Sources for FlakySources {
+        fn tailscale(&self) -> Result<Arc<dyn LocalTailscale>, NoProgram> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt < self.fail_until {
+                return Err(NoProgram::NotFound);
+            }
+            let rx = self.rx.lock().unwrap().take();
+            Ok(Arc::new(StubTailscale {
+                status: br#"{"BackendState":"Running"}"#.to_vec(),
+                rx: Mutex::new(rx),
+            }))
+        }
+
+        fn probe(&self, _: PublicTarget, _: Arc<dyn LocalTailscale>) -> Probe {
+            Box::pin(std::future::ready(Err(Error::DaemonUnavailable)))
+        }
+
+        fn nearby(&self) -> Nearby {
+            Nearby {
+                hosts: Vec::new(),
+                search: Search::Whole,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn supervised_follow_changes_recovers_after_startup_failure_and_forwards_ticks() {
+        let (bus_tx, bus_rx) = mpsc::channel(1);
+        let (tick_tx, mut tick_rx) = mpsc::unbounded_channel();
+        let sources = Arc::new(FlakySources {
+            attempts: AtomicUsize::new(0),
+            fail_until: 2,
+            rx: Mutex::new(Some(bus_rx)),
+        });
+        let handle = tokio::spawn(follow_changes_with(
+            sources.clone(),
+            tick_tx,
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+        ));
+        let recovered = tokio::time::timeout(Duration::from_secs(2), tick_rx.recv()).await;
+        assert_eq!(recovered.unwrap(), Some(()));
+        assert!(sources.attempts.load(Ordering::SeqCst) >= 3);
+        bus_tx.send(()).await.unwrap();
+        let change_tick = tokio::time::timeout(Duration::from_secs(2), tick_rx.recv()).await;
+        assert_eq!(change_tick.unwrap(), Some(()));
+        drop(tick_rx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[test]
+    fn said_of_tailscale_surfaces_tagged_shared_key_expired_and_backend_states() {
+        let ask = |json: &str| {
+            let ts: Arc<dyn LocalTailscale> = Arc::new(StubTailscale {
+                status: json.as_bytes().to_vec(),
+                rx: Mutex::new(None),
+            });
+            said_of_tailscale(None, Some(ts), false)
+        };
+        let tagged =
+            ask(r#"{"BackendState":"Running","Self":{"ID":"s","UserID":1,"Tags":["tag:dev"]}}"#)
+                .expect("tagged cause");
+        assert!(tagged.contains("tagged"));
+
+        let shared = ask(r#"{"BackendState":"Running","Self":{"ID":"s","UserID":1,"Sharer":42}}"#)
+            .expect("shared cause");
+        assert!(shared.contains("shared"));
+
+        let expired =
+            ask(r#"{"BackendState":"Running","Self":{"ID":"s","UserID":1,"Expired":true}}"#)
+                .expect("expired cause");
+        assert!(expired.contains("expired"));
+
+        let signed_out = ask(r#"{"BackendState":"NeedsLogin"}"#).expect("signed out");
+        assert!(signed_out.contains("signed out"));
+
+        let approval = ask(r#"{"BackendState":"NeedsMachineAuth"}"#).expect("approval");
+        assert!(approval.contains("approval"));
+
+        let stopped = ask(r#"{"BackendState":"Stopped"}"#).expect("stopped");
+        assert!(stopped.contains("stopped"));
+
+        let healthy = ask(
+            r#"{"BackendState":"Running","Self":{"ID":"s","UserID":1,"Expired":false,"Tags":[],"Sharer":0}}"#,
+        );
+        assert_eq!(healthy, None);
     }
 
     /// The check says what an empty or incomplete search cannot: that macOS has not been

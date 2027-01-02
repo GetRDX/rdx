@@ -9,31 +9,69 @@ use rdx_control::app_bridge::{AppId, JoinEvent, JoinFailure, JoinTarget};
 use rdx_control::client_owner::wire::{self, OPEN_DISPLAYS};
 use rdx_words::app_bridge as words;
 
-use crate::installed_viewer::{failed_as, join_typed, JoinFront};
+use crate::installed_viewer::{
+    failed_as, join_typed_detailed, JoinFailureDetail, JoinFront, TailscaleFailureKind,
+};
 
-/// Active in-process join stream. Dropping it cancels any join still in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailedJoinEvent {
+    Preparing,
+    Launching,
+    HandedOver,
+    Failed(JoinFailureDetail),
+}
+
+impl DetailedJoinEvent {
+    pub fn into_join_event(self) -> JoinEvent {
+        match self {
+            Self::Preparing => JoinEvent::Preparing,
+            Self::Launching => JoinEvent::Launching,
+            Self::HandedOver => JoinEvent::HandedOver,
+            Self::Failed(detail) => JoinEvent::Failed { kind: detail.kind },
+        }
+    }
+}
+
 pub struct JoinStream {
-    rx: mpsc::Receiver<JoinEvent>,
+    rx: mpsc::Receiver<DetailedJoinEvent>,
     stop: Arc<AtomicBool>,
     stopper_taken: bool,
     is_over: bool,
+    last_failure_detail: Option<JoinFailureDetail>,
 }
 
 impl JoinStream {
-    /// Blocks until the next [`JoinEvent`]; returns `None` once the join has ended.
     pub fn next_event(&mut self) -> Option<JoinEvent> {
+        self.next_detailed_event()
+            .map(DetailedJoinEvent::into_join_event)
+    }
+
+    pub fn next_detailed_event(&mut self) -> Option<DetailedJoinEvent> {
         if self.is_over {
             return None;
         }
         let event = self.rx.recv().ok()?;
-        if matches!(event, JoinEvent::HandedOver | JoinEvent::Failed { .. }) {
-            self.is_over = true;
+        match event {
+            DetailedJoinEvent::HandedOver => {
+                self.is_over = true;
+            }
+            DetailedJoinEvent::Failed(detail) => {
+                self.is_over = true;
+                self.last_failure_detail = Some(detail);
+            }
+            DetailedJoinEvent::Preparing | DetailedJoinEvent::Launching => {}
         }
         Some(event)
     }
 
-    /// Returns a non-blocking cancellation handle for another thread. Dropping it unused cancels
-    /// the join too.
+    pub fn last_failure_detail(&self) -> Option<JoinFailureDetail> {
+        self.last_failure_detail
+    }
+
+    pub fn last_tailscale_failure(&self) -> Option<TailscaleFailureKind> {
+        self.last_failure_detail.and_then(|detail| detail.tailscale)
+    }
+
     pub fn stopper(&mut self) -> Option<JoinStop> {
         if self.stopper_taken {
             return None;
@@ -51,7 +89,6 @@ impl Drop for JoinStream {
     }
 }
 
-/// Non-blocking handle that cancels an active [`JoinStream`] from another thread.
 pub struct JoinStop {
     stop: Arc<AtomicBool>,
 }
@@ -68,8 +105,6 @@ impl Drop for JoinStop {
     }
 }
 
-/// Starts joining `target` (on `display` or streaming `app`) in-process on a background thread.
-/// Refuses an out-of-range display or a request naming both a display and an app.
 pub fn start(
     target: &JoinTarget,
     display: Option<u8>,
@@ -89,17 +124,17 @@ pub fn start(
     std::thread::Builder::new()
         .name("rdx-ops-join".into())
         .spawn(move || {
-            if tx.send(JoinEvent::Preparing).is_err() {
+            if tx.send(DetailedJoinEvent::Preparing).is_err() {
                 return;
             }
             let mut front = InProcessFront {
                 stop: &worker_stop,
                 tx: &tx,
             };
-            let ended = join_typed(&target, display, app.as_ref(), &mut front);
+            let ended = join_typed_detailed(&target, display, app.as_ref(), &mut front);
             let last = match ended {
-                Ok(()) => JoinEvent::HandedOver,
-                Err(kind) => JoinEvent::Failed { kind },
+                Ok(()) => DetailedJoinEvent::HandedOver,
+                Err(detail) => DetailedJoinEvent::Failed(detail),
             };
             let _ = tx.send(last);
         })
@@ -110,12 +145,13 @@ pub fn start(
         stop,
         stopper_taken: false,
         is_over: false,
+        last_failure_detail: None,
     })
 }
 
 struct InProcessFront<'a> {
     stop: &'a AtomicBool,
-    tx: &'a mpsc::Sender<JoinEvent>,
+    tx: &'a mpsc::Sender<DetailedJoinEvent>,
 }
 
 impl JoinFront for InProcessFront<'_> {
@@ -150,7 +186,7 @@ impl JoinFront for InProcessFront<'_> {
 
     fn launching(&mut self) -> io::Result<()> {
         self.tx
-            .send(JoinEvent::Launching)
+            .send(DetailedJoinEvent::Launching)
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
     }
 }

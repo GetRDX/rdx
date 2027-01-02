@@ -1058,6 +1058,13 @@ impl DirectSession {
         self.controller.set_capture(capture);
     }
 
+    pub fn set_host_tailscale_route(
+        &mut self,
+        route: Option<rdx_direct_media::host::TailscaleRoute>,
+    ) {
+        self.controller.set_host_tailscale_route(route);
+    }
+
     /// The newest SetQuality's long edge in permille of the display's native long edge, once.
     pub fn take_quality_scale(&mut self) -> Option<u16> {
         self.quality_scale.take()

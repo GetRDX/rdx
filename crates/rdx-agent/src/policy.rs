@@ -85,6 +85,11 @@ impl Policy {
             ),
             Unnamed::Refused(sentence) => sentence,
         })?;
+        if row_disallows_mcp(&named.row) {
+            return Err(format!(
+                "{host} does not allow MCP access under its Tailscale capability grant."
+            ));
+        }
         if is_row_allowed(&entries, &named.row) {
             return Ok(named.join);
         }
@@ -133,6 +138,21 @@ impl Policy {
     }
 }
 
+fn row_disallows_mcp(row: &Value) -> bool {
+    let Some(object) = row.as_object() else {
+        return false;
+    };
+    if object.get("allow_mcp").and_then(Value::as_bool) == Some(false) {
+        return true;
+    }
+    object
+        .get("granted_policy")
+        .and_then(Value::as_object)
+        .and_then(|policy| policy.get("allow_mcp"))
+        .and_then(Value::as_bool)
+        == Some(false)
+}
+
 /// Whether an entry of the allowlist allows `row`: one that is its name exactly, case
 /// included (two machines' names may differ only in case), its id, or its join target, an
 /// address also when written another way. A Tailscale machine's row is allowed by each of its
@@ -140,6 +160,9 @@ impl Policy {
 /// `list_hosts` and `connect` ask this, so they cannot disagree. A row with no join target
 /// is never allowed: `connect` cannot join it, so `list_hosts` must not say it may.
 fn is_row_allowed(entries: &[String], row: &Value) -> bool {
+    if row_disallows_mcp(row) {
+        return false;
+    }
     let Some(row) = row.as_object() else {
         return false;
     };

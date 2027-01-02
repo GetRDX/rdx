@@ -57,28 +57,151 @@ pub fn read_status() -> Result<Vec<u8>, Unread> {
     rdx_devices::discovery::read_status(tailscale())
 }
 
-fn read_status_with_source() -> (Option<TailscaleSource>, Result<Vec<u8>, Unread>) {
+struct LocalStatusRead {
+    source: Option<TailscaleSource>,
+    local: Option<Arc<dyn LocalTailscale>>,
+    status: Result<Vec<u8>, Unread>,
+}
+
+fn read_status_with_local() -> LocalStatusRead {
     match lookup() {
-        Ok((source, local)) => (Some(source), rdx_devices::discovery::read_status(Ok(local))),
-        Err(none) => (None, Err(none.into())),
+        Ok((source, local)) => {
+            let status = rdx_devices::discovery::read_status(Ok(Arc::clone(&local)));
+            LocalStatusRead {
+                source: Some(source),
+                local: Some(local),
+                status,
+            }
+        }
+        Err(none) => LocalStatusRead {
+            source: None,
+            local: None,
+            status: Err(none.into()),
+        },
     }
 }
 
-/// What `rdx doctor` reports of the local Tailscale.
 pub struct TailscaleReport {
     pub state: TailscaleState,
-    /// Why no program was asked, where none was.
     pub no_program: Option<NoProgram>,
-    /// How the Tailscale was asked, where one was found to ask.
     pub source: Option<TailscaleSource>,
-    /// What the status that was read establishes. None where none was read.
     pub facts: Option<Facts>,
+    pub prefs: Option<crate::local_facts::PrefsReport>,
+    pub grants: Option<crate::local_facts::GrantsReport>,
+}
+
+pub fn read_prefs(local: &dyn LocalTailscale) -> Option<rdx_session::LocalPrefs> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    runtime
+        .block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), local.prefs()).await
+        })
+        .ok()?
+        .ok()
+}
+
+pub fn read_grants_summary(
+    local: Arc<dyn LocalTailscale>,
+) -> Option<crate::local_facts::GrantsReport> {
+    let reading = rdx_devices::discovery::tailnet::read_with(local).ok()?;
+    let peers: Vec<&_> = reading.tailnet.peers.iter().collect();
+    let capabilities = reading.capabilities(&peers);
+    let granted_peers = capabilities
+        .into_iter()
+        .filter(|cap| {
+            matches!(
+                cap,
+                Some(
+                    rdx_session::access::Capability::LegacyFull
+                        | rdx_session::access::Capability::Structured(_)
+                )
+            )
+        })
+        .count();
+    let delegated_opt_in = if state_dir_override().is_some() {
+        false
+    } else {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            rdx_session::access::delegated::installed().is_allowed()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            false
+        }
+    };
+    Some(crate::local_facts::GrantsReport::new(
+        granted_peers,
+        peers.len(),
+        delegated_opt_in,
+    ))
+}
+
+pub fn ping_device(device: &str) -> crate::local_facts::PingSummary {
+    let local = match tailscale() {
+        Ok(local) => local,
+        Err(none) => return crate::local_facts::PingSummary::failed(none.lines().join(" ")),
+    };
+    let status = match rdx_devices::discovery::read_status(Ok(Arc::clone(&local))) {
+        Ok(bytes) => bytes,
+        Err(unread) => return crate::local_facts::PingSummary::failed(unread.to_string()),
+    };
+    let target = match rdx_session::PublicTarget::from_status(&status, device) {
+        Ok(target) => target,
+        Err(error) => return crate::local_facts::PingSummary::failed(error.to_string()),
+    };
+    let Some(ip) = target
+        .endpoints()
+        .first()
+        .map(|endpoint| endpoint.socket_addr().ip())
+    else {
+        return crate::local_facts::PingSummary::failed("no Tailscale address found for device");
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return crate::local_facts::PingSummary::failed("could not start ping runtime");
+    };
+    match runtime.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(6), local.ping(ip)).await
+    }) {
+        Ok(Ok(report)) => crate::local_facts::PingSummary::of(&report),
+        Ok(Err(_)) => crate::local_facts::PingSummary::failed(
+            "local Tailscale ping is unavailable on this backend",
+        ),
+        Err(_) => crate::local_facts::PingSummary::failed("timed out waiting for ping response"),
+    }
 }
 
 pub fn tailscale_state() -> TailscaleReport {
-    let (source, read) = read_status_with_source();
+    let LocalStatusRead {
+        source,
+        local,
+        status: read,
+    } = read_status_with_local();
     let state = rdx_devices::discovery::tailscale_state_from(&read);
     let facts = read.as_deref().ok().map(Facts::of);
+    let (prefs, grants) = match local {
+        Some(local) if state == TailscaleState::Running => {
+            let prefs = read_prefs(local.as_ref()).map(|p| crate::local_facts::PrefsReport::of(&p));
+            let has_blocker = facts.as_ref().is_some_and(|f| !f.causes.is_empty());
+            let grants = if has_blocker {
+                None
+            } else {
+                read_grants_summary(local)
+            };
+            (prefs, grants)
+        }
+        Some(local) => (
+            read_prefs(local.as_ref()).map(|p| crate::local_facts::PrefsReport::of(&p)),
+            None,
+        ),
+        None => (None, None),
+    };
     let no_program = match read {
         Err(Unread::NoProgram(none)) => Some(none),
         Err(Unread::Failed(_)) | Ok(_) => None,
@@ -88,6 +211,8 @@ pub fn tailscale_state() -> TailscaleReport {
         no_program,
         source,
         facts,
+        prefs,
+        grants,
     }
 }
 

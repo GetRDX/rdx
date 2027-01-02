@@ -4,8 +4,20 @@
 //! generated types print them whole).
 
 use rdx_viewer_core::facade::{
-    DeviceGroup, DeviceRow, DeviceStatus, GroupNotice, HiddenGroup, Target,
+    DeviceGroup, DeviceRow, DeviceStatus, GroupNotice, HiddenGroup, TailscaleFilterMode, Target,
 };
+
+pub fn filter_mode_label(mode: TailscaleFilterMode) -> &'static str {
+    match mode {
+        TailscaleFilterMode::All => "All",
+        TailscaleFilterMode::Tracked => "Tracked",
+        TailscaleFilterMode::RdxHosts => "RDX Hosts",
+    }
+}
+
+pub fn is_tailscale_row(row: &DeviceRow) -> bool {
+    row.id.starts_with("tailscale:")
+}
 
 /// One group of the list as drawn: the lines that stand in its place, then its rows.
 #[derive(Clone, PartialEq, Eq)]

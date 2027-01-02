@@ -316,10 +316,7 @@ fn the_fields_name_holds_still_while_it_has_the_keyboard() {
 /// Retry; only a row that still offers Pair opens the sheet.
 #[test]
 fn a_press_pairs_only_a_row_the_directory_still_offers_to_pair() {
-    let refused = |sentence: &str| ConnectState::Failed {
-        sentence: sentence.to_owned(),
-        can_retry: false,
-    };
+    let refused = |sentence: &str| ConnectState::failed(sentence, false);
     let target = Target::Tailscale {
         device: "studio".to_owned(),
     };

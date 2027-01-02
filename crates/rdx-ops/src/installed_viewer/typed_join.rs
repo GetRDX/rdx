@@ -7,33 +7,47 @@
 //! no step reads a target any other way than its kind says.
 
 use super::{
-    app_found, app_possible, failure_kind, join_once, joined_for, lan_address, on_tailscale,
-    resolve, this_computer, JoinFront, Joined, SavedHost, Showing, Typed,
+    app_found, app_possible, failure_detail, join_once, joined_for, lan_address, on_tailscale,
+    resolve, this_computer, JoinFailureDetail, JoinFront, Joined, SavedHost, Showing,
+    TailscaleFailureKind, Typed,
 };
+use crate::discovery::NoProgram;
+use crate::local_facts::Cause;
 use rdx_control::app_bridge::{AppId, JoinFailure, JoinTarget};
 use rdx_control::client_owner::wire;
 use rdx_session::ResolveError;
 
-/// Joins `target` on `display`, or showing `app` alone, for `front` and hands the session to
-/// the RDX app, or says why not. Nothing is written but what `front` writes.
 pub fn join_typed<F: JoinFront>(
     target: &JoinTarget,
     display: Option<u8>,
     app: Option<&AppId>,
     front: &mut F,
 ) -> Result<(), JoinFailure> {
-    let ended = join_steps(target, display, app, front);
-    settled(ended, front)
+    join_typed_detailed(target, display, app, front).map_err(|detail| detail.kind)
 }
 
-/// What a join that ended as `ended` is said to have ended as. A join whose front ended it
-/// was cancelled, whatever its last step then failed with: asking the host why a join failed
-/// stops when the front ends it, and the owner's reason is left standing. Where the app may
-/// own the session (`Unconfirmed`), that is said instead, and a session handed over stays so.
+pub fn join_typed_detailed<F: JoinFront>(
+    target: &JoinTarget,
+    display: Option<u8>,
+    app: Option<&AppId>,
+    front: &mut F,
+) -> Result<(), JoinFailureDetail> {
+    let ended = join_steps(target, display, app, front);
+    settled_detail(ended, front)
+}
+
+#[cfg(test)]
 fn settled<F: JoinFront>(ended: Result<(), JoinFailure>, front: &mut F) -> Result<(), JoinFailure> {
+    settled_detail(ended.map_err(JoinFailureDetail::plain), front).map_err(|detail| detail.kind)
+}
+
+fn settled_detail<F: JoinFront>(
+    ended: Result<(), JoinFailureDetail>,
+    front: &mut F,
+) -> Result<(), JoinFailureDetail> {
     match ended {
-        Err(kind) if kind != JoinFailure::Unconfirmed && front.check().is_err() => {
-            Err(JoinFailure::Canceled)
+        Err(detail) if detail.kind != JoinFailure::Unconfirmed && front.check().is_err() => {
+            Err(JoinFailureDetail::plain(JoinFailure::Canceled))
         }
         ended => ended,
     }
@@ -44,24 +58,24 @@ fn join_steps<F: JoinFront>(
     display: Option<u8>,
     app: Option<&AppId>,
     front: &mut F,
-) -> Result<(), JoinFailure> {
+) -> Result<(), JoinFailureDetail> {
     if app.is_some() {
-        app_stream_allowed()?;
+        app_stream_allowed().map_err(JoinFailureDetail::plain)?;
     }
-    app_possible(crate::component::has_app()).map_err(|refused| refused.kind())?;
+    app_possible(crate::component::has_app())
+        .map_err(|refused| JoinFailureDetail::plain(refused.kind()))?;
     let joined = joined_as(target)?;
-    front.check().map_err(|error| failure_kind(&error))?;
+    front.check().map_err(|error| failure_detail(&error))?;
     let has_app = crate::component::has_app();
-    app_found(has_app, crate::component::app_available).map_err(|refused| refused.kind())?;
+    app_found(has_app, crate::component::app_available)
+        .map_err(|refused| JoinFailureDetail::plain(refused.kind()))?;
     let showing = Showing {
         display,
         app: app.map(AppId::as_str),
     };
-    join_once(joined, showing, front, &mut std::io::sink()).map_err(|error| failure_kind(&error))
+    join_once(joined, showing, front, &mut std::io::sink()).map_err(|error| failure_detail(&error))
 }
 
-/// What `rdx stream` asks before it looks anything up: this account's plan lets it stream one
-/// app. May ask the account service, so it blocks.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn app_stream_allowed() -> Result<(), JoinFailure> {
     crate::auth_cmd::plan_tier()
@@ -69,9 +83,6 @@ fn app_stream_allowed() -> Result<(), JoinFailure> {
         .map_err(app_stream_refusal)
 }
 
-/// The kind of a join of one application that `lock` refuses: locked where signing in or a
-/// plan is what it lacks, and where this build checks no plan, which no connection or Retry
-/// changes; unchecked where the plan could not be checked, which a working connection may fix.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn app_stream_refusal(lock: rdx_account::Lock) -> JoinFailure {
     use rdx_account::Lock;
@@ -83,21 +94,18 @@ fn app_stream_refusal(lock: rdx_account::Lock) -> JoinFailure {
     }
 }
 
-/// `rdx stream` runs on a Mac or a Windows PC only (`rdx_words::stream::MACOS_OR_WINDOWS_ONLY`).
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn app_stream_allowed() -> Result<(), JoinFailure> {
     Err(JoinFailure::AppStreamUnavailable)
 }
 
-fn joined_as(target: &JoinTarget) -> Result<Joined, JoinFailure> {
+fn joined_as(target: &JoinTarget) -> Result<Joined, JoinFailureDetail> {
     match target {
-        JoinTarget::Pairing { id } => pairing(id.as_str()),
+        JoinTarget::Pairing { id } => pairing(id.as_str()).map_err(JoinFailureDetail::plain),
         JoinTarget::Tailscale { device } => tailscale(device.as_str()),
     }
 }
 
-/// The saved host the pairing `id` names, at its saved address and pinned to that pairing, as
-/// `rdx join <id>` joins it. An id that names no saved pairing is not looked up as a name.
 fn pairing(id: &str) -> Result<Joined, JoinFailure> {
     use crate::devices::{host_by_id, needs_pairing_again, HostById};
     let typed = match host_by_id(id) {
@@ -118,42 +126,78 @@ fn pairing(id: &str) -> Result<Joined, JoinFailure> {
     let own = this_computer::lan_addresses();
     let joined =
         joined_for(typed, &own, this_computer::tailscale()).map_err(|_| JoinFailure::Other)?;
-    // Only that pairing is joined: a join it is not pinned to is a fault, never made.
     match joined.target {
         wire::Target::Lan { saved: Some(_), .. } => Ok(joined),
         _ => Err(JoinFailure::Other),
     }
 }
 
-/// The tailnet device `device` names, as Tailscale resolves it for `rdx join`, this computer
-/// refused. A device is never a LAN address (`TailscaleDevice`); were it one, it would not be
-/// joined as one.
-fn tailscale(device: &str) -> Result<Joined, JoinFailure> {
+fn tailscale(device: &str) -> Result<Joined, JoinFailureDetail> {
     if lan_address(device).is_some() {
-        return Err(JoinFailure::Other);
+        return Err(JoinFailureDetail::plain(JoinFailure::Other));
     }
     let resolved = resolve(device, this_computer::tailscale())
-        .map_err(|_| JoinFailure::Other)?
-        .map_err(|error| resolve_failure(&error))?;
+        .map_err(|_| JoinFailureDetail::plain(JoinFailure::Other))?
+        .map_err(|error| {
+            let no_program = crate::discovery::tailscale().err();
+            let causes = if no_program.is_none() {
+                crate::local_facts::read_causes()
+            } else {
+                Vec::new()
+            };
+            resolve_detail(&error, &causes, no_program.as_ref())
+        })?;
     Ok(on_tailscale(device, resolved))
 }
 
-/// Why a join fails where Tailscale did not resolve its device.
-fn resolve_failure(error: &ResolveError) -> JoinFailure {
+fn resolve_detail(
+    error: &ResolveError,
+    causes: &[Cause],
+    no_program: Option<&NoProgram>,
+) -> JoinFailureDetail {
+    let first_cause = causes
+        .first()
+        .copied()
+        .map(TailscaleFailureKind::from_cause);
     match error {
-        ResolveError::NotRunning
-        | ResolveError::Authority(_)
-        | ResolveError::NotFound
-        | ResolveError::WrongTailnet => JoinFailure::Unreachable,
-        // The device and this one must both be the owner's own, untagged and unexpired.
-        ResolveError::Unauthorized => JoinFailure::NotAllowed,
-        ResolveError::ThisComputer
-        | ResolveError::InvalidAddress
+        ResolveError::NotRunning => JoinFailureDetail::tailscale(
+            JoinFailure::Unreachable,
+            first_cause.unwrap_or(TailscaleFailureKind::NotRunning),
+        ),
+        ResolveError::Authority(_) => {
+            let ts = match no_program {
+                Some(NoProgram::NotFound) => TailscaleFailureKind::NotInstalled,
+                Some(NoProgram::Refused(_) | NoProgram::Endpoint(_)) => {
+                    TailscaleFailureKind::Refused
+                }
+                None => first_cause.unwrap_or(TailscaleFailureKind::Unavailable),
+            };
+            JoinFailureDetail::tailscale(JoinFailure::Unreachable, ts)
+        }
+        ResolveError::NotFound => {
+            JoinFailureDetail::tailscale(JoinFailure::Unreachable, TailscaleFailureKind::NotFound)
+        }
+        ResolveError::WrongTailnet => JoinFailureDetail::tailscale(
+            JoinFailure::Unreachable,
+            TailscaleFailureKind::WrongTailnet,
+        ),
+        ResolveError::Unauthorized => JoinFailureDetail::tailscale(
+            JoinFailure::NotAllowed,
+            first_cause.unwrap_or(TailscaleFailureKind::Unauthorized),
+        ),
+        ResolveError::ThisComputer => {
+            JoinFailureDetail::tailscale(JoinFailure::Other, TailscaleFailureKind::ThisComputer)
+        }
+        ResolveError::Ambiguous => {
+            JoinFailureDetail::tailscale(JoinFailure::Other, TailscaleFailureKind::Ambiguous)
+        }
+        ResolveError::InvalidAddress
         | ResolveError::InvalidName
         | ResolveError::InvalidIdentity
         | ResolveError::InvalidEndpoints
-        | ResolveError::InvalidStatus
-        | ResolveError::Ambiguous => JoinFailure::Other,
+        | ResolveError::InvalidStatus => {
+            JoinFailureDetail::tailscale(JoinFailure::Other, TailscaleFailureKind::Unavailable)
+        }
     }
 }
 
@@ -248,5 +292,51 @@ mod tests {
             let mut front = Front { is_ended };
             assert_eq!(settled(ended, &mut front), said, "{is_ended} {ended:?}");
         }
+    }
+
+    #[test]
+    fn resolve_detail_preserves_tailscale_failure_causes() {
+        assert_eq!(
+            resolve_detail(
+                &ResolveError::Authority(rdx_session::Error::DaemonUnavailable),
+                &[],
+                Some(&NoProgram::NotFound)
+            ),
+            JoinFailureDetail::tailscale(
+                JoinFailure::Unreachable,
+                TailscaleFailureKind::NotInstalled
+            )
+        );
+        assert_eq!(
+            resolve_detail(
+                &ResolveError::Authority(rdx_session::Error::DaemonUnavailable),
+                &[],
+                Some(&NoProgram::Refused("refused".to_owned()))
+            ),
+            JoinFailureDetail::tailscale(JoinFailure::Unreachable, TailscaleFailureKind::Refused)
+        );
+        assert_eq!(
+            resolve_detail(&ResolveError::NotRunning, &[Cause::SignedOut], None),
+            JoinFailureDetail::tailscale(JoinFailure::Unreachable, TailscaleFailureKind::SignedOut)
+        );
+        assert_eq!(
+            resolve_detail(&ResolveError::Unauthorized, &[Cause::Shared], None),
+            JoinFailureDetail::tailscale(JoinFailure::NotAllowed, TailscaleFailureKind::Shared)
+        );
+        assert_eq!(
+            resolve_detail(&ResolveError::WrongTailnet, &[], None),
+            JoinFailureDetail::tailscale(
+                JoinFailure::Unreachable,
+                TailscaleFailureKind::WrongTailnet
+            )
+        );
+        assert_eq!(
+            resolve_detail(&ResolveError::ThisComputer, &[], None),
+            JoinFailureDetail::tailscale(JoinFailure::Other, TailscaleFailureKind::ThisComputer)
+        );
+        assert_eq!(
+            resolve_detail(&ResolveError::Ambiguous, &[], None),
+            JoinFailureDetail::tailscale(JoinFailure::Other, TailscaleFailureKind::Ambiguous)
+        );
     }
 }

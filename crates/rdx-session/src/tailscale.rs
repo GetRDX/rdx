@@ -12,7 +12,7 @@ use serde::Deserialize;
 use tokio::time::{timeout_at, Instant};
 
 use crate::{
-    access::{Capability, DeviceOs, PeerView},
+    access::{Capability, DeviceOs, PeerStanding, PeerView},
     peer_name, Error, NodeId,
 };
 use local::{LocalTailscale, NoAnswer, Peers, Proto, Subject};
@@ -234,6 +234,7 @@ pub(crate) struct Authority {
 pub(crate) struct LocalIdentity {
     pub node_id: String,
     pub user_id: u64,
+    pub tagged: bool,
     pub addresses: Vec<IpAddr>,
 }
 
@@ -409,12 +410,19 @@ impl Authority {
             return Err(Error::Unauthorized.into());
         }
         let own = own?;
-        let own = parse_node(own.as_bytes(), local_ip, local.user_id, Endpoint::Local)?.node;
+        let own = parse_node(
+            own.as_bytes(),
+            local_ip,
+            local.user_id,
+            local.tagged,
+            Endpoint::Local,
+        )?
+        .node;
         if own.as_str() != local.node_id {
             return Err(Error::Unauthorized.into());
         }
         let remote = remote?;
-        let peer = read_peer(remote.as_bytes(), peer.ip(), local.user_id)?;
+        let peer = read_peer(remote.as_bytes(), peer.ip(), local.user_id, local.tagged)?;
         Ok(Verified {
             connection: VerifiedConnection {
                 local_node: own.as_str().to_owned(),
@@ -488,7 +496,11 @@ struct Node {
 struct UserProfile {
     #[serde(rename = "ID")]
     id: u64,
+    #[serde(default, rename = "LoginName")]
+    login_name: Option<String>,
 }
+
+const TAGGED_DEVICES_LOGIN: &str = "tagged-devices";
 
 fn valid_id(id: &str) -> bool {
     crate::NodeId::try_from(id.to_owned()).is_ok()
@@ -504,13 +516,15 @@ fn usable_ip(ip: IpAddr) -> bool {
 fn parse_local(bytes: &[u8]) -> Result<LocalIdentity, Error> {
     let status: Status = serde_json::from_slice(bytes).map_err(|_| Error::Unauthorized)?;
     let node = status.this;
+    let tags = node.tags.unwrap_or_default();
+    let tagged = !tags.is_empty();
     if status.backend_state != "Running"
         || !valid_id(&node.id)
-        || node.user == 0
+        || (!tagged && node.user == 0)
+        || (tagged && tags.iter().any(|tag| tag.trim().is_empty()))
         || node.machine_authorized == Some(false)
         || node.expired
         || node.sharer != 0
-        || node.tags.is_some_and(|tags| !tags.is_empty())
         || node.addresses.is_empty()
         || !node.addresses.iter().all(|ip| usable_ip(*ip))
     {
@@ -519,6 +533,7 @@ fn parse_local(bytes: &[u8]) -> Result<LocalIdentity, Error> {
     Ok(LocalIdentity {
         node_id: node.id,
         user_id: node.user,
+        tagged,
         addresses: node.addresses,
     })
 }
@@ -528,7 +543,6 @@ enum Endpoint {
     Peer,
 }
 
-/// The node's own addresses: the entries that name one whole address and not a route.
 fn own_addresses(node: &Node) -> Vec<IpAddr> {
     let whole = |entry: &String| {
         let (address, prefix) = entry.split_once('/')?;
@@ -538,83 +552,145 @@ fn own_addresses(node: &Node) -> Vec<IpAddr> {
     node.addresses.iter().filter_map(whole).collect()
 }
 
-/// Whether the answer fails to show an approved, unexpired, untagged and unshared node of
-/// `owner` at exactly `ip`.
-fn fails_identity(whois: &Whois, ip: IpAddr, owner: u64, endpoint: Endpoint) -> bool {
+fn classify_node(
+    whois: &Whois,
+    ip: IpAddr,
+    local_owner: u64,
+    local_tagged: bool,
+    endpoint: Endpoint,
+) -> Option<PeerStanding> {
     let node = &whois.node;
-    !usable_ip(ip)
+    if !usable_ip(ip)
         || !valid_id(&node.stable_id)
-        || owner == 0
-        || node.user != owner
-        || whois.user_profile.id != owner
-        // Peer whois can omit this field. The established socket and daemon owner
-        // lookup identify the peer; our own node must explicitly be approved.
+        || node.user != whois.user_profile.id
         || match endpoint {
             Endpoint::Local => node.machine_authorized != Some(true),
             Endpoint::Peer => node.machine_authorized == Some(false),
         }
         || node.expired
         || node.sharer != 0
-        || node.tags.as_ref().is_some_and(|tags| !tags.is_empty())
         || !own_addresses(node).contains(&ip)
+    {
+        return None;
+    }
+    let node_tags = node.tags.as_deref().unwrap_or(&[]);
+    if node_tags.iter().any(|tag| tag.trim().is_empty()) {
+        return None;
+    }
+    let node_tagged = !node_tags.is_empty();
+    let is_tagged_login = whois.user_profile.login_name.as_deref() == Some(TAGGED_DEVICES_LOGIN);
+    match endpoint {
+        Endpoint::Local => {
+            if node_tagged != local_tagged {
+                return None;
+            }
+            if node_tagged {
+                if !is_tagged_login || node.user != local_owner {
+                    return None;
+                }
+                Some(PeerStanding::Delegated)
+            } else {
+                if local_owner == 0 || node.user != local_owner || is_tagged_login {
+                    return None;
+                }
+                Some(PeerStanding::SameOwnerUntagged)
+            }
+        }
+        Endpoint::Peer => {
+            if node_tagged {
+                if !is_tagged_login {
+                    return None;
+                }
+                Some(PeerStanding::Delegated)
+            } else {
+                if node.user == 0 || is_tagged_login {
+                    return None;
+                }
+                if !local_tagged && local_owner != 0 && node.user == local_owner {
+                    Some(PeerStanding::SameOwnerUntagged)
+                } else {
+                    Some(PeerStanding::Delegated)
+                }
+            }
+        }
+    }
 }
 
-/// What a person would call the node: the name Tailscale shows for it, else the first label
-/// of its DNS name, cut to a name by the one rule for names.
 fn shown_name(node: &Node) -> Option<String> {
     let label = node.name.as_str().and_then(|name| name.split('.').next());
     let candidates = [node.computed_name.as_str(), label];
     candidates.into_iter().flatten().find_map(peer_name::shape)
 }
 
-/// What a whois answer shows of the node at `ip`, when it shows one of `owner`'s there.
-fn shown(whois: Whois, ip: IpAddr, owner: u64, endpoint: Endpoint) -> Option<PeerView> {
-    // Identity comes first, so that a capability never rescues a node that is tagged, shared,
-    // expired, not approved or another user's.
-    if fails_identity(&whois, ip, owner, endpoint) {
-        return None;
-    }
+fn shown(
+    whois: Whois,
+    ip: IpAddr,
+    local_owner: u64,
+    local_tagged: bool,
+    endpoint: Endpoint,
+) -> Option<PeerView> {
+    let standing = classify_node(&whois, ip, local_owner, local_tagged, endpoint)?;
     Some(PeerView {
         name: shown_name(&whois.node),
         addresses: own_addresses(&whois.node),
-        capability: Capability::of(&whois.cap_map),
+        capability: Capability::of_for_standing(&whois.cap_map, standing),
+        standing,
         node: NodeId::try_from(whois.node.stable_id).ok()?,
         os: None,
     })
 }
 
-/// The operating system a whois answer reports for its node, for a person to read. It is
-/// read apart from the answer's identity, as [`reported_platform`] is, so that no shape of
-/// it can fail an identity check: anything missing, malformed or unknown is none.
 fn reported_os(whois: &[u8]) -> Option<DeviceOs> {
     let value: serde_json::Value = serde_json::from_slice(whois).ok()?;
     let reported = value.get("Node")?.get("Hostinfo")?.get("OS")?.as_str()?;
     DeviceOs::of_reported(reported)
 }
 
-fn parse_node(bytes: &[u8], ip: IpAddr, owner: u64, endpoint: Endpoint) -> Result<PeerView, Error> {
+fn parse_node(
+    bytes: &[u8],
+    ip: IpAddr,
+    local_owner: u64,
+    local_tagged: bool,
+    endpoint: Endpoint,
+) -> Result<PeerView, Error> {
     let whois: Whois = serde_json::from_slice(bytes).map_err(|_| Error::Unauthorized)?;
-    let peer = shown(whois, ip, owner, endpoint).ok_or(Error::Unauthorized)?;
+    let peer = shown(whois, ip, local_owner, local_tagged, endpoint).ok_or(Error::Unauthorized)?;
     Ok(PeerView {
         os: reported_os(bytes),
         ..peer
     })
 }
 
-/// A whois answer about the peer of a connection. An answer that cannot be read says nothing
-/// of the peer, and is told apart from one that was read and fails an identity check.
-fn read_peer(bytes: &[u8], ip: IpAddr, owner: u64) -> Result<PeerView, Unverified> {
+fn read_peer(
+    bytes: &[u8],
+    ip: IpAddr,
+    local_owner: u64,
+    local_tagged: bool,
+) -> Result<PeerView, Unverified> {
     let whois: Whois = serde_json::from_slice(bytes).map_err(|_| Error::Unauthorized)?;
-    let peer = shown(whois, ip, owner, Endpoint::Peer).ok_or(Unverified::Peer)?;
+    let peer =
+        shown(whois, ip, local_owner, local_tagged, Endpoint::Peer).ok_or(Unverified::Peer)?;
     Ok(PeerView {
         os: reported_os(bytes),
         ..peer
     })
 }
 
-/// A whois answer about another device, as [`crate::access::peer_view`] reads it.
 pub(crate) fn parse_peer(whois: &[u8], ip: IpAddr, owner: u64) -> Result<PeerView, Error> {
-    parse_node(whois, ip, owner, Endpoint::Peer)
+    let peer = parse_node(whois, ip, owner, false, Endpoint::Peer)?;
+    if peer.standing != PeerStanding::SameOwnerUntagged {
+        return Err(Error::Unauthorized);
+    }
+    Ok(peer)
+}
+
+pub(crate) fn parse_peer_with_standing(
+    whois: &[u8],
+    ip: IpAddr,
+    owner: u64,
+    local_tagged: bool,
+) -> Result<PeerView, Error> {
+    parse_node(whois, ip, owner, local_tagged, Endpoint::Peer)
 }
 
 #[cfg(test)]
@@ -982,10 +1058,10 @@ mod tests {
                 Some(json!({"getrdx.io/cap/rdx-next": [], "GETRDX.IO/cap/rdx": []})),
                 Capability::Absent,
             ),
-            (held(Value::Null), Capability::Full),
-            (held(json!([])), Capability::Full),
-            (held(json!([{}])), Capability::Full),
-            (held(json!([{}, {}])), Capability::Full),
+            (held(Value::Null), Capability::LegacyFull),
+            (held(json!([])), Capability::LegacyFull),
+            (held(json!([{}])), Capability::LegacyFull),
+            (held(json!([{}, {}])), Capability::LegacyFull),
             (held(json!([{"x": 1}])), Capability::NotUnderstood),
             (held(json!([{}, {"x": 1}])), Capability::NotUnderstood),
             (held(json!([1])), Capability::NotUnderstood),
@@ -1055,10 +1131,10 @@ mod tests {
         assert!(accepted(&fixture));
         let ip = "192.0.2.1".parse().unwrap();
         let bytes = serde_json::to_vec(&fixture).unwrap();
-        assert!(parse_node(&bytes, ip, 7, Endpoint::Local).is_err());
+        assert!(parse_node(&bytes, ip, 7, false, Endpoint::Local).is_err());
         fixture["Node"]["MachineAuthorized"] = json!(true);
         let bytes = serde_json::to_vec(&fixture).unwrap();
-        assert!(parse_node(&bytes, ip, 7, Endpoint::Local).is_ok());
+        assert!(parse_node(&bytes, ip, 7, false, Endpoint::Local).is_ok());
         fixture["Node"]["MachineAuthorized"] = json!(false);
         assert!(!accepted(&fixture));
     }
@@ -1072,7 +1148,7 @@ mod tests {
             fixture
         };
         let capability = peer(&granted()).map(|peer| peer.capability);
-        assert_eq!(capability, Ok(Capability::Full));
+        assert_eq!(capability, Ok(Capability::LegacyFull));
         for (key, value) in [
             ("StableID", json!("")),
             ("User", json!(8)),
@@ -1106,7 +1182,7 @@ mod tests {
     #[test]
     fn a_peer_that_fails_identity_is_told_apart_from_an_answer_that_cannot_be_read() {
         let told = |bytes: &[u8]| {
-            read_peer(bytes, "192.0.2.1".parse().unwrap(), 7).map(|peer| peer.capability)
+            read_peer(bytes, "192.0.2.1".parse().unwrap(), 7, false).map(|peer| peer.capability)
         };
         let answered = |value: &Value| told(&serde_json::to_vec(value).unwrap());
         assert_eq!(answered(&fixture()), Ok(Capability::Absent));
@@ -1175,7 +1251,7 @@ mod tests {
             let shown = peer(&fixture).map(|peer| peer.os);
             assert_eq!(shown, Ok(expected), "{hostinfo}");
             let bytes = serde_json::to_vec(&fixture).unwrap();
-            let read = read_peer(&bytes, "192.0.2.1".parse().unwrap(), 7);
+            let read = read_peer(&bytes, "192.0.2.1".parse().unwrap(), 7, false);
             assert_eq!(read.map(|peer| peer.os), Ok(expected), "{hostinfo}");
         }
     }
@@ -1233,6 +1309,7 @@ mod tests {
             &serde_json::to_vec(&fixture).unwrap(),
             ip,
             7,
+            false,
             Endpoint::Peer
         )
         .is_ok());
@@ -1241,18 +1318,23 @@ mod tests {
             &serde_json::to_vec(&fixture).unwrap(),
             ip,
             7,
+            false,
             Endpoint::Peer
         )
         .is_err());
-        assert!(parse_node(b"not json", ip, 7, Endpoint::Peer).is_err());
+        assert!(parse_node(b"not json", ip, 7, false, Endpoint::Peer).is_err());
     }
 
     #[test]
     fn local_requires_running_owned_addresses() {
         let mut fixture = json!({"BackendState":"Running", "Self":{"ID":"node-synthetic",
             "UserID":7, "TailscaleIPs":["192.0.2.1"]}});
-        assert!(parse_local(&serde_json::to_vec(&fixture).unwrap()).is_ok());
+        let untagged = parse_local(&serde_json::to_vec(&fixture).unwrap()).unwrap();
+        assert!(!untagged.tagged);
         fixture["Self"]["Tags"] = json!(["tag:server"]);
+        let tagged = parse_local(&serde_json::to_vec(&fixture).unwrap()).unwrap();
+        assert!(tagged.tagged);
+        fixture["Self"]["Tags"] = json!([""]);
         assert!(parse_local(&serde_json::to_vec(&fixture).unwrap()).is_err());
         fixture["Self"]["Tags"] = Value::Null;
         fixture["BackendState"] = json!("Stopped");
@@ -1389,7 +1471,8 @@ mod tests {
         assert_eq!(verified.connection.local_node, "host-fixture");
         assert_eq!(verified.connection.remote_node, "peer-fixture");
         assert_eq!(verified.platform, Some(PeerPlatform::Linux));
-        assert_eq!(verified.peer.capability, Capability::Full);
+        assert_eq!(verified.peer.capability, Capability::LegacyFull);
+        assert_eq!(verified.peer.standing, PeerStanding::SameOwnerUntagged);
 
         let wrong_own = serde_json::to_vec(&json!({
             "Node": {"StableID": "other-host", "User": 7, "Addresses": ["192.0.2.1/32"], "MachineAuthorized": true},
@@ -1434,6 +1517,173 @@ mod tests {
             .err(),
             Some(Unverified::Unanswered(Error::Unauthorized))
         );
+    }
+
+    #[tokio::test]
+    async fn verify_addresses_classifies_tagged_host_and_cross_user_peers_as_delegated() {
+        let local_ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let peer_addr: SocketAddr = "192.0.2.2:49152".parse().unwrap();
+        let delegated_cap = json!({
+            CAPABILITY: [{"v": 1, "modes": ["view"], "delegated": true}]
+        });
+
+        let untagged_status = serde_json::to_vec(&json!({
+            "BackendState": "Running",
+            "Self": {"ID": "host-fixture", "UserID": 7, "TailscaleIPs": ["192.0.2.1"]}
+        }))
+        .unwrap();
+        let untagged_own = serde_json::to_vec(&json!({
+            "Node": {"StableID": "host-fixture", "User": 7, "Addresses": ["192.0.2.1/32"], "MachineAuthorized": true},
+            "UserProfile": {"ID": 7}
+        }))
+        .unwrap();
+
+        let cross_user_remote = serde_json::to_vec(&json!({
+            "Node": {"StableID": "peer-fixture", "User": 8, "Addresses": ["192.0.2.2/32"], "MachineAuthorized": true},
+            "UserProfile": {"ID": 8, "LoginName": "colleague@example.com"},
+            "CapMap": delegated_cap
+        }))
+        .unwrap();
+        let cross_user = Authority::asking(Arc::new(BarrierTailscale {
+            barrier: None,
+            status_queries: Arc::new(AtomicUsize::new(0)),
+            whois_queries: Arc::new(AtomicUsize::new(0)),
+            status: untagged_status.clone(),
+            own: untagged_own.clone(),
+            remote: cross_user_remote,
+        }));
+        let verified = cross_user
+            .verify_addresses(local_ip, peer_addr)
+            .await
+            .unwrap();
+        assert_eq!(verified.peer.standing, PeerStanding::Delegated);
+
+        let tagged_peer_remote = serde_json::to_vec(&json!({
+            "Node": {"StableID": "peer-fixture", "User": 99, "Tags": ["tag:ci"], "Addresses": ["192.0.2.2/32"], "MachineAuthorized": true},
+            "UserProfile": {"ID": 99, "LoginName": "tagged-devices"},
+            "CapMap": delegated_cap
+        }))
+        .unwrap();
+        let tagged_peer = Authority::asking(Arc::new(BarrierTailscale {
+            barrier: None,
+            status_queries: Arc::new(AtomicUsize::new(0)),
+            whois_queries: Arc::new(AtomicUsize::new(0)),
+            status: untagged_status.clone(),
+            own: untagged_own.clone(),
+            remote: tagged_peer_remote,
+        }));
+        let verified = tagged_peer
+            .verify_addresses(local_ip, peer_addr)
+            .await
+            .unwrap();
+        assert_eq!(verified.peer.standing, PeerStanding::Delegated);
+
+        let tagged_status = serde_json::to_vec(&json!({
+            "BackendState": "Running",
+            "Self": {"ID": "host-fixture", "UserID": 99, "Tags": ["tag:rdx-host"], "TailscaleIPs": ["192.0.2.1"]}
+        }))
+        .unwrap();
+        let tagged_own = serde_json::to_vec(&json!({
+            "Node": {"StableID": "host-fixture", "User": 99, "Tags": ["tag:rdx-host"], "Addresses": ["192.0.2.1/32"], "MachineAuthorized": true},
+            "UserProfile": {"ID": 99, "LoginName": "tagged-devices"}
+        }))
+        .unwrap();
+        let human_peer_remote = serde_json::to_vec(&json!({
+            "Node": {"StableID": "peer-fixture", "User": 7, "Addresses": ["192.0.2.2/32"], "MachineAuthorized": true},
+            "UserProfile": {"ID": 7, "LoginName": "operator@example.com"},
+            "CapMap": delegated_cap
+        }))
+        .unwrap();
+        let tagged_host = Authority::asking(Arc::new(BarrierTailscale {
+            barrier: None,
+            status_queries: Arc::new(AtomicUsize::new(0)),
+            whois_queries: Arc::new(AtomicUsize::new(0)),
+            status: tagged_status,
+            own: tagged_own,
+            remote: human_peer_remote,
+        }));
+        let verified = tagged_host
+            .verify_addresses(local_ip, peer_addr)
+            .await
+            .unwrap();
+        assert_eq!(verified.peer.standing, PeerStanding::Delegated);
+
+        for invalid_remote in [
+            json!({
+                "Node": {"StableID": "peer-fixture", "User": 8, "Sharer": 42, "Addresses": ["192.0.2.2/32"], "MachineAuthorized": true},
+                "UserProfile": {"ID": 8},
+                "CapMap": delegated_cap
+            }),
+            json!({
+                "Node": {"StableID": "peer-fixture", "User": 8, "Expired": true, "Addresses": ["192.0.2.2/32"], "MachineAuthorized": true},
+                "UserProfile": {"ID": 8},
+                "CapMap": delegated_cap
+            }),
+            json!({
+                "Node": {"StableID": "peer-fixture", "User": 99, "Tags": ["tag:ci"], "Addresses": ["192.0.2.2/32"], "MachineAuthorized": true},
+                "UserProfile": {"ID": 99, "LoginName": "someone@example.com"},
+                "CapMap": delegated_cap
+            }),
+            json!({
+                "Node": {"StableID": "peer-fixture", "User": 8, "Addresses": ["192.0.2.0/24"], "MachineAuthorized": true},
+                "UserProfile": {"ID": 8},
+                "CapMap": delegated_cap
+            }),
+        ] {
+            let authority = Authority::asking(Arc::new(BarrierTailscale {
+                barrier: None,
+                status_queries: Arc::new(AtomicUsize::new(0)),
+                whois_queries: Arc::new(AtomicUsize::new(0)),
+                status: untagged_status.clone(),
+                own: untagged_own.clone(),
+                remote: serde_json::to_vec(&invalid_remote).unwrap(),
+            }));
+            assert_eq!(
+                authority.verify_addresses(local_ip, peer_addr).await.err(),
+                Some(Unverified::Peer),
+                "expected identity rejection for {invalid_remote}"
+            );
+        }
+
+        let mixed_legacy_cap = json!({
+            CAPABILITY: [{}, {"v": 1, "modes": ["view"], "delegated": true}]
+        });
+        let mixed_owner_ctrl_cap = json!({
+            CAPABILITY: [
+                {"v": 1, "modes": ["control"], "features": ["mcp", "clipboard"]},
+                {"v": 1, "modes": ["view"], "delegated": true}
+            ]
+        });
+        let expected_delegated_view = crate::GrantedPolicy {
+            allow_view: true,
+            delegated: true,
+            ..crate::GrantedPolicy::empty()
+        };
+        for mixed_cap in [mixed_legacy_cap, mixed_owner_ctrl_cap] {
+            let delegated_remote = serde_json::to_vec(&json!({
+                "Node": {"StableID": "peer-fixture", "User": 8, "Addresses": ["192.0.2.2/32"], "MachineAuthorized": true},
+                "UserProfile": {"ID": 8, "LoginName": "colleague@example.com"},
+                "CapMap": mixed_cap
+            }))
+            .unwrap();
+            let authority = Authority::asking(Arc::new(BarrierTailscale {
+                barrier: None,
+                status_queries: Arc::new(AtomicUsize::new(0)),
+                whois_queries: Arc::new(AtomicUsize::new(0)),
+                status: untagged_status.clone(),
+                own: untagged_own.clone(),
+                remote: delegated_remote,
+            }));
+            let verified = authority
+                .verify_addresses(local_ip, peer_addr)
+                .await
+                .unwrap();
+            assert_eq!(verified.peer.standing, PeerStanding::Delegated);
+            assert_eq!(
+                verified.peer.capability,
+                Capability::Structured(expected_delegated_view)
+            );
+        }
     }
 
     /// A question to the local Tailscale on Windows starts its program without a console

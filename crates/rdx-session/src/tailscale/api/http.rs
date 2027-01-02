@@ -10,9 +10,13 @@
 //! must be framed by exactly one of `Content-Length` and `chunked`, so a body that ends where
 //! the connection closes is never taken for a whole one.
 
+use std::net::IpAddr;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::tailscale::local::{NoAnswer, Peers, Proto, Subject, MAX_ANSWER};
+use crate::{
+    tailscale::local::{NoAnswer, Peers, Proto, Subject, MAX_ANSWER},
+    NodeId,
+};
 
 /// The name Tailscale's server expects of a local client. Any other is refused by a server
 /// that asks for no password.
@@ -43,21 +47,39 @@ pub(super) fn whois(proto: Proto, about: Subject) -> String {
         Proto::Tcp => "tcp",
     };
     let mut target = format!("/localapi/v0/whois?proto={proto}&addr=");
-    for byte in about.text().bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            target.push(char::from(byte));
-        } else {
-            target.push_str(&format!("%{byte:02X}"));
-        }
-    }
+    percent_encode(&about.text(), &mut target);
     target
 }
 
-// What only the bus reader uses is compiled where the bus is read.
+pub(super) fn prefs() -> String {
+    "/localapi/v0/prefs".to_owned()
+}
+
+pub(super) fn ping(ip: IpAddr) -> String {
+    let mut target = "/localapi/v0/ping?ip=".to_owned();
+    percent_encode(&ip.to_string(), &mut target);
+    target.push_str("&type=disco");
+    target
+}
+
+pub(super) fn peer_by_id(node_id: &NodeId) -> String {
+    let mut target = "/localapi/v0/peer-by-id?id=".to_owned();
+    percent_encode(node_id.as_str(), &mut target);
+    target
+}
+
+fn percent_encode(text: &str, out: &mut String) {
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+}
 
 /// The path and query of the subscription to Tailscale's notification bus, with `mask` as
 /// the server reads it: a decimal number.
-#[cfg(any(target_os = "macos", test))]
 pub(super) fn watch_bus(mask: u64) -> String {
     format!("/localapi/v0/watch-ipn-bus?mask={mask}")
 }
@@ -75,6 +97,17 @@ pub(super) fn request(target: &str, authorization: Option<&str>) -> Vec<u8> {
     request.into_bytes()
 }
 
+pub(super) fn post_request(target: &str, authorization: Option<&str>) -> Vec<u8> {
+    let mut request = format!("POST {target} HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 0\r\n");
+    if let Some(authorization) = authorization {
+        request.push_str("Authorization: ");
+        request.push_str(authorization);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    request.into_bytes()
+}
+
 /// A reply that is an answer.
 pub(super) struct Reply {
     pub(super) body: Vec<u8>,
@@ -82,9 +115,30 @@ pub(super) struct Reply {
     pub(super) is_kept: bool,
 }
 
+pub(super) enum ReplyError {
+    Unauthorized,
+    Other(NoAnswer),
+}
+
+impl From<ReplyError> for NoAnswer {
+    fn from(error: ReplyError) -> Self {
+        match error {
+            ReplyError::Unauthorized => Self::DaemonUnavailable,
+            ReplyError::Other(no_answer) => no_answer,
+        }
+    }
+}
+
 /// Reads one reply. Anything but a complete 200 within the limits is an error, and the
 /// connection it came on must then not be used again: how much of it was read is unknown.
 pub(super) async fn read_reply<S>(stream: &mut S) -> Result<Reply, NoAnswer>
+where
+    S: AsyncRead + Unpin,
+{
+    read_reply_classified(stream).await.map_err(NoAnswer::from)
+}
+
+pub(super) async fn read_reply_classified<S>(stream: &mut S) -> Result<Reply, ReplyError>
 where
     S: AsyncRead + Unpin,
 {
@@ -99,15 +153,18 @@ where
         Framing::Length(length) => {
             // The length is within the limit, so this is no more than an answer may hold.
             let mut body = Vec::with_capacity(length);
-            incoming.exactly(length, &mut body).await?;
+            incoming
+                .exactly(length, &mut body)
+                .await
+                .map_err(ReplyError::Other)?;
             body
         }
-        Framing::Chunked => chunked(&mut incoming).await?,
+        Framing::Chunked => chunked(&mut incoming).await.map_err(ReplyError::Other)?,
     };
     // Bytes past the body belong to no question that was asked. A reply that brings them is
     // not framed as it was read, so it is not believed either.
     if incoming.at != incoming.bytes.len() {
-        return Err(NoAnswer::DaemonUnavailable);
+        return Err(ReplyError::Other(NoAnswer::DaemonUnavailable));
     }
     Ok(Reply {
         body,
@@ -117,7 +174,6 @@ where
 
 /// The lines of a reply that does not end: a 200 whose chunked body the server goes on
 /// writing, one line at a time. Nothing here says what a line holds.
-#[cfg(any(target_os = "macos", test))]
 pub(super) struct Lines<'a, S> {
     incoming: Incoming<'a, S>,
     /// How much of the chunk that is being read is still to come.
@@ -126,7 +182,6 @@ pub(super) struct Lines<'a, S> {
     is_between_chunks: bool,
 }
 
-#[cfg(any(target_os = "macos", test))]
 impl<'a, S> Lines<'a, S>
 where
     S: AsyncRead + Unpin,
@@ -139,7 +194,7 @@ where
             bytes: Vec::new(),
             at: 0,
         };
-        let head = incoming.head().await?;
+        let head = incoming.head().await.map_err(NoAnswer::from)?;
         incoming.at = head.length;
         match head.framing {
             Framing::Chunked => Ok(Self {
@@ -206,23 +261,27 @@ enum Framing {
 }
 
 /// None while the head is not all there.
-fn parse_head(bytes: &[u8]) -> Result<Option<Head>, NoAnswer> {
+fn parse_head(bytes: &[u8]) -> Result<Option<Head>, ReplyError> {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut response = httparse::Response::new(&mut headers);
     let length = match response.parse(bytes) {
         Ok(httparse::Status::Complete(length)) => length,
         Ok(httparse::Status::Partial) => return Ok(None),
-        Err(_) => return Err(NoAnswer::DaemonUnavailable),
+        Err(_) => return Err(ReplyError::Other(NoAnswer::DaemonUnavailable)),
     };
-    // Only a 200 is an answer. A 404 from `whois` means "no match" and is no answer on
-    // purpose, as the command's failure for that case is none.
-    if length > MAX_HEAD || response.version != Some(1) || response.code != Some(200) {
-        return Err(NoAnswer::DaemonUnavailable);
+    if length > MAX_HEAD || response.version != Some(1) {
+        return Err(ReplyError::Other(NoAnswer::DaemonUnavailable));
     }
     if has_bare_line_feed(&bytes[..length]) {
-        return Err(NoAnswer::DaemonUnavailable);
+        return Err(ReplyError::Other(NoAnswer::DaemonUnavailable));
     }
-    let (framing, closes) = framing(response.headers)?;
+    if response.code == Some(401) {
+        return Err(ReplyError::Unauthorized);
+    }
+    if response.code != Some(200) {
+        return Err(ReplyError::Other(NoAnswer::DaemonUnavailable));
+    }
+    let (framing, closes) = framing(response.headers).map_err(ReplyError::Other)?;
     Ok(Some(Head {
         length,
         framing,
@@ -338,21 +397,20 @@ where
     S: AsyncRead + Unpin,
 {
     /// Reads the reply's head, which must be all of what has come so far.
-    async fn head(&mut self) -> Result<Head, NoAnswer> {
+    async fn head(&mut self) -> Result<Head, ReplyError> {
         loop {
             if let Some(head) = parse_head(&self.bytes)? {
                 return Ok(head);
             }
             if self.bytes.len() >= MAX_HEAD {
-                return Err(NoAnswer::DaemonUnavailable);
+                return Err(ReplyError::Other(NoAnswer::DaemonUnavailable));
             }
-            self.more().await?;
+            self.more().await.map_err(ReplyError::Other)?;
         }
     }
 
     /// Moves bytes to `into` up to and with the next line feed, and no more than `most` of
     /// them. Whether the line feed was among them.
-    #[cfg(any(target_os = "macos", test))]
     async fn up_to_line_feed(&mut self, most: usize, into: &mut Vec<u8>) -> Result<bool, NoAnswer> {
         if self.at == self.bytes.len() {
             self.more().await?;

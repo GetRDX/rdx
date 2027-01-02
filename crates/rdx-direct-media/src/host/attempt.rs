@@ -248,6 +248,7 @@ pub(crate) struct AttemptSetup {
     pub unpadded_shards: bool,
     /// Direct v2: accept viewer-to-host MIC_AUDIO (0x31) datagrams.
     pub takes_mic: bool,
+    pub is_tailscale: bool,
 }
 
 pub(crate) struct Attempt {
@@ -263,7 +264,12 @@ pub(crate) struct Attempt {
     /// recorded here, never in `replay`.
     foreign_replay: ReplayWindow,
     pub datagram_size: usize,
+    negotiated_datagram_size: usize,
     pub shard_size: usize,
+    is_tailscale: bool,
+    blackhole_since: Option<i64>,
+    blackhole_full_shards: u64,
+    blackhole_control_heard: bool,
     /// The codec the answer named: StartCapture runs the encoder in it, and every frame's prefix names it.
     pub codec: VideoCodec,
     started_at: i64,
@@ -440,7 +446,12 @@ impl Attempt {
             replay: ReplayWindow::default(),
             foreign_replay: ReplayWindow::default(),
             datagram_size: setup.datagram_size,
+            negotiated_datagram_size: setup.datagram_size,
             shard_size: setup.datagram_size - OVERHEAD - SHARD_HEADER_LEN,
+            is_tailscale: setup.is_tailscale,
+            blackhole_since: None,
+            blackhole_full_shards: 0,
+            blackhole_control_heard: false,
             codec: setup.codec,
             started_at: now,
             phase: Phase::AwaitingHello,
@@ -935,12 +946,94 @@ impl Attempt {
         }
     }
 
+    fn negotiated_size_on(&self, local: Option<IpAddr>) -> usize {
+        match (&self.listed, local) {
+            (Some(listed), Some(local)) => datagram_size_on(local, listed.cap) as usize,
+            _ => self.negotiated_datagram_size,
+        }
+    }
+
+    fn mtu_blackhole_wait(&self) -> i64 {
+        (2 * i64::from(self.srtt_us) + 150 * MS)
+            .clamp(MTU_BLACKHOLE_MIN_WAIT, MTU_BLACKHOLE_MAX_WAIT)
+    }
+
+    fn step_down_mtu(&mut self, ctx: &mut Ctx<'_>, now: i64, next: usize) {
+        if next >= self.datagram_size {
+            return;
+        }
+        self.datagram_size = next;
+        self.shard_size = next - OVERHEAD - SHARD_HEADER_LEN;
+        self.pacer.set_datagram_size(next);
+        self.bitrate.set_datagram_size(next);
+        self.failing_since = None;
+        self.blackhole_since = None;
+        self.blackhole_full_shards = 0;
+        self.blackhole_control_heard = false;
+        ctx.stats.mtu_step_downs += 1;
+        if self
+            .queue
+            .front()
+            .is_some_and(|frame| frame.started_at.is_some())
+        {
+            self.end_front(ctx, now);
+        }
+        self.discard_unsent_after(0);
+        self.drop_retained();
+        self.ended.clear();
+        self.awaiting_key = true;
+        self.rpi_pending = false;
+        self.require_idr = true;
+        self.rpi_drop_misses = 0;
+        if !self.key_requested {
+            self.request_keyframe(ctx, KeySource::Drop);
+        }
+        self.emit_bitrate(ctx, now);
+        ctx.out.wake_sender = true;
+    }
+
+    fn maybe_step_down_on_too_large(&mut self, ctx: &mut Ctx<'_>, now: i64, bytes: usize) -> bool {
+        if bytes <= usize::from(DATAGRAM_TAILSCALE_MIN) {
+            return false;
+        }
+        if bytes > self.datagram_size {
+            return true;
+        }
+        let Some(next) = next_datagram_rung(self.datagram_size) else {
+            return false;
+        };
+        self.step_down_mtu(ctx, now, next);
+        true
+    }
+
+    fn maybe_step_down_on_blackhole(&mut self, ctx: &mut Ctx<'_>, now: i64) {
+        if !self.is_tailscale || self.validated.is_none() || self.paused {
+            return;
+        }
+        let Some(since) = self.blackhole_since else {
+            return;
+        };
+        if !self.blackhole_control_heard
+            || now - self.consent_at >= self.consent_pause()
+            || self.blackhole_full_shards < MTU_BLACKHOLE_MIN_SHARDS
+            || now - since < self.mtu_blackhole_wait()
+        {
+            return;
+        }
+        let Some(next) = next_datagram_rung(self.datagram_size) else {
+            return;
+        };
+        self.step_down_mtu(ctx, now, next);
+    }
+
     /// Version 2: the attempt takes the datagram size of the address it validated on, once, before any frame
     /// is admitted or any full-size packet is sent.
     fn settle_on(&mut self, now: i64, local: IpAddr) {
         let size = self.size_on(Some(local));
         self.local = Some(local);
+        self.is_tailscale = crate::addr::is_tailnet(local);
         self.datagram_size = size;
+        self.negotiated_datagram_size = size;
         self.shard_size = size - OVERHEAD - SHARD_HEADER_LEN;
         self.pacer = Pacer::new(now, size);
         self.bitrate = Bitrate::new(size, self.codec);
@@ -1005,12 +1098,13 @@ impl Attempt {
             takes_mic: self.takes_mic && self.validated.is_some(),
             compact_ping: self.compact_ping,
             unpadded_video: false,
+            allow_stepped_mtu: self.validated.is_some(),
         };
         let Some((header, body)) = open_packet_checked_with(
             bytes,
             Direction::ViewerToHost,
             self.host_conn_id,
-            self.size_on(local),
+            self.negotiated_size_on(local),
             &self.keys.receive,
             options,
             |pn| replay.check(pn) && (!is_foreign || foreign_replay.check(pn)),
@@ -1383,6 +1477,13 @@ impl Attempt {
                 self.request_keyframe(ctx, KeySource::Unpause);
             }
         }
+        if self
+            .blackhole_since
+            .is_some_and(|since| now - since >= i64::from(self.srtt_us).max(0))
+        {
+            self.blackhole_control_heard = true;
+            self.maybe_step_down_on_blackhole(ctx, now);
+        }
         match header.packet_type {
             HELLO => Hello::decode(body).map(|_| ()).ok_or(Reason::InternalError),
             CHALLENGE_ACK => (body.len() == CHALLENGE_ACK_BODY)
@@ -1460,12 +1561,13 @@ impl Attempt {
         ping: Ping,
         ping_len: usize,
     ) -> Result<(), Reason> {
+        if ping_len < self.datagram_size
+            && is_stepped_datagram_rung(ping_len, self.negotiated_datagram_size)
+        {
+            self.step_down_mtu(ctx, now, ping_len);
+        }
         // Security invariant: strict 1:1 anti-amplification (`pong_len <= ping_len`).
-        let pong_len = if self.compact_ping {
-            ping_len.min(self.datagram_size)
-        } else {
-            self.datagram_size
-        };
+        let pong_len = ping_len.min(self.datagram_size);
         if pong_len < COMPACT_PING_LEN
             || pong_len > ping_len
             || self.pongs.count(now, SECOND) >= PONGS_PER_SECOND
@@ -1515,6 +1617,9 @@ impl Attempt {
             .wrapping_sub(self.ecn_last_shards_received);
         self.ecn_last_shards_received = feedback.shards_received;
         if d_shards > 0 {
+            self.blackhole_since = None;
+            self.blackhole_full_shards = 0;
+            self.blackhole_control_heard = false;
             self.bitrate
                 .on_delivered(now, u64::from(d_shards) * self.datagram_size as u64);
         }
@@ -2129,6 +2234,20 @@ impl Attempt {
         if let Some((_, until)) = self.viewer_failed {
             next = next.min(until);
         }
+        if let Some(since) = self.blackhole_since {
+            if self.is_tailscale
+                && self.validated.is_some()
+                && !self.paused
+                && self.blackhole_control_heard
+                && self.blackhole_full_shards >= MTU_BLACKHOLE_MIN_SHARDS
+                && next_datagram_rung(self.datagram_size).is_some()
+            {
+                let due = since + self.mtu_blackhole_wait();
+                if due < self.consent_at + self.consent_pause() {
+                    next = next.min(due);
+                }
+            }
+        }
         Some(next)
     }
 
@@ -2196,6 +2315,7 @@ impl Attempt {
         {
             return Err(Reason::SocketError);
         }
+        self.maybe_step_down_on_blackhole(ctx, now);
         Ok(())
     }
 
@@ -2270,7 +2390,10 @@ impl Attempt {
     ) -> Result<Option<Admitted>, Reason> {
         // A frame of another codec than the answer named would be refused by the viewer: the encoder has not
         // switched yet, and its next frame of the attempt's codec is a key frame.
-        if self.validated.is_none() || frame.codec != self.codec {
+        if self.validated.is_none()
+            || frame.codec != self.codec
+            || frame.shard_size != self.shard_size
+        {
             return Ok(None);
         }
         self.has_encoded = true;
@@ -2667,6 +2790,13 @@ impl Attempt {
         frame.next_index += 1;
         let payload_len = self.shard_payload_len(frame_bytes, frame_k, index);
         let wire_len = OVERHEAD + SHARD_HEADER_LEN + payload_len;
+        if self.is_tailscale
+            && wire_len >= self.datagram_size
+            && next_datagram_rung(self.datagram_size).is_some()
+        {
+            self.blackhole_since.get_or_insert(now);
+            self.blackhole_full_shards = self.blackhole_full_shards.saturating_add(1);
+        }
         self.pacer.on_sent(now, wire_len);
         ctx.stats.bytes += wire_len as u64;
         if is_parity {
@@ -2724,6 +2854,13 @@ impl Attempt {
         let (frame_bytes, frame_k) = (frame.frame_bytes, frame.k);
         let payload_len = self.shard_payload_len(frame_bytes, frame_k, index);
         let wire_len = OVERHEAD + SHARD_HEADER_LEN + payload_len;
+        if self.is_tailscale
+            && wire_len >= self.datagram_size
+            && next_datagram_rung(self.datagram_size).is_some()
+        {
+            self.blackhole_since.get_or_insert(now);
+            self.blackhole_full_shards = self.blackhole_full_shards.saturating_add(1);
+        }
         let pn = self.pn.next().ok_or(Reason::InternalError)?;
         self.pacer.on_sent(now, wire_len);
         ctx.stats.bytes += wire_len as u64;
@@ -2759,6 +2896,7 @@ impl Attempt {
         ctx: &mut Ctx<'_>,
         now: i64,
         report: SendReport,
+        bytes: usize,
     ) -> Result<(), Reason> {
         for class in report.errors.iter().flatten() {
             ctx.stats.send_errors += 1;
@@ -2772,7 +2910,13 @@ impl Attempt {
             }
         }
         match report.final_error() {
-            Some(SendErrorClass::TooLarge) => Err(Reason::PathMtu),
+            Some(SendErrorClass::TooLarge) => {
+                if self.maybe_step_down_on_too_large(ctx, now, bytes) {
+                    Ok(())
+                } else {
+                    Err(Reason::PathMtu)
+                }
+            }
             Some(SendErrorClass::Other) => Err(Reason::SocketError),
             // Forgeable ICMP errors on both tries: while the viewer's authenticated packets arrive they are no
             // evidence of a dead path, and consent (§6.4) ends an attempt whose viewer is really gone.
@@ -2902,6 +3046,7 @@ pub(crate) struct AdmitFrame {
     pub blob: Vec<u8>,
     pub frame_bytes: u32,
     pub k: usize,
+    pub shard_size: usize,
     pub capture_us: i64,
     pub encoded_us: i64,
     /// The encoded picture's size.
@@ -2937,6 +3082,7 @@ impl AdmitFrame {
             blob,
             frame_bytes: u32::try_from(frame_bytes).unwrap_or(u32::MAX),
             k,
+            shard_size,
             capture_us: frame.capture_us,
             encoded_us: frame.encoded_us,
             width: frame.width,
@@ -2998,6 +3144,7 @@ mod tests {
             adaptive_fec: false,
             unpadded_shards: false,
             takes_mic: false,
+            is_tailscale: false,
         });
         attempt.validated = Some(SocketAddr::from(([192, 0, 2, 1], 40_000)));
         attempt.consent_at = 0;
@@ -3122,6 +3269,7 @@ mod tests {
             adaptive_fec: false,
             unpadded_shards: false,
             takes_mic: false,
+            is_tailscale: false,
         });
         attempt.validated = Some(SocketAddr::from(([192, 0, 2, 1], 40_000)));
         attempt.consent_at = 0;
@@ -3375,6 +3523,7 @@ mod tests {
             adaptive_fec: false,
             unpadded_shards: false,
             takes_mic: false,
+            is_tailscale: false,
         });
         attempt.validated = Some(SocketAddr::from(([192, 0, 2, 1], 40_000)));
         attempt.consent_at = 0;
@@ -3529,6 +3678,7 @@ mod tests {
             adaptive_fec: false,
             unpadded_shards: false,
             takes_mic: false,
+            is_tailscale: false,
         });
         attempt.validated = Some(SocketAddr::from(([192, 0, 2, 1], 40_000)));
         attempt.pacer.pace_min = QUALITY_PACE_MIN;
@@ -3604,6 +3754,7 @@ mod tests {
             adaptive_fec: false,
             unpadded_shards: false,
             takes_mic: false,
+            is_tailscale: false,
         });
         attempt.validated = Some(SocketAddr::from(([192, 0, 2, 1], 40_000)));
         attempt.consent_at = 0;
@@ -3969,6 +4120,7 @@ mod tests {
                 adaptive_fec: true,
                 unpadded_shards: false,
                 takes_mic: false,
+                is_tailscale: false,
             });
             attempt.validated = Some(SocketAddr::from(([192, 0, 2, 1], 40_000)));
             attempt.consent_at = 0;

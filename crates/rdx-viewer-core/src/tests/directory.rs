@@ -1620,3 +1620,67 @@ fn a_join_takes_the_role_back_from_a_pass_whose_questions_are_out() {
     closed(&directory, &told);
     runtime.block_on(async move { drop(viewer) });
 }
+
+#[test]
+fn tracked_devices_filtering_and_toggle_limits_probes_and_updates_rows() {
+    let (_turn, root) = (turn(), Root::new("viewer-tracked"));
+    let settings = Root::new("settings-tracked");
+    rdx_devices::tracked_devices::add(&settings.0, "node-a", "Studio").unwrap();
+    let machines = [
+        machine("node-a", "Studio", 10, true),
+        machine("node-b", "Printer", 11, true),
+    ];
+    let (tailnet, _tick) = Tailnet::with(status(&machines));
+    let around = Arc::new(Around::new(Ok(tailnet)));
+    around
+        .says
+        .lock()
+        .unwrap()
+        .insert("node-a", Says::Available);
+    let (shell_arc, _lines) = shell(root.0.to_str().unwrap());
+    let mut shell_inner = Arc::into_inner(shell_arc).unwrap();
+    shell_inner.settings = Some(settings.0.to_str().unwrap().to_owned());
+    let (directory, told) = started(Arc::new(shell_inner), &around);
+    wait_for("initial tracked pass", || {
+        directory.list_read() == ListRead::Read
+    });
+    assert_eq!(directory.filter_mode(), TailscaleFilterMode::Tracked);
+    assert_eq!(directory.tracked_count(), 1);
+    assert!(directory.is_tracked("tailscale:node-a".to_owned()));
+    assert!(!directory.is_tracked("tailscale:node-b".to_owned()));
+    let rows = directory.rows(String::new());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "tailscale:node-a");
+    assert_eq!(around.asked("node-a"), 1);
+    assert_eq!(around.asked("node-b"), 0);
+
+    directory.set_filter_mode(TailscaleFilterMode::All);
+    wait_for("all peers loaded", || {
+        directory.rows(String::new()).len() == 2
+    });
+    assert_eq!(directory.filter_mode(), TailscaleFilterMode::All);
+
+    directory.set_filter_mode(TailscaleFilterMode::RdxHosts);
+    wait_for("rdx hosts filter applied", || {
+        let rows = directory.rows(String::new());
+        rows.len() == 1 && rows[0].id == "tailscale:node-a"
+    });
+
+    directory.set_filter_mode(TailscaleFilterMode::All);
+    wait_for("all peers again", || {
+        directory.rows(String::new()).len() == 2
+    });
+    directory.toggle_tracked("tailscale:node-b".to_owned(), "Printer".to_owned());
+    wait_for("node-b tracked", || {
+        directory.is_tracked("tailscale:node-b".to_owned()) && directory.tracked_count() == 2
+    });
+    assert!(rdx_devices::tracked_devices::read(&settings.0)
+        .unwrap()
+        .contains("node-b"));
+
+    directory.toggle_tracked("tailscale:node-b".to_owned(), "Printer".to_owned());
+    wait_for("node-b untracked", || {
+        !directory.is_tracked("tailscale:node-b".to_owned()) && directory.tracked_count() == 1
+    });
+    closed(&directory, &told);
+}

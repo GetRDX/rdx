@@ -4,14 +4,72 @@
 //! the words it always had.
 
 use super::OwnerError;
+use crate::local_facts::Cause;
 use rdx_control::app_bridge::JoinFailure;
 use rdx_control::client_owner::wire;
 use std::io;
 
-/// A join error that carries why it failed, with the words `rdx join` says for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TailscaleFailureKind {
+    NotInstalled,
+    NotRunning,
+    SignedOut,
+    WaitingForApproval,
+    KeyExpired,
+    Tagged,
+    Shared,
+    Refused,
+    NotPermitted,
+    HostKeyMismatch,
+    WrongTailnet,
+    ThisComputer,
+    Ambiguous,
+    RelayedTimeout,
+    PortBlocked,
+    NotFound,
+    OtherVersion,
+    Unauthorized,
+    Unavailable,
+}
+
+impl TailscaleFailureKind {
+    pub fn from_cause(cause: Cause) -> Self {
+        match cause {
+            Cause::Stopped => Self::NotRunning,
+            Cause::SignedOut => Self::SignedOut,
+            Cause::WaitingForApproval => Self::WaitingForApproval,
+            Cause::KeyExpired => Self::KeyExpired,
+            Cause::Tagged => Self::Tagged,
+            Cause::Shared => Self::Shared,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinFailureDetail {
+    pub kind: JoinFailure,
+    pub tailscale: Option<TailscaleFailureKind>,
+}
+
+impl JoinFailureDetail {
+    pub const fn plain(kind: JoinFailure) -> Self {
+        Self {
+            kind,
+            tailscale: None,
+        }
+    }
+
+    pub const fn tailscale(kind: JoinFailure, tailscale: TailscaleFailureKind) -> Self {
+        Self {
+            kind,
+            tailscale: Some(tailscale),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Failed {
-    kind: JoinFailure,
+    detail: JoinFailureDetail,
     message: String,
 }
 
@@ -23,72 +81,133 @@ impl std::fmt::Display for Failed {
 
 impl std::error::Error for Failed {}
 
-/// An error of `error_kind` that says `message`, as any other with those would, and fails a
-/// join as `kind`.
-pub fn failed_as(error_kind: io::ErrorKind, kind: JoinFailure, message: &str) -> io::Error {
+pub fn failed_with_detail(
+    error_kind: io::ErrorKind,
+    detail: JoinFailureDetail,
+    message: &str,
+) -> io::Error {
     io::Error::new(
         error_kind,
         Failed {
-            kind,
+            detail,
             message: message.to_owned(),
         },
     )
 }
 
-/// What `rdx_control::invalid(message)` is, failing a join as `kind`.
-pub(super) fn failed(kind: JoinFailure, message: &str) -> io::Error {
-    failed_as(io::ErrorKind::InvalidData, kind, message)
+pub(super) fn failed_detail(detail: JoinFailureDetail, message: &str) -> io::Error {
+    failed_with_detail(io::ErrorKind::InvalidData, detail, message)
 }
 
-/// Why a join that ended with `error` failed: the kind it carries, else the viewer owner's code
-/// or the app lookup's mark it carries, else a cancel for an interrupt, else `Other`.
-pub fn failure_kind(error: &io::Error) -> JoinFailure {
+pub fn failed_as(error_kind: io::ErrorKind, kind: JoinFailure, message: &str) -> io::Error {
+    failed_with_detail(error_kind, JoinFailureDetail::plain(kind), message)
+}
+
+pub(super) fn failed(kind: JoinFailure, message: &str) -> io::Error {
+    failed_detail(JoinFailureDetail::plain(kind), message)
+}
+
+pub fn failure_detail(error: &io::Error) -> JoinFailureDetail {
     use crate::component::AppLookupError;
     let cause = error.get_ref();
     if let Some(failed) = cause.and_then(|cause| cause.downcast_ref::<Failed>()) {
-        return failed.kind;
+        return failed.detail;
     }
     if let Some(owner) = cause.and_then(|cause| cause.downcast_ref::<OwnerError>()) {
-        return owner_failure(owner.code);
+        return JoinFailureDetail::plain(owner_failure(owner.code));
     }
-    match cause.and_then(|cause| cause.downcast_ref::<AppLookupError>()) {
+    let kind = match cause.and_then(|cause| cause.downcast_ref::<AppLookupError>()) {
         Some(AppLookupError::Absent(_)) => JoinFailure::AppMissing,
         Some(AppLookupError::InvalidPin(_) | AppLookupError::Mismatch(_)) => {
             JoinFailure::PinMismatch
         }
         None if error.kind() == io::ErrorKind::Interrupted => JoinFailure::Canceled,
         None => JoinFailure::Other,
-    }
+    };
+    JoinFailureDetail::plain(kind)
 }
 
-/// Why a join failed for the viewer owner's `code`, once the host itself was asked and
-/// `found` is what that found (`refusal::ask`). What the host said decides where it said
-/// anything: a host that answered was reached, whatever the owner's code said.
+pub fn failure_kind(error: &io::Error) -> JoinFailure {
+    failure_detail(error).kind
+}
+
+#[cfg(test)]
 pub(super) fn probed_failure(code: wire::ErrorCode, found: crate::refusal::Found) -> JoinFailure {
+    probed_detail(code, found, &[], false).kind
+}
+
+pub(super) fn probed_detail(
+    code: wire::ErrorCode,
+    found: crate::refusal::Found,
+    local_causes: &[Cause],
+    is_relayed: bool,
+) -> JoinFailureDetail {
     use crate::refusal::Found;
     use rdx_session::Error::*;
+    let first_cause = local_causes
+        .first()
+        .copied()
+        .map(TailscaleFailureKind::from_cause);
     match found {
-        // Nothing within the wait: the owner's code is all that is known.
-        Found::Nothing => owner_failure(code),
-        // Its grants, or that it answers now: either way it was reached.
-        Found::Answered(_) => JoinFailure::Other,
-        Found::Failed(NotPermitted) => JoinFailure::NotAllowed,
-        Found::Failed(DaemonUnavailable | Io | ConnectionTimeout | Closed) => {
-            JoinFailure::Unreachable
+        Found::Nothing => JoinFailureDetail {
+            kind: owner_failure(code),
+            tailscale: first_cause.or_else(|| {
+                (is_relayed
+                    && matches!(
+                        code,
+                        wire::ErrorCode::ConnectionFailed | wire::ErrorCode::Expired
+                    ))
+                .then_some(TailscaleFailureKind::RelayedTimeout)
+            }),
+        },
+        Found::Answered(_) => JoinFailureDetail {
+            kind: JoinFailure::Other,
+            tailscale: first_cause,
+        },
+        Found::Failed(NotPermitted) => JoinFailureDetail::tailscale(
+            JoinFailure::NotAllowed,
+            TailscaleFailureKind::NotPermitted,
+        ),
+        Found::Failed(TargetMismatch) => {
+            JoinFailureDetail::tailscale(JoinFailure::Other, TailscaleFailureKind::HostKeyMismatch)
         }
-        Found::Failed(Timeout | IdentityTimeout) => JoinFailure::TimedOut,
-        Found::Failed(Busy) => JoinFailure::Busy,
-        Found::Failed(PairingNotAccepted) => JoinFailure::NeedsPairing,
-        // Another build, another device or key than the one asked for, or no Direct session.
-        Found::Failed(
-            InvalidProtocol | HandshakeTimeout | LimitExceeded | Unauthorized | TargetMismatch
-            | DirectUnavailable,
-        ) => JoinFailure::Other,
+        Found::Failed(ConnectionTimeout) => JoinFailureDetail::tailscale(
+            JoinFailure::Unreachable,
+            if is_relayed {
+                TailscaleFailureKind::RelayedTimeout
+            } else {
+                first_cause.unwrap_or(TailscaleFailureKind::PortBlocked)
+            },
+        ),
+        Found::Failed(DaemonUnavailable) => JoinFailureDetail::tailscale(
+            JoinFailure::Unreachable,
+            first_cause.unwrap_or(TailscaleFailureKind::Unavailable),
+        ),
+        Found::Failed(Io | Closed) => JoinFailureDetail {
+            kind: JoinFailure::Unreachable,
+            tailscale: first_cause,
+        },
+        Found::Failed(Timeout | IdentityTimeout) => JoinFailureDetail {
+            kind: JoinFailure::TimedOut,
+            tailscale: if is_relayed {
+                Some(TailscaleFailureKind::RelayedTimeout)
+            } else {
+                first_cause
+            },
+        },
+        Found::Failed(Busy) => JoinFailureDetail::plain(JoinFailure::Busy),
+        Found::Failed(PairingNotAccepted) => JoinFailureDetail::plain(JoinFailure::NeedsPairing),
+        Found::Failed(InvalidProtocol | HandshakeTimeout | LimitExceeded) => {
+            JoinFailureDetail::tailscale(JoinFailure::Other, TailscaleFailureKind::OtherVersion)
+        }
+        Found::Failed(Unauthorized) => JoinFailureDetail::tailscale(
+            JoinFailure::Other,
+            first_cause.unwrap_or(TailscaleFailureKind::Unauthorized),
+        ),
+        Found::Failed(DirectUnavailable) => JoinFailureDetail::plain(JoinFailure::Other),
     }
 }
 
-/// Why a join failed for the viewer owner's `code`. Every code has a kind: a new one does not
-/// build without one.
 pub(super) fn owner_failure(code: wire::ErrorCode) -> JoinFailure {
     use wire::ErrorCode::*;
     match code {
@@ -266,5 +385,67 @@ mod tests {
             let error = io::Error::from(mark(io::Error::other("lookup")));
             assert_eq!(failure_kind(&error), kind);
         }
+    }
+
+    #[test]
+    fn probed_detail_preserves_structured_tailscale_failure_causes() {
+        use crate::refusal::Found;
+        use rdx_session::Error as Session;
+        assert_eq!(
+            probed_detail(
+                ConnectionFailed,
+                Found::Failed(Session::NotPermitted),
+                &[],
+                false
+            ),
+            JoinFailureDetail::tailscale(
+                JoinFailure::NotAllowed,
+                TailscaleFailureKind::NotPermitted
+            )
+        );
+        assert_eq!(
+            probed_detail(
+                ConnectionFailed,
+                Found::Failed(Session::TargetMismatch),
+                &[],
+                false
+            ),
+            JoinFailureDetail::tailscale(JoinFailure::Other, TailscaleFailureKind::HostKeyMismatch)
+        );
+        assert_eq!(
+            probed_detail(
+                ConnectionFailed,
+                Found::Failed(Session::ConnectionTimeout),
+                &[],
+                false
+            ),
+            JoinFailureDetail::tailscale(
+                JoinFailure::Unreachable,
+                TailscaleFailureKind::PortBlocked
+            )
+        );
+        assert_eq!(
+            probed_detail(
+                ConnectionFailed,
+                Found::Failed(Session::ConnectionTimeout),
+                &[],
+                true
+            ),
+            JoinFailureDetail::tailscale(
+                JoinFailure::Unreachable,
+                TailscaleFailureKind::RelayedTimeout
+            )
+        );
+        assert_eq!(
+            probed_detail(ConnectionFailed, Found::Nothing, &[Cause::Tagged], false),
+            JoinFailureDetail::tailscale(JoinFailure::Unreachable, TailscaleFailureKind::Tagged)
+        );
+        let detail = JoinFailureDetail::tailscale(
+            JoinFailure::NotAllowed,
+            TailscaleFailureKind::NotPermitted,
+        );
+        let err = failed_detail(detail, "refused");
+        assert_eq!(failure_detail(&err), detail);
+        assert_eq!(failure_kind(&err), JoinFailure::NotAllowed);
     }
 }

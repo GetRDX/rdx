@@ -118,6 +118,7 @@ pub struct HomeParts {
 /// All Tab-stop focus handles owned by one computer row on the Computers page.
 pub(super) struct RowFocus {
     pub(super) lead: FocusHandle,
+    pub(super) track: FocusHandle,
     pub(super) go: FocusHandle,
     pub(super) apps: FocusHandle,
     pub(super) more: FocusHandle,
@@ -130,6 +131,7 @@ impl RowFocus {
     fn new(cx: &mut Context<Home>) -> Self {
         Self {
             lead: cx.focus_handle().tab_stop(true),
+            track: cx.focus_handle().tab_stop(true),
             go: cx.focus_handle().tab_stop(true),
             apps: cx.focus_handle().tab_stop(true),
             more: cx.focus_handle().tab_stop(true),
@@ -142,6 +144,7 @@ impl RowFocus {
     fn holds(&self, window: &Window) -> bool {
         [
             &self.lead,
+            &self.track,
             &self.go,
             &self.apps,
             &self.more,
@@ -469,6 +472,11 @@ impl Home {
                 let read = home.update_in(cx, |home, window, cx| {
                     home.reload(cx);
                     home.follow_directory(window, cx);
+                    if home.welcome.is_open
+                        && home.hub.read(cx).hub().step() == rdx_app_chrome::hub::Step::Tailscale
+                    {
+                        home.hub.read(cx).refresh_tailscale_health();
+                    }
                 });
                 if read.is_err() {
                     break;
@@ -869,10 +877,7 @@ impl Home {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let refused = |sentence: &str| ConnectState::Failed {
-            sentence: sentence.to_owned(),
-            can_retry: false,
-        };
+        let refused = |sentence: &str| ConnectState::failed(sentence, false);
         let Ok(app) = AppId::try_from(app) else {
             self.connects
                 .refuse(row_id, refused(interface::JOIN_FAILED), None);
@@ -889,6 +894,74 @@ impl Home {
             return;
         }
         self.join(row_id, Some(app), window, cx);
+    }
+
+    pub(super) fn run_failure_action(
+        &mut self,
+        row_id: &str,
+        action: rdx_app_chrome::connect::FailureAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use rdx_app_chrome::connect::FailureAction;
+        use rdx_app_chrome::hub::{Act, Mark};
+        use rdx_viewer_core::facade::Target;
+        match action {
+            FailureAction::OpenTailscaleAcls => {
+                cx.open_url(rdx_words::TAILSCALE_ACLS_URL);
+            }
+            FailureAction::CopyJsonGrant => {
+                self.hub.update(cx, |hub, cx| {
+                    hub.act(Page::Devices, Act::CopyAccessSnippet, "", "", window, cx);
+                });
+            }
+            FailureAction::ClearSavedKey => {
+                let Some(row) = self.row_now(row_id) else {
+                    self.tell_line(interface::ROW_GONE, Mark::Failure, cx);
+                    return;
+                };
+                let Some(Target::Tailscale { device }) = row.target else {
+                    return;
+                };
+                let row_id = row_id.to_owned();
+                let (tx, rx) = async_channel::bounded(1);
+                let spawned = std::thread::Builder::new()
+                    .name("rdx-interface-forget-key".into())
+                    .spawn(move || {
+                        let mut out = Vec::new();
+                        let res = rdx_ops::host_keys::run(&device, &mut out);
+                        let _ = tx.try_send(res);
+                    });
+                if spawned.is_err() {
+                    self.tell_line(interface::HELPER_FAILED, Mark::Failure, cx);
+                    return;
+                }
+                cx.spawn_in(window, async move |home, cx| {
+                    let result = rx
+                        .recv()
+                        .await
+                        .unwrap_or(Err(interface::HELPER_FAILED.to_owned()));
+                    let _ = home.update_in(cx, |home, window, cx| match result {
+                        Ok(()) => {
+                            home.dismiss(&row_id, window, cx);
+                            home.tell_line(
+                                "Cleared the saved host key. Try connecting again.",
+                                Mark::Ok,
+                                cx,
+                            );
+                        }
+                        Err(_) => {
+                            home.tell_line(
+                                "Could not clear the saved host key.",
+                                Mark::Failure,
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     /// Dismiss on a row's failure line: the line goes, and the keyboard goes to the row, which is

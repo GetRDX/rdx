@@ -73,20 +73,15 @@ pub struct Seen {
 }
 
 impl Seen {
-    /// Whether the device is let in: it holds the grant, and the host running here is
-    /// confirmed to keep to the rule and has a Tailscale program to ask. No other
-    /// combination is a success.
     pub fn is_let_in(&self) -> bool {
-        self.standing == Standing::Confirmed
-            && !self.asks_no_tailscale
-            && self.grant == Grant::Granted
+        self.standing == Standing::Confirmed && !self.asks_no_tailscale && self.grant.is_granted()
     }
 
-    /// What was seen, in a sentence for the grant and one for the host. `name` is the device
-    /// as the table shows it.
     pub fn words(&self, name: &str) -> String {
         let grant = match self.grant {
-            Grant::Granted => format!("{name} holds the grant toward this computer."),
+            Grant::Granted | Grant::Structured(_) => {
+                format!("{name} holds the grant toward this computer.")
+            }
             Grant::NotGranted => format!("{name} does not hold the grant yet."),
             Grant::NotUnderstood => format!(
                 "{name} holds a grant that this version of RDX cannot read, which lets it in nowhere."
@@ -279,6 +274,8 @@ pub fn run(typed: &str, output: &mut impl Write) -> Result<(), String> {
         plan.bound.as_secs() / 60
     ))?;
     let interrupt = interrupt::Guard::new();
+    let watcher = ChangeWatcher::start(reading.tailscale());
+    let notify = watcher.as_ref().map(|w| &w.rx);
     let began = Instant::now();
     let (end, last) = wait_printing(
         plan,
@@ -286,13 +283,66 @@ pub fn run(typed: &str, output: &mut impl Write) -> Result<(), String> {
         output,
         || look(&reading, device),
         || began.elapsed(),
-        |span| interrupt.sleep(span),
+        |span| interrupt.sleep_or_notify(span, notify),
     )?;
+    drop(watcher);
     match end {
         End::LetIn => writeln!(output, "{}", let_in_line(&name))
             .and_then(|()| output.flush())
             .map_err(|_| crate::OUTPUT_ERROR.to_owned()),
         End::Stopped(why) => Err(stopped_line(&name, why, plan, Some(&last))),
+    }
+}
+
+pub(crate) struct ChangeWatcher {
+    pub(crate) rx: std::sync::mpsc::Receiver<()>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl ChangeWatcher {
+    pub(crate) fn start(
+        tailscale: std::sync::Arc<dyn rdx_session::LocalTailscale>,
+    ) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("rdx-access-wait".into())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                let entered = runtime.enter();
+                let mut changes = tailscale.changes();
+                drop(entered);
+                runtime.block_on(async move {
+                    let mut stop_rx = stop_rx;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut stop_rx => break,
+                            _ = changes.changed() => {
+                                let _ = tx.try_send(());
+                            }
+                        }
+                    }
+                });
+            })
+            .ok()?;
+        Some(Self {
+            rx,
+            stop: Some(stop_tx),
+        })
+    }
+}
+
+impl Drop for ChangeWatcher {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
     }
 }
 
@@ -329,6 +379,7 @@ fn wait_printing(
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod interrupt {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
     static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -354,11 +405,25 @@ mod interrupt {
             }
         }
 
-        /// Sleeps `span` in short slices, and says whether Ctrl+C came meanwhile or before.
-        pub fn sleep(&self, span: Duration) -> bool {
+        pub fn sleep_or_notify(&self, span: Duration, notify: Option<&Receiver<()>>) -> bool {
             let until = Instant::now() + span;
-            while !INTERRUPTED.load(Ordering::Acquire) && Instant::now() < until {
-                std::thread::sleep(SLICE.min(until.saturating_duration_since(Instant::now())));
+            while !INTERRUPTED.load(Ordering::Acquire) {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let step = SLICE.min(remaining);
+                match notify {
+                    Some(rx) => match rx.recv_timeout(step) {
+                        Ok(()) => {
+                            while rx.try_recv().is_ok() {}
+                            return INTERRUPTED.load(Ordering::Acquire);
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => std::thread::sleep(step),
+                    },
+                    None => std::thread::sleep(step),
+                }
             }
             INTERRUPTED.load(Ordering::Acquire)
         }
@@ -377,6 +442,7 @@ mod interrupt {
 #[cfg(target_os = "windows")]
 mod interrupt {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::System::Console::{
         SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT,
@@ -404,11 +470,25 @@ mod interrupt {
             Self
         }
 
-        /// Sleeps `span` in short slices, and says whether Ctrl+C came meanwhile or before.
-        pub fn sleep(&self, span: Duration) -> bool {
+        pub fn sleep_or_notify(&self, span: Duration, notify: Option<&Receiver<()>>) -> bool {
             let until = Instant::now() + span;
-            while !INTERRUPTED.load(Ordering::Acquire) && Instant::now() < until {
-                std::thread::sleep(SLICE.min(until.saturating_duration_since(Instant::now())));
+            while !INTERRUPTED.load(Ordering::Acquire) {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let step = SLICE.min(remaining);
+                match notify {
+                    Some(rx) => match rx.recv_timeout(step) {
+                        Ok(()) => {
+                            while rx.try_recv().is_ok() {}
+                            return INTERRUPTED.load(Ordering::Acquire);
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => std::thread::sleep(step),
+                    },
+                    None => std::thread::sleep(step),
+                }
             }
             INTERRUPTED.load(Ordering::Acquire)
         }
@@ -725,5 +805,42 @@ mod tests {
         );
         assert_eq!(ended.unwrap_err(), crate::OUTPUT_ERROR);
         assert_eq!(looks.get(), 1);
+    }
+
+    #[test]
+    fn change_watcher_wakes_immediately_on_bus_tick_and_structured_grant_is_let_in() {
+        struct Ticking {
+            rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<()>>>,
+        }
+        impl LocalTailscale for Ticking {
+            fn status(&self, _: Peers) -> rdx_session::Asked<'_, Answer> {
+                Box::pin(std::future::ready(Err(NoAnswer::DaemonUnavailable)))
+            }
+            fn whois(&self, _: Proto, _: Subject) -> rdx_session::Asked<'_, Answer> {
+                Box::pin(std::future::ready(Err(NoAnswer::DaemonUnavailable)))
+            }
+            fn changes(&self) -> rdx_session::Changes {
+                match self.rx.lock().unwrap().take() {
+                    Some(rx) => rdx_session::Changes::new(rx),
+                    None => rdx_session::Changes::none(),
+                }
+            }
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let tailscale = std::sync::Arc::new(Ticking {
+            rx: std::sync::Mutex::new(Some(rx)),
+        });
+        let watcher = ChangeWatcher::start(tailscale).unwrap();
+        let began = Instant::now();
+        tx.blocking_send(()).unwrap();
+        assert_eq!(watcher.rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+        assert!(began.elapsed() < Duration::from_secs(2));
+        drop(watcher);
+
+        let policy = rdx_session::access::GrantedPolicy {
+            allow_view: true,
+            ..rdx_session::access::GrantedPolicy::empty()
+        };
+        assert!(seen(Standing::Confirmed, Grant::Structured(policy)).is_let_in());
     }
 }

@@ -156,6 +156,7 @@ fn controls(blocks: &[Block]) -> Vec<Control> {
             Block::Card { controls, .. }
             | Block::Buttons(controls)
             | Block::Progress { controls, .. } => controls.clone(),
+            Block::List { rows, .. } => rows.iter().flat_map(|row| row.controls.clone()).collect(),
             Block::Armed(armed) => armed.controls.to_vec(),
             _ => Vec::new(),
         })

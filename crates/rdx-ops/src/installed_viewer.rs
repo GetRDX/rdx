@@ -21,11 +21,12 @@ use std::{
 
 // Why a join failed, as the app bridge says it.
 mod failure;
-use failure::{failed, probed_failure};
-pub use failure::{failed_as, failure_kind};
-// The app bridge's join of a typed target.
+use failure::{failed, failed_detail, probed_detail};
+pub use failure::{
+    failed_as, failure_detail, failure_kind, JoinFailureDetail, TailscaleFailureKind,
+};
 mod typed_join;
-pub use typed_join::join_typed;
+pub use typed_join::{join_typed, join_typed_detailed};
 
 // The interface's window of its own is the Direct join `rdx join` makes.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -989,17 +990,32 @@ fn join_failure<F: JoinFront>(
     };
     let found = refusal::ask(host, &mut goes_on);
     if found.is_refusal() {
-        return failed(JoinFailure::NotAllowed, refusal::NOT_ALLOWED);
+        return failed_detail(
+            JoinFailureDetail::tailscale(
+                JoinFailure::NotAllowed,
+                TailscaleFailureKind::NotPermitted,
+            ),
+            refusal::NOT_ALLOWED,
+        );
     }
     let said = refusal::failure(&owner_reason(code), found, name, host);
     if refusal::may_be_other_build(found) {
         if let Some(said) = version.and_then(|version| other_build(version, &said, &mut goes_on)) {
-            return invalid(&said);
+            return failed_detail(
+                JoinFailureDetail::tailscale(
+                    JoinFailure::Other,
+                    TailscaleFailureKind::OtherVersion,
+                ),
+                &said,
+            );
         }
     }
-    // What the local Tailscale shows follows what was found.
+    let (causes, is_relayed) = crate::local_facts::read_causes_and_relayed(host.expected_node());
     let lines = crate::local_facts::join_failure_lines(host.expected_node());
-    failed(probed_failure(code, found), &closing(code, &said, &lines))
+    failed_detail(
+        probed_detail(code, found, &causes, is_relayed),
+        &closing(code, &said, &lines),
+    )
 }
 
 /// What a join that failed over another build ends with, from the host's own answer to which

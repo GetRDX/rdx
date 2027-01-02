@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 pub(crate) const STORE_DIRECTORY: &str = "LAN";
 
 #[cfg(any(feature = "installed-paths", windows))]
-pub(crate) const KEPT_NAMES: [&str; 22] = [
+pub(crate) const KEPT_NAMES: [&str; 23] = [
     "lan-hosting.json",
     "lan-name-sharing.json",
     "lan-viewer-names.json",
@@ -38,6 +38,7 @@ pub(crate) const KEPT_NAMES: [&str; 22] = [
     "app-cli.json",
     "interface-launch.json",
     "guest-direct-p2p.json",
+    "delegated-access.json",
 ];
 
 #[cfg(feature = "installed-paths")]

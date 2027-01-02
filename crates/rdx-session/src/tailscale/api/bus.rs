@@ -36,18 +36,14 @@ use crate::tailscale::local::Ticker;
 ///
 /// The two bits a current daemon refuses are not asked for (`ValidateNotifyWatchOpt`): the
 /// initial network map (1 << 3) and the rate limit (1 << 8).
-const MASK: u64 = (1 << 1) | (1 << 2) | (1 << 4) | (1 << 12) | (1 << 15);
+pub(super) const MASK: u64 =
+    (1 << 1) | (1 << 2) | (1 << 4) | (1 << 12) | (1 << 13) | (1 << 15) | (1 << 18);
 
 /// The most one notification may hold.
 const MAX_MESSAGE: usize = 1024 * 1024;
 
 /// The most that is read on one connection before the bus is taken up again on a new one.
 const MAX_STREAM: usize = 64 * 1024 * 1024;
-
-/// How long a connection may go without a whole notification before the bus is taken up
-/// again on a new one. A quiet tailnet says nothing for long, and a connection that died
-/// silently says nothing either.
-const IDLE: Duration = Duration::from_secs(300);
 
 /// How long after a connection ended the bus is taken up again: this long after one that
 /// brought a notification that could be read, and twice as long each time after one that
@@ -107,7 +103,7 @@ async fn follow_once<C: Connector>(connector: &C, deadline: Duration, ticker: &T
     };
     let (mut was_read, mut total) = (false, 0);
     while total < MAX_STREAM {
-        let Ok(Ok(Some(line))) = timeout(IDLE, lines.next(MAX_MESSAGE)).await else {
+        let Ok(Some(line)) = lines.next(MAX_MESSAGE).await else {
             break;
         };
         total += line.len() + 1;

@@ -170,6 +170,7 @@ pub enum Act {
     /// Takes the reset's arm away.
     CancelResetAll,
     CopyAccessSnippet,
+    CopyDeviceAccessSnippet(String),
     Forget(String),
     /// Shows the name field under a saved pairing, by its id.
     RenamePairing(String),
@@ -192,6 +193,7 @@ pub enum Act {
     SignOut,
     OtherEmail,
     GetTailscale,
+    OpenTailscaleAcls,
     /// macOS: opens System Settings at a list of Privacy & Security, which changes nothing
     /// there. Never waits for a change.
     OpenPrivacy(PrivacyPane),
@@ -595,6 +597,44 @@ pub struct ListRow {
     pub note: Option<String>,
     pub state: Option<CardState>,
     pub spoken: String,
+    pub controls: Vec<Control>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailscaleCause {
+    Stopped,
+    SignedOut,
+    WaitingForApproval,
+    KeyExpired,
+    Tagged,
+    Shared,
+}
+
+impl TailscaleCause {
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::Stopped => rdx_words::interface::JOIN_TAILSCALE_NOT_RUNNING,
+            Self::SignedOut => rdx_words::interface::JOIN_TAILSCALE_SIGNED_OUT,
+            Self::WaitingForApproval => rdx_words::interface::JOIN_TAILSCALE_WAITING_APPROVAL,
+            Self::KeyExpired => rdx_words::interface::JOIN_TAILSCALE_KEY_EXPIRED,
+            Self::Tagged => rdx_words::interface::JOIN_TAILSCALE_TAGGED,
+            Self::Shared => rdx_words::interface::JOIN_TAILSCALE_SHARED,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct TailscaleHealthInfo {
+    pub found: bool,
+    pub running: bool,
+    pub causes: Vec<TailscaleCause>,
+    pub shields_up: Option<bool>,
+    pub route_all: Option<bool>,
+    pub exit_node_active: bool,
+    pub peer_count: Option<usize>,
+    pub granted_peer_count: Option<usize>,
+    pub delegated_opt_in: bool,
+    pub lines: Vec<String>,
 }
 
 /// A card's word of state, and the status mark drawn beside it where the word is the state of
@@ -1272,6 +1312,7 @@ pub struct Hub {
     /// Unix seconds of the last successful read of the status, the pairings, the guest
     /// links and the plan, so a failure can say when the value it still shows was read.
     read_at: [Option<u64>; 4],
+    tailscale_health: Option<TailscaleHealthInfo>,
     holds: RefCell<Holds>,
 }
 
@@ -1282,6 +1323,7 @@ struct VisibleState {
     links: Read<GuestLinks>,
     plan: Read<AccountPlan>,
     access: Read<AccessList>,
+    tailscale_health: Option<TailscaleHealthInfo>,
     busy: Option<Act>,
     said: Option<(Page, Vec<String>, bool)>,
     told_len: usize,
@@ -2094,6 +2136,10 @@ impl Hub {
                 devices: Vec::new(),
                 all: true,
             },
+            Act::CopyDeviceAccessSnippet(device) => Request::AccessSnippet {
+                devices: vec![device.clone()],
+                all: false,
+            },
             Act::Forget(id) => Request::PairingForget { id: id.clone() },
             Act::Revoke(id) => Request::GuestRevoke { id: id.clone() },
             Act::SignOut => Request::AccountSignOut,
@@ -2172,6 +2218,7 @@ impl Hub {
                 return Vec::new();
             }
             Act::GetTailscale => return vec![Job::Open(words::TAILSCALE_DOWNLOAD)],
+            Act::OpenTailscaleAcls => return vec![Job::Open(rdx_words::TAILSCALE_ACLS_URL)],
             Act::OpenPrivacy(pane) => return vec![Job::Open(pane.url())],
             Act::OpenNetworkSettings => {
                 return vec![Job::Open(rdx_words::WINDOWS_NETWORK_SETTINGS_URL)];
@@ -2603,6 +2650,15 @@ impl Hub {
         (jobs, changed)
     }
 
+    pub fn set_tailscale_health(&mut self, health: TailscaleHealthInfo) -> bool {
+        let next = Some(health);
+        if self.tailscale_health == next {
+            return false;
+        }
+        self.tailscale_health = next;
+        true
+    }
+
     fn visible_state(&self) -> VisibleState {
         let guest_arm = self.guest_arm.take();
         self.guest_arm.set(guest_arm.clone());
@@ -2614,6 +2670,7 @@ impl Hub {
             links: self.links.clone(),
             plan: self.plan.clone(),
             access: self.access.clone(),
+            tailscale_health: self.tailscale_health.clone(),
             busy: self.busy.clone(),
             said: self.said.clone(),
             told_len: self.told.borrow().len(),
@@ -3744,11 +3801,36 @@ impl Hub {
                 tone: Tone::Secondary,
             });
         }
+        if let Some(health) = &self.tailscale_health {
+            if health.running && health.causes.is_empty() && health.granted_peer_count == Some(0) {
+                blocks.push(Block::Paragraph {
+                    text: rdx_words::interface::TAILSCALE_GRANTS_MISSING.to_owned(),
+                    tone: Tone::Secondary,
+                });
+            }
+            if health.shields_up == Some(true)
+                && !status
+                    .tailscale
+                    .lines
+                    .iter()
+                    .any(|line| line == rdx_words::TAILSCALE_SHIELDS_UP)
+            {
+                blocks.push(Block::Paragraph {
+                    text: rdx_words::TAILSCALE_SHIELDS_UP.to_owned(),
+                    tone: Tone::Secondary,
+                });
+            }
+        }
         blocks.push(Block::Buttons(vec![
             Control::button(Act::CopyAccessSnippet, words::ACCESS_SNIPPET, idle),
+            Control::button(
+                Act::OpenTailscaleAcls,
+                rdx_words::interface::OPEN_TAILSCALE_ACLS,
+                true,
+            ),
             Control::button(Act::ShowAccess, words::SHOW_ACCESS, idle),
         ]));
-        blocks.extend(self.access_blocks());
+        blocks.extend(self.access_blocks(idle));
         blocks.push(Block::Buttons(vec![Control::button(
             Act::Refresh,
             words::REFRESH,
@@ -3761,7 +3843,7 @@ impl Hub {
 
     /// Who has access, once Show Who Has Access asked: the wait, why the ask failed, or the
     /// list in the app's words.
-    fn access_blocks(&self) -> Vec<Block> {
+    fn access_blocks(&self, idle: bool) -> Vec<Block> {
         if matches!(self.access, Read::Unasked) {
             return Vec::new();
         }
@@ -3772,7 +3854,7 @@ impl Hub {
             Reading::Waiting | Reading::Still => {
                 blocks.extend(self.waiting_blocks(Slot::Access, true));
             }
-            Reading::Got(list) => access_list_blocks(&mut blocks, list),
+            Reading::Got(list) => access_list_blocks(&mut blocks, list, idle),
             Reading::Failed { sentence, .. } => {
                 blocks.push(Block::Paragraph {
                     text: format!("{}\n{sentence}", words::ACCESS_FAILED),
@@ -4395,25 +4477,131 @@ impl Hub {
                 ));
                 match self.status.shown() {
                     Some(status) => {
-                        let ready = status.tailscale.found && status.tailscale.running;
-                        blocks.push(Block::Card {
-                            title: if ready {
-                                words::STEP_TAILSCALE_READY.to_owned()
-                            } else {
-                                status.tailscale.lines.first().cloned().unwrap_or_default()
-                            },
-                            spoken_title: None,
-                            note: None,
-                            state: None,
-                            controls: if ready {
-                                Vec::new()
-                            } else {
-                                vec![
-                                    Control::button(Act::Refresh, words::CHECK_AGAIN, true),
-                                    Control::accent(Act::GetTailscale, words::GET_TAILSCALE, true),
-                                ]
-                            },
-                        });
+                        let idle = self.busy.is_none();
+                        let health = self.tailscale_health.as_ref();
+                        let found = health.map_or(status.tailscale.found, |h| h.found);
+                        let running = health.map_or(status.tailscale.running, |h| h.running);
+                        let ready = found && running;
+                        let causes = health.map(|h| h.causes.as_slice()).unwrap_or(&[]);
+                        let shields_up = health.and_then(|h| h.shields_up) == Some(true);
+                        if !ready {
+                            let title = causes
+                                .first()
+                                .map(|cause| cause.sentence().to_owned())
+                                .or_else(|| status.tailscale.lines.first().cloned())
+                                .unwrap_or_default();
+                            let note = (causes.len() > 1).then(|| {
+                                causes[1..]
+                                    .iter()
+                                    .map(|cause| cause.sentence())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            });
+                            let mut controls = vec![
+                                Control::button(Act::Refresh, words::CHECK_AGAIN, true),
+                                Control::accent(Act::GetTailscale, words::GET_TAILSCALE, true),
+                            ];
+                            if causes.contains(&TailscaleCause::WaitingForApproval) {
+                                controls.push(Control::button(
+                                    Act::OpenTailscaleAcls,
+                                    rdx_words::interface::OPEN_TAILSCALE_ACLS,
+                                    true,
+                                ));
+                            }
+                            blocks.push(Block::Card {
+                                title,
+                                spoken_title: None,
+                                note,
+                                state: None,
+                                controls,
+                            });
+                        } else if !causes.is_empty() || shields_up {
+                            let mut issues: Vec<&str> =
+                                causes.iter().map(|cause| cause.sentence()).collect();
+                            if shields_up {
+                                issues.push(rdx_words::TAILSCALE_SHIELDS_UP);
+                            }
+                            let title = issues
+                                .first()
+                                .copied()
+                                .unwrap_or(words::STEP_TAILSCALE_READY)
+                                .to_owned();
+                            let note = (issues.len() > 1).then(|| issues[1..].join(" "));
+                            let mut controls =
+                                vec![Control::button(Act::Refresh, words::CHECK_AGAIN, true)];
+                            if causes.iter().any(|cause| {
+                                matches!(
+                                    cause,
+                                    TailscaleCause::Tagged | TailscaleCause::WaitingForApproval
+                                )
+                            }) {
+                                controls.push(Control::button(
+                                    Act::OpenTailscaleAcls,
+                                    rdx_words::interface::OPEN_TAILSCALE_ACLS,
+                                    true,
+                                ));
+                            }
+                            blocks.push(Block::Card {
+                                title,
+                                spoken_title: None,
+                                note,
+                                state: Some(CardState::marked("Action needed", Mark::Warning)),
+                                controls,
+                            });
+                        } else if health.and_then(|h| h.granted_peer_count) == Some(0) {
+                            blocks.push(Block::Card {
+                                title: "Add the RDX access grant".to_owned(),
+                                spoken_title: None,
+                                note: Some(
+                                    rdx_words::interface::TAILSCALE_GRANTS_MISSING.to_owned(),
+                                ),
+                                state: Some(CardState::marked("Grant needed", Mark::Warning)),
+                                controls: vec![
+                                    Control::accent(
+                                        Act::CopyAccessSnippet,
+                                        rdx_words::interface::COPY_JSON_GRANT,
+                                        idle,
+                                    ),
+                                    Control::button(
+                                        Act::OpenTailscaleAcls,
+                                        rdx_words::interface::OPEN_TAILSCALE_ACLS,
+                                        true,
+                                    ),
+                                ],
+                            });
+                            blocks.push(Block::Card {
+                                title: "Waiting for grant confirmation".to_owned(),
+                                spoken_title: None,
+                                note: Some(
+                                    "After saving the grant in Tailscale Access Controls, RDX checks automatically.".to_owned(),
+                                ),
+                                state: Some(CardState::marked("Checking", Mark::Progress)),
+                                controls: vec![Control::button(
+                                    Act::Refresh,
+                                    words::CHECK_AGAIN,
+                                    true,
+                                )],
+                            });
+                        } else {
+                            let granted = health.and_then(|h| h.granted_peer_count);
+                            let note = granted.filter(|count| *count > 0).map(|count| {
+                                if count == 1 {
+                                    "1 device is granted RDX access.".to_owned()
+                                } else {
+                                    format!("{count} devices are granted RDX access.")
+                                }
+                            });
+                            let state = granted
+                                .filter(|count| *count > 0)
+                                .map(|_| CardState::marked("Ready", Mark::Ok));
+                            blocks.push(Block::Card {
+                                title: words::STEP_TAILSCALE_READY.to_owned(),
+                                spoken_title: None,
+                                note,
+                                state,
+                                controls: Vec::new(),
+                            });
+                        }
                         self.note_stale_status(&mut blocks);
                     }
                     None => blocks.extend(self.without_status().unwrap_or_default()),
@@ -4621,9 +4809,21 @@ fn account_gains(blocks: &mut Vec<Block>) {
     });
 }
 
-/// A device of the access list as a row: its name, its state and why, read as one item in
-/// that order.
-fn access_row(device: &rdx_control::app_bridge::AccessDevice) -> ListRow {
+fn device_snippet_target(name: &str) -> String {
+    if let Some((prefix, rest)) = name.split_once(" (") {
+        let is_label = !prefix.is_empty()
+            && prefix.len() <= 63
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if is_label && rest.ends_with(')') {
+            return prefix.to_owned();
+        }
+    }
+    name.to_owned()
+}
+
+fn access_row(device: &rdx_control::app_bridge::AccessDevice, idle: bool) -> ListRow {
     let mut notes = Vec::new();
     if device.grant == AccessGrant::NotUnderstood {
         notes.push(words::ACCESS_NOT_UNDERSTOOD.to_owned());
@@ -4644,11 +4844,24 @@ fn access_row(device: &rdx_control::app_bridge::AccessDevice) -> ListRow {
         .flatten()
         .collect::<Vec<_>>()
         .join(", ");
+    let controls = device
+        .name
+        .as_deref()
+        .map(|name| {
+            vec![Control::button(
+                Act::CopyDeviceAccessSnippet(device_snippet_target(name)),
+                "Copy Device Grant",
+                idle,
+            )
+            .spoken_as(format!("Copy Device Grant for {title}"))]
+        })
+        .unwrap_or_default();
     ListRow {
         title,
         note,
         state: Some(CardState::word(state)),
         spoken,
+        controls,
     }
 }
 
@@ -4659,7 +4872,7 @@ fn retry_access() -> Block {
 /// The access list in the app's words: what the rule comes to, the allowed devices, then the
 /// rest, each group in the bridge's order, and what is said where nothing is allowed. Where
 /// Tailscale was not read, why, and nothing of who is allowed.
-fn access_list_blocks(blocks: &mut Vec<Block>, list: &AccessList) {
+fn access_list_blocks(blocks: &mut Vec<Block>, list: &AccessList, idle: bool) {
     let rule = words::AccessRule::from(list.rule);
     blocks.push(Block::Paragraph {
         text: words::access_rule_lead(rule).to_owned(),
@@ -4669,7 +4882,10 @@ fn access_list_blocks(blocks: &mut Vec<Block>, list: &AccessList) {
         |device: &&rdx_control::app_bridge::AccessDevice| device.grant == AccessGrant::Granted;
     let granted = list.devices.iter().filter(is_granted);
     let others = list.devices.iter().filter(|device| !is_granted(device));
-    let rows: Vec<ListRow> = granted.chain(others).map(access_row).collect();
+    let rows: Vec<ListRow> = granted
+        .chain(others)
+        .map(|device| access_row(device, idle))
+        .collect();
     if !rows.is_empty() {
         blocks.push(Block::List {
             name: words::WHO_HAS_ACCESS.to_owned(),
@@ -4757,6 +4973,7 @@ fn changes_something(act: &Act) -> bool {
             | Act::RenamePairing(_)
             | Act::CancelRename
             | Act::GetTailscale
+            | Act::OpenTailscaleAcls
             | Act::OpenPrivacy(_)
             | Act::OpenNetworkSettings
             | Act::SeePlans

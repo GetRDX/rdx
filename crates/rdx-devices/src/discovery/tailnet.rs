@@ -169,6 +169,14 @@ impl Reading {
         self.tailnet.held_each(devices, answers)
     }
 
+    pub fn changes(&self) -> rdx_session::Changes {
+        self.tailscale.changes()
+    }
+
+    pub fn tailscale(&self) -> Arc<dyn LocalTailscale> {
+        Arc::clone(&self.tailscale)
+    }
+
     /// What the local Tailscale says of the device at each of `addresses`, in their order.
     /// The session crate asks, as admission asks about a node, a few at a time and all
     /// within the budget (`whois_each`). No answer where the asking cannot start.
@@ -181,6 +189,7 @@ impl Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rdx_session::access::GrantedPolicy;
 
     fn status() -> serde_json::Value {
         let peer = |id: &str, user: u64, name: &str, last: u8| {
@@ -249,11 +258,28 @@ mod tests {
         let studio = tailnet.peers.iter().find(is_studio).unwrap();
         let held = |answer: Vec<u8>| tailnet.held(studio, studio.addresses[0], &answer);
         let granted = serde_json::json!({ access::CAPABILITY: [] });
+        let granted_empty_obj = serde_json::json!({ access::CAPABILITY: [{}] });
+        let structured_view = serde_json::json!({
+            access::CAPABILITY: [{"v": 1, "modes": ["view"], "features": ["audio"]}]
+        });
         let narrowed = serde_json::json!({ access::CAPABILITY: [{"limit": 1}] });
+        let view_policy = GrantedPolicy {
+            allow_view: true,
+            allow_audio: true,
+            ..GrantedPolicy::empty()
+        };
         for (answer, expected) in [
             (
                 whois("studio", 1, 2, granted.clone()),
-                Some(Capability::Full),
+                Some(Capability::LegacyFull),
+            ),
+            (
+                whois("studio", 1, 2, granted_empty_obj),
+                Some(Capability::LegacyFull),
+            ),
+            (
+                whois("studio", 1, 2, structured_view),
+                Some(Capability::Structured(view_policy)),
             ),
             (
                 whois("studio", 1, 2, serde_json::Value::Null),
@@ -292,7 +318,7 @@ mod tests {
         let granted = serde_json::json!({ access::CAPABILITY: [] });
         let answers = vec![Some(whois("studio", 1, 2, granted))];
         let held = tailnet.held_each(&devices, answers);
-        assert_eq!(held, [None, Some(Capability::Full)]);
+        assert_eq!(held, [None, Some(Capability::LegacyFull)]);
         assert_eq!(tailnet.held_each(&devices, vec![None]), [None, None]);
     }
 

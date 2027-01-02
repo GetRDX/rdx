@@ -20,6 +20,32 @@ pub const PUBLIC_PORT: u16 = 49379;
 
 pub(crate) const DATAGRAM_LAN: u16 = 1400;
 pub(crate) const DATAGRAM_DEFAULT: u16 = 1200;
+pub const DATAGRAM_TAILSCALE_STEP_1: u16 = 1100;
+pub const DATAGRAM_TAILSCALE_MIN: u16 = 1024;
+pub const DATAGRAM_MTU_RUNGS: [u16; 3] = [
+    DATAGRAM_DEFAULT,
+    DATAGRAM_TAILSCALE_STEP_1,
+    DATAGRAM_TAILSCALE_MIN,
+];
+
+pub(crate) const MTU_BLACKHOLE_MIN_WAIT: i64 = 250 * MS;
+pub(crate) const MTU_BLACKHOLE_MAX_WAIT: i64 = 800 * MS;
+pub(crate) const MTU_BLACKHOLE_MIN_SHARDS: u64 = 6;
+
+pub(crate) fn next_datagram_rung(current: usize) -> Option<usize> {
+    DATAGRAM_MTU_RUNGS
+        .iter()
+        .copied()
+        .map(usize::from)
+        .find(|&rung| rung < current)
+}
+
+pub(crate) fn is_stepped_datagram_rung(length: usize, max_datagram: usize) -> bool {
+    length <= max_datagram
+        && DATAGRAM_MTU_RUNGS
+            .iter()
+            .any(|&rung| usize::from(rung) == length)
+}
 
 /// The packet layer's sizes and limits (§4, §5.1, §5.9, §7.2), from the core RDX Direct shares with the guest's
 /// datagram lane.
@@ -418,6 +444,7 @@ pub(crate) const QUALITY_BANDWIDTH_HOLD: i64 = 1500 * MS;
 pub(crate) const QUALITY_RELAYED_START: u32 = 8_000_000;
 pub(crate) const QUALITY_RELAYED_CEILING: u32 = 20_000_000;
 pub(crate) const QUALITY_RELAYED_FPS: u8 = 60;
+pub(crate) const QUALITY_PEER_RELAY_START: u32 = 16_000_000;
 /// `metered`, network expensive: the ceiling and the frame-rate cap.
 pub(crate) const QUALITY_EXPENSIVE_CEILING: u32 = 10_000_000;
 pub(crate) const QUALITY_EXPENSIVE_FPS: u8 = 60;

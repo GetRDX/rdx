@@ -1273,3 +1273,89 @@ fn identical_follow_polls_do_not_mark_pages_changed() {
     assert!(updated_changed);
     let _ = run.end();
 }
+
+#[test]
+fn tailscale_grant_clipboard_is_pure_json_and_health_updates_welcome_live() {
+    let client = rdx_ops::ops_client::OpsClient::new();
+    let raw_json = client
+        .access_snippet_json(&[], true)
+        .expect("everyone grant json");
+    let trimmed = raw_json.trim();
+    assert!(trimmed.starts_with('{'), "{raw_json}");
+    assert!(trimmed.ends_with('}'), "{raw_json}");
+    assert!(trimmed.contains("\"grants\""), "{raw_json}");
+    assert!(trimmed.contains("\"autogroup:self\""), "{raw_json}");
+    assert!(trimmed.contains("\"getrdx.io/cap/rdx\""), "{raw_json}");
+    assert!(!trimmed.contains("Paste"), "{raw_json}");
+
+    let mut run = Run::new();
+    let _ = run.pages.show(0, Some(Page::Welcome));
+    let Answer::Status(mut st) = status() else {
+        panic!("status");
+    };
+    st.tailscale.found = true;
+    st.tailscale.running = true;
+    st.tailscale.lines.clear();
+    run.answer(&Request::Status, Ok(Answer::Status(st.clone())));
+    let _ = run.hear(1);
+    let _ = run.pages.act(2, Page::Welcome, Act::WelcomeNext, "", "");
+    run.answer(&Request::Status, Ok(Answer::Status(st.clone())));
+    let _ = run.hear(3);
+    let _ = run.pages.act(4, Page::Welcome, Act::WelcomeNext, "", "");
+    run.answer(&Request::Status, Ok(Answer::Status(st)));
+    let _ = run.hear(5);
+
+    let missing_effects = run.pages.heard(
+        6,
+        Heard::TailscaleHealth(rdx_app_chrome::hub::TailscaleHealthInfo {
+            found: true,
+            running: true,
+            causes: Vec::new(),
+            shields_up: Some(false),
+            route_all: Some(false),
+            exit_node_active: false,
+            peer_count: Some(1),
+            granted_peer_count: Some(0),
+            delegated_opt_in: false,
+            lines: Vec::new(),
+        }),
+    );
+    assert!(missing_effects.changed);
+
+    let copy_req = Request::AccessSnippet {
+        devices: Vec::new(),
+        all: true,
+    };
+    let _ = run
+        .pages
+        .act(7, Page::Welcome, Act::CopyAccessSnippet, "", "");
+    let lines: Vec<String> = raw_json.lines().map(str::to_owned).collect();
+    run.answer(
+        &copy_req,
+        Ok(Answer::Done(rdx_control::app_bridge::Done {
+            ok: true,
+            lines,
+        })),
+    );
+    let copied_effects = run.hear(8);
+    assert_eq!(copied_effects.copies.len(), 1);
+    assert_eq!(copied_effects.copies[0].as_str(), raw_json);
+
+    let ready_effects = run.pages.heard(
+        9,
+        Heard::TailscaleHealth(rdx_app_chrome::hub::TailscaleHealthInfo {
+            found: true,
+            running: true,
+            causes: Vec::new(),
+            shields_up: Some(false),
+            route_all: Some(false),
+            exit_node_active: false,
+            peer_count: Some(1),
+            granted_peer_count: Some(1),
+            delegated_opt_in: false,
+            lines: Vec::new(),
+        }),
+    );
+    assert!(ready_effects.changed);
+    let _ = run.end();
+}

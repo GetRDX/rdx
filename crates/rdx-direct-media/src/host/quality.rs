@@ -355,6 +355,7 @@ struct Signals {
     /// `bandwidth_limited` has held QUALITY_LOSS_SIZE_OVERRIDE.
     bandwidth_long: bool,
     relayed: bool,
+    peer_relayed: bool,
     lossy: bool,
     high_jitter: bool,
     active: bool,
@@ -450,6 +451,7 @@ pub(crate) struct QualityPolicy {
     /// A request changed the preference since the last evaluation.
     request_changed: bool,
     report: Option<(i64, Report)>,
+    host_tailscale_route: Option<TailscaleRoute>,
     decode_busy_reports: usize,
     present_busy_reports: usize,
     present_ok_since: Option<i64>,
@@ -514,6 +516,7 @@ impl Default for QualityPolicy {
             serial: 0,
             request_changed: false,
             report: None,
+            host_tailscale_route: None,
             decode_busy_reports: 0,
             present_busy_reports: 0,
             present_ok_since: None,
@@ -567,8 +570,18 @@ impl QualityPolicy {
     pub fn enable(&mut self) {
         if !self.enabled {
             self.enabled = true;
-            self.limits = self.compute_limits(&Signals::default(), 1);
+            let route = self.fused_tailscale_route(None, 0);
+            let signals = Signals {
+                relayed: route == Some(TailscaleRoute::Relayed),
+                peer_relayed: route == Some(TailscaleRoute::PeerRelay),
+                ..Signals::default()
+            };
+            self.limits = self.compute_limits(&signals, 1);
         }
+    }
+
+    pub fn set_host_tailscale_route(&mut self, route: Option<TailscaleRoute>) {
+        self.host_tailscale_route = route;
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -855,13 +868,9 @@ impl QualityPolicy {
             && replaced as f64 > QUALITY_HOST_BUSY_REPLACED * submitted as f64;
         let host_busy =
             has_live && !live.limited && !live.constrained && (encode_slow || replacing);
-        let route = report.map(|report| report.tailscale_route);
-        let is_tailscale = inputs.path_class == crate::v2::PathClass::Tailscale.code();
-        let relayed = (is_tailscale || is_development_build())
-            && matches!(
-                route,
-                Some(TailscaleRoute::Relayed | TailscaleRoute::PeerRelay)
-            );
+        let fused_route = self.fused_tailscale_route(report, inputs.path_class);
+        let relayed = fused_route == Some(TailscaleRoute::Relayed);
+        let peer_relayed = fused_route == Some(TailscaleRoute::PeerRelay);
         // The captures that changed on the screen: the encoder's count of what capture handed it, which keeps those
         // the frame-rate cap or the closed admission gate held, since the frames the transport admitted are only what
         // a slow link carries. A Windows host that draws the pointer hands its encoder a picture for each move of it
@@ -879,10 +888,42 @@ impl QualityPolicy {
             bandwidth_limited: held >= QUALITY_BANDWIDTH_HOLD,
             bandwidth_long: held >= QUALITY_LOSS_SIZE_OVERRIDE,
             relayed,
+            peer_relayed,
             lossy: has_live && live.p_level >= QUALITY_LOSSY && !live.limited,
             high_jitter: has_live && live.jitter_us >= QUALITY_HIGH_JITTER,
             active: per_second >= f64::from(QUALITY_ACTIVE_CAPTURES[row]),
             p_level: live.p_level,
+        }
+    }
+
+    fn fused_tailscale_route(
+        &self,
+        report: Option<Report>,
+        path_class: u8,
+    ) -> Option<TailscaleRoute> {
+        let is_tailscale = path_class == crate::v2::PathClass::Tailscale.code();
+        let dev = is_development_build();
+        let viewer = if is_tailscale || dev {
+            report.map(|report| report.tailscale_route)
+        } else {
+            None
+        };
+        let host = if is_tailscale || path_class == 0 || dev {
+            self.host_tailscale_route
+        } else {
+            None
+        };
+        match (viewer, host) {
+            (Some(TailscaleRoute::Relayed), _) | (_, Some(TailscaleRoute::Relayed)) => {
+                Some(TailscaleRoute::Relayed)
+            }
+            (Some(TailscaleRoute::PeerRelay), _) | (_, Some(TailscaleRoute::PeerRelay)) => {
+                Some(TailscaleRoute::PeerRelay)
+            }
+            (Some(TailscaleRoute::Direct), _) | (_, Some(TailscaleRoute::Direct)) => {
+                Some(TailscaleRoute::Direct)
+            }
+            _ => None,
         }
     }
 
@@ -1406,6 +1447,8 @@ impl QualityPolicy {
             ceiling_raise: asked,
             start_bps: if auto && signals.relayed {
                 QUALITY_RELAYED_START
+            } else if auto && signals.peer_relayed {
+                QUALITY_PEER_RELAY_START
             } else {
                 BITRATE_START
             },
@@ -2382,21 +2425,144 @@ mod tests {
     /// only here, since there the route fault gives `relayed` on any path.
     #[test]
     fn a_reported_relay_on_a_tailscale_path_is_relayed_in_any_build() {
-        for route in [TailscaleRoute::Relayed, TailscaleRoute::PeerRelay] {
+        let mut owner = Owner::new(request(2, false), false);
+        owner.path_class = crate::v2::PathClass::Tailscale.code();
+        owner.report(Report {
+            tailscale_route: TailscaleRoute::Relayed,
+            ..presenting(60)
+        });
+        owner.run(SECOND, steady);
+        let state = *owner.states().last().expect("a state");
+        assert_eq!(state.condition, Condition::Relayed, "{state:?}");
+        assert!(
+            state.ceiling_kbps <= QUALITY_RELAYED_CEILING / 1000,
+            "{state:?}"
+        );
+        assert_eq!(state.fps_cap, QUALITY_RELAYED_FPS, "{state:?}");
+        assert_eq!(owner.policy.limits().start_bps, QUALITY_RELAYED_START);
+    }
+
+    #[test]
+    fn peer_relay_is_not_penalized_as_tcp_derp() {
+        for (viewer_route, host_route) in [
+            (Some(TailscaleRoute::PeerRelay), None),
+            (None, Some(TailscaleRoute::PeerRelay)),
+            (
+                Some(TailscaleRoute::PeerRelay),
+                Some(TailscaleRoute::PeerRelay),
+            ),
+            (
+                Some(TailscaleRoute::Direct),
+                Some(TailscaleRoute::PeerRelay),
+            ),
+        ] {
             let mut owner = Owner::new(request(2, false), false);
             owner.path_class = crate::v2::PathClass::Tailscale.code();
-            owner.report(Report {
-                tailscale_route: route,
-                ..presenting(60)
-            });
+            owner.policy.set_host_tailscale_route(host_route);
+            if let Some(route) = viewer_route {
+                owner.report(Report {
+                    tailscale_route: route,
+                    ..presenting(60)
+                });
+            }
             owner.run(SECOND, steady);
             let state = *owner.states().last().expect("a state");
-            assert_eq!(state.condition, Condition::Relayed, "{route:?}: {state:?}");
+            assert_ne!(
+                state.condition,
+                Condition::Relayed,
+                "viewer={viewer_route:?} host={host_route:?}: {state:?}"
+            );
             assert!(
-                state.ceiling_kbps <= QUALITY_RELAYED_CEILING / 1000,
-                "{route:?}: {state:?}"
+                state.ceiling_kbps > QUALITY_RELAYED_CEILING / 1000,
+                "viewer={viewer_route:?} host={host_route:?}: {state:?}"
+            );
+            assert_eq!(
+                state.fps_cap, 120,
+                "viewer={viewer_route:?} host={host_route:?}: {state:?}"
+            );
+            assert_eq!(
+                owner.policy.limits().start_bps,
+                QUALITY_PEER_RELAY_START,
+                "viewer={viewer_route:?} host={host_route:?}"
             );
         }
+    }
+
+    #[test]
+    fn host_side_relayed_engages_derp_profile_when_viewer_reports_none_or_direct() {
+        for viewer_route in [
+            None,
+            Some(TailscaleRoute::Unknown),
+            Some(TailscaleRoute::Direct),
+            Some(TailscaleRoute::PeerRelay),
+        ] {
+            let mut owner = Owner::new(request(2, false), false);
+            owner.path_class = crate::v2::PathClass::Tailscale.code();
+            owner
+                .policy
+                .set_host_tailscale_route(Some(TailscaleRoute::Relayed));
+            if let Some(route) = viewer_route {
+                owner.report(Report {
+                    tailscale_route: route,
+                    ..presenting(60)
+                });
+            }
+            owner.run(SECOND, steady);
+            let state = *owner.states().last().expect("a state");
+            assert_eq!(
+                state.condition,
+                Condition::Relayed,
+                "viewer={viewer_route:?}: {state:?}"
+            );
+            assert_eq!(
+                state.ceiling_kbps,
+                QUALITY_RELAYED_CEILING / 1000,
+                "viewer={viewer_route:?}: {state:?}"
+            );
+            assert_eq!(
+                state.fps_cap, QUALITY_RELAYED_FPS,
+                "viewer={viewer_route:?}: {state:?}"
+            );
+            assert_eq!(
+                owner.policy.limits().start_bps,
+                QUALITY_RELAYED_START,
+                "viewer={viewer_route:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_side_relayed_lifts_on_direct_upgrade_and_ignores_wired_media_path() {
+        let mut owner = Owner::new(request(2, false), false);
+        owner.path_class = crate::v2::PathClass::Tailscale.code();
+        owner
+            .policy
+            .set_host_tailscale_route(Some(TailscaleRoute::Relayed));
+        owner.run(SECOND, steady);
+        let relayed_state = *owner.states().last().expect("relayed state");
+        assert_eq!(relayed_state.condition, Condition::Relayed);
+        assert_eq!(relayed_state.fps_cap, QUALITY_RELAYED_FPS);
+
+        owner
+            .policy
+            .set_host_tailscale_route(Some(TailscaleRoute::Direct));
+        owner.run(SECOND, steady);
+        let direct_state = *owner.states().last().expect("direct state");
+        assert_eq!(direct_state.condition, Condition::Good);
+        assert_eq!(direct_state.fps_cap, 120);
+        assert!(direct_state.ceiling_kbps > QUALITY_RELAYED_CEILING / 1000);
+
+        let mut wired = Owner::new(request(2, false), false);
+        wired.path_class = crate::v2::PathClass::Wired.code();
+        wired
+            .policy
+            .set_host_tailscale_route(Some(TailscaleRoute::Relayed));
+        wired.run(SECOND, steady);
+        let wired_state = *wired.states().last().expect("wired state");
+        assert_eq!(
+            wired_state.condition == Condition::Relayed,
+            is_development_build()
+        );
     }
 
     /// A scale requested before the owner reported any capture is still the reason of the size it gives once

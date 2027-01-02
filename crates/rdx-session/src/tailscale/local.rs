@@ -22,7 +22,7 @@ use std::{
 
 pub(super) mod cli;
 pub(crate) mod reader;
-mod route;
+pub(in crate::tailscale) mod route;
 pub use route::peer_paths;
 #[cfg(target_os = "macos")]
 #[path = "local/macos.rs"]
@@ -30,20 +30,18 @@ mod platform;
 #[cfg(target_os = "windows")]
 #[path = "local/windows.rs"]
 mod platform;
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+#[path = "local/linux.rs"]
+mod platform;
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 #[path = "local/other.rs"]
 mod platform;
 // The table every backend is fed. The local-API client's driver starts a server on a unix
 // socket or a named pipe. The command's starts a shell script, so it feeds the table only
 // where there is a shell.
+mod subscription;
 #[cfg(test)]
 pub(crate) mod table;
-// The subscription a backend shares among those who read its changes. Only the local-API
-// client has one, and only a Mac's endpoint rule constructs that client, so it is compiled
-// where that is, and for the tests that drive the client on every platform.
-#[cfg(any(target_os = "macos", test))]
-mod subscription;
-#[cfg(any(target_os = "macos", test))]
 pub(in crate::tailscale) use subscription::{Ticker, Ticks};
 use tokio::{
     sync::mpsc,
@@ -178,15 +176,30 @@ pub trait LocalTailscale: Send + Sync {
     /// thread of whoever asks; where that pool is gone there is no answer.
     fn path<'a>(&'a self, node: &'a NodeId) -> Asked<'a, PeerPath> {
         Box::pin(async move {
-            let status = self.status(Peers::Included).await?;
-            let node = node.clone();
-            tokio::task::spawn_blocking(move || route::peer_path(status.as_bytes(), &node))
-                .await
-                .map_err(|_| NoAnswer::DaemonUnavailable)
+            Ok(self
+                .peer_path_by_id(node)
+                .await?
+                .unwrap_or_else(route::unlisted))
         })
     }
     /// A stream of "something may have changed". It carries no facts.
     fn changes(&self) -> Changes;
+    fn prefs(&self) -> Asked<'_, LocalPrefs> {
+        Box::pin(async { Err(NoAnswer::DaemonUnavailable) })
+    }
+    fn ping(&self, ip: IpAddr) -> Asked<'_, PingReport> {
+        let _ = ip;
+        Box::pin(async { Err(NoAnswer::DaemonUnavailable) })
+    }
+    fn peer_path_by_id<'a>(&'a self, node_id: &'a NodeId) -> Asked<'a, Option<PeerPath>> {
+        Box::pin(async move {
+            let status = self.status(Peers::Included).await?;
+            let node = node_id.clone();
+            tokio::task::spawn_blocking(move || route::peer_path_found(status.as_bytes(), &node))
+                .await
+                .map_err(|_| NoAnswer::DaemonUnavailable)
+        })
+    }
 }
 
 /// What a platform's local-API endpoint came to at a lookup (§4.3).
@@ -223,6 +236,7 @@ pub enum EndpointRefusal {
     /// dials that port and sends the token without checking who listens there, so any
     /// local program on a stale port could answer it. The command is not asked.
     Leftover,
+    InUseByAnotherUser,
 }
 
 /// The line said of an endpoint that is not used: fixed words, with no name and no path but
@@ -242,6 +256,10 @@ impl fmt::Display for EndpointRefusal {
                 "an uninstalled Tailscale app left the files that publish it, and nothing \
                  shows who answers there now",
                 "the app is installed again or the folder /Library/Tailscale is removed",
+            ),
+            Self::InUseByAnotherUser => (
+                "another local account is currently using Tailscale",
+                "that account stops using Tailscale or RDX runs as the same account",
             ),
         };
         write!(
@@ -376,7 +394,6 @@ enum Source {
     Silent,
     Channel(mpsc::Receiver<()>),
     /// One backend's subscription, which every `Changes` of that backend reads.
-    #[cfg(any(target_os = "macos", test))]
     Shared(tokio::sync::watch::Receiver<u64>),
 }
 
@@ -386,7 +403,6 @@ impl Source {
         let is_live = match self {
             Self::Silent => false,
             Self::Channel(ticks) => ticks.recv().await.is_some(),
-            #[cfg(any(target_os = "macos", test))]
             Self::Shared(ticks) => ticks.changed().await.is_ok(),
         };
         if !is_live {
@@ -430,6 +446,107 @@ impl Changes {
         self.has_tick = false;
         self.not_before = Instant::now() + TICK_SPACING;
     }
+}
+
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct LocalPrefs {
+    pub shields_up: bool,
+    pub route_all: bool,
+    pub exit_node_id: Option<String>,
+    pub exit_node_ip: Option<String>,
+    pub corp_dns: bool,
+}
+
+impl fmt::Debug for LocalPrefs {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("LocalPrefs")
+            .field("shields_up", &self.shields_up)
+            .field("route_all", &self.route_all)
+            .field("has_exit_node_id", &self.exit_node_id.is_some())
+            .field("has_exit_node_ip", &self.exit_node_ip.is_some())
+            .field("corp_dns", &self.corp_dns)
+            .finish()
+    }
+}
+
+impl LocalPrefs {
+    pub fn parse(bytes: &[u8]) -> Result<Self, NoAnswer> {
+        let map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(bytes).map_err(|_| NoAnswer::DaemonUnavailable)?;
+        Ok(Self {
+            shields_up: map
+                .get("ShieldsUp")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            route_all: map
+                .get("RouteAll")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            exit_node_id: map.get("ExitNodeID").and_then(non_empty_string),
+            exit_node_ip: map.get("ExitNodeIP").and_then(non_empty_string),
+            corp_dns: map
+                .get("CorpDNS")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Default)]
+pub struct PingReport {
+    pub endpoint: Option<String>,
+    pub peer_relay: Option<String>,
+    pub derp_region_id: Option<u32>,
+    pub derp_region_code: Option<String>,
+    pub latency_ms: Option<f64>,
+    pub err: Option<String>,
+}
+
+impl fmt::Debug for PingReport {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("PingReport")
+            .field("has_endpoint", &self.endpoint.is_some())
+            .field("has_peer_relay", &self.peer_relay.is_some())
+            .field("derp_region_id", &self.derp_region_id)
+            .field("derp_region_code", &self.derp_region_code)
+            .field("latency_ms", &self.latency_ms)
+            .field("has_err", &self.err.is_some())
+            .finish()
+    }
+}
+
+impl PingReport {
+    pub fn parse(bytes: &[u8]) -> Result<Self, NoAnswer> {
+        let map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(bytes).map_err(|_| NoAnswer::DaemonUnavailable)?;
+        let err = map.get("Err").and_then(non_empty_string);
+        let latency_ms = map
+            .get("LatencySeconds")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .filter(|seconds| err.is_none() || *seconds > 0.0)
+            .map(|seconds| seconds * 1000.0);
+        let derp_region_id = map
+            .get("DERPRegionID")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+            .filter(|id| *id > 0);
+        Ok(Self {
+            endpoint: map.get("Endpoint").and_then(non_empty_string),
+            peer_relay: map.get("PeerRelay").and_then(non_empty_string),
+            derp_region_id,
+            derp_region_code: map.get("DERPRegionCode").and_then(non_empty_string),
+            latency_ms,
+            err,
+        })
+    }
+}
+
+fn non_empty_string(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 /// How this computer reaches a peer over Tailscale (§4.6). It informs and never decides

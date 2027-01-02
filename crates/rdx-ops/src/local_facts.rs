@@ -351,6 +351,172 @@ fn causes_of(status: &[u8]) -> Vec<Cause> {
     causes
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct PrefsReport {
+    pub shields_up: bool,
+    pub route_all: bool,
+    pub exit_node_active: bool,
+    pub warnings: Vec<String>,
+}
+
+impl PrefsReport {
+    pub fn of(prefs: &rdx_session::LocalPrefs) -> Self {
+        let exit_node_active = prefs.exit_node_id.is_some() || prefs.exit_node_ip.is_some();
+        let mut warnings = Vec::new();
+        if prefs.shields_up {
+            warnings.push(rdx_words::TAILSCALE_SHIELDS_UP.to_owned());
+        }
+        if exit_node_active {
+            warnings.push(rdx_words::TAILSCALE_EXIT_NODE.to_owned());
+        }
+        if prefs.route_all {
+            warnings.push(rdx_words::TAILSCALE_ROUTE_ALL.to_owned());
+        }
+        Self {
+            shields_up: prefs.shields_up,
+            route_all: prefs.route_all,
+            exit_node_active,
+            warnings,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GrantsReport {
+    pub granted_peers: usize,
+    pub total_peers: usize,
+    pub delegated_opt_in: bool,
+    pub note: String,
+}
+
+impl GrantsReport {
+    pub fn new(granted_peers: usize, total_peers: usize, delegated_opt_in: bool) -> Self {
+        let delegated = if delegated_opt_in { "on" } else { "off" };
+        let note = if total_peers == 0 {
+            format!(
+                "Tailscale grants: no other devices of yours are in Tailscale; delegated host opt-in is {delegated}."
+            )
+        } else {
+            format!(
+                "Tailscale grants: {granted_peers} of {total_peers} devices hold {} toward this computer; delegated host opt-in is {delegated}.",
+                rdx_session::access::CAPABILITY
+            )
+        };
+        Self {
+            granted_peers,
+            total_peers,
+            delegated_opt_in,
+            note,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PingPath {
+    DirectUdp,
+    PeerRelayUdp,
+    DerpTcp,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PingSummary {
+    pub path: PingPath,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub derp_region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub note: String,
+}
+
+fn clean_derp_region(code: Option<&str>) -> Option<String> {
+    let code = code?;
+    let is_valid =
+        !code.is_empty() && code.len() <= 8 && code.bytes().all(|b| b.is_ascii_lowercase());
+    is_valid.then(|| code.to_owned())
+}
+
+impl PingSummary {
+    pub fn failed(error: impl Into<String>) -> Self {
+        let cleaned = discovery::safe_text(&error.into());
+        let note = if cleaned.is_empty() {
+            "Tailscale ping failed.".to_owned()
+        } else {
+            format!("Tailscale ping failed: {cleaned}")
+        };
+        Self {
+            path: PingPath::Failed,
+            derp_region: None,
+            latency_ms: None,
+            error: (!cleaned.is_empty()).then_some(cleaned),
+            note,
+        }
+    }
+
+    pub fn of(report: &rdx_session::PingReport) -> Self {
+        if let Some(err) = report.err.as_deref() {
+            return Self::failed(err);
+        }
+        let latency_ms = report
+            .latency_ms
+            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+            .map(|ms| (ms * 10.0).round() / 10.0);
+        let timing = latency_ms.map_or_else(String::new, |ms| format!(" ({ms:.1} ms)"));
+        if report.endpoint.is_some() {
+            return Self {
+                path: PingPath::DirectUdp,
+                derp_region: None,
+                latency_ms,
+                error: None,
+                note: format!("{}{timing}", rdx_words::PATH_DIRECT_UDP),
+            };
+        }
+        if report.peer_relay.is_some() {
+            return Self {
+                path: PingPath::PeerRelayUdp,
+                derp_region: None,
+                latency_ms,
+                error: None,
+                note: format!("{}{timing}", rdx_words::PATH_PEER_RELAY_UDP),
+            };
+        }
+        if report.derp_region_id.is_some() || report.derp_region_code.is_some() {
+            let region = clean_derp_region(report.derp_region_code.as_deref());
+            let label = rdx_words::path_derp_region(region.as_deref());
+            return Self {
+                path: PingPath::DerpTcp,
+                derp_region: region,
+                latency_ms,
+                error: None,
+                note: format!("{label}{timing}"),
+            };
+        }
+        Self::failed("no route returned")
+    }
+}
+
+pub fn read_causes_and_relayed(node: Option<&str>) -> (Vec<Cause>, bool) {
+    let Ok(status) = discovery::read_status() else {
+        return (Vec::new(), false);
+    };
+    let causes = causes_of(&status);
+    let relayed = node.is_some_and(|node| is_relayed_node(&status, node));
+    (causes, relayed)
+}
+
+pub fn is_relayed_node(status: &[u8], node: &str) -> bool {
+    let Ok(node) = NodeId::try_from(node.to_owned()) else {
+        return false;
+    };
+    let Some(path) = rdx_session::peer_paths(status).remove(&node) else {
+        return false;
+    };
+    matches!(path.route, Route::Relayed { .. } | Route::PeerRelay)
+}
+
 impl Facts {
     /// The facts of a status answer. Nothing where it cannot be read.
     pub fn of(status: &[u8]) -> Self {
@@ -618,5 +784,90 @@ mod tests {
         );
         assert_eq!(said, ["early"]);
         assert!(asked.get() >= 1);
+    }
+
+    #[test]
+    fn prefs_report_warns_on_shields_up_exit_node_and_route_all() {
+        let prefs = rdx_session::LocalPrefs {
+            shields_up: true,
+            route_all: true,
+            exit_node_id: Some("node-exit".to_owned()),
+            exit_node_ip: None,
+            corp_dns: true,
+        };
+        let report = PrefsReport::of(&prefs);
+        assert!(report.shields_up);
+        assert!(report.route_all);
+        assert!(report.exit_node_active);
+        assert_eq!(
+            report.warnings,
+            [
+                rdx_words::TAILSCALE_SHIELDS_UP,
+                rdx_words::TAILSCALE_EXIT_NODE,
+                rdx_words::TAILSCALE_ROUTE_ALL,
+            ]
+        );
+        let clean = PrefsReport::of(&rdx_session::LocalPrefs::default());
+        assert!(clean.warnings.is_empty());
+        assert!(!clean.exit_node_active);
+    }
+
+    #[test]
+    fn grants_report_summarizes_counts_and_delegated_state() {
+        let report = GrantsReport::new(2, 3, false);
+        assert_eq!(
+            report.note,
+            "Tailscale grants: 2 of 3 devices hold getrdx.io/cap/rdx toward this computer; delegated host opt-in is off."
+        );
+        let empty = GrantsReport::new(0, 0, true);
+        assert!(empty.note.contains("delegated host opt-in is on."));
+    }
+
+    #[test]
+    fn ping_summary_distinguishes_direct_peer_relay_derp_and_errors_without_raw_endpoints() {
+        let direct = PingSummary::of(&rdx_session::PingReport {
+            endpoint: Some("192.0.2.10:41641".to_owned()),
+            latency_ms: Some(4.26),
+            ..Default::default()
+        });
+        assert_eq!(direct.path, PingPath::DirectUdp);
+        assert_eq!(direct.latency_ms, Some(4.3));
+        assert_eq!(direct.note, "Direct UDP (4.3 ms)");
+        assert!(!direct.note.contains("192.0.2.10"));
+
+        let peer_relay = PingSummary::of(&rdx_session::PingReport {
+            peer_relay: Some("192.0.2.20:3478".to_owned()),
+            latency_ms: Some(12.0),
+            ..Default::default()
+        });
+        assert_eq!(peer_relay.path, PingPath::PeerRelayUdp);
+        assert_eq!(peer_relay.note, "Peer Relay UDP (12.0 ms)");
+        assert!(!peer_relay.note.contains("192.0.2.20"));
+
+        let derp = PingSummary::of(&rdx_session::PingReport {
+            derp_region_id: Some(4),
+            derp_region_code: Some("fra".to_owned()),
+            latency_ms: Some(38.4),
+            ..Default::default()
+        });
+        assert_eq!(derp.path, PingPath::DerpTcp);
+        assert_eq!(derp.derp_region.as_deref(), Some("fra"));
+        assert_eq!(derp.note, "DERP TCP (fra) (38.4 ms)");
+
+        let hostile_derp = PingSummary::of(&rdx_session::PingReport {
+            derp_region_id: Some(4),
+            derp_region_code: Some("FRA\u{1b}[31m".to_owned()),
+            latency_ms: Some(50.0),
+            ..Default::default()
+        });
+        assert_eq!(hostile_derp.derp_region, None);
+        assert_eq!(hostile_derp.note, "DERP TCP (50.0 ms)");
+
+        let failed = PingSummary::of(&rdx_session::PingReport {
+            err: Some("timed out".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(failed.path, PingPath::Failed);
+        assert!(failed.note.contains("timed out"));
     }
 }

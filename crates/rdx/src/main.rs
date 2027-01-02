@@ -15,6 +15,7 @@ mod listener;
 mod mcp_cmd;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod stream_picker;
+mod tailscale_policy_cmd;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod tui;
 
@@ -141,7 +142,7 @@ macro_rules! help_tui {
 }
 macro_rules! help_other {
     () => {
-        "\nYour RDX account (app streaming and the agent server come with Standard and Unlimited):\n  auth login [--email <address>]  Sign in with the code RDX emails you\n  auth status       Show who is signed in here, and the plan\n  auth devices      Show the computers and browsers signed in to your RDX account\n  auth revoke <id>  Sign out one of them; --others signs out all but this computer\n  auth logout       Sign this computer out of your RDX account\n\nOther:\n  doctor [--json]   Inspect local capabilities without requesting permission\n  update            Install the newest rdx of this build's channel in place of this one\n  update --check    Only say whether there is a newer rdx\n  update --repair   Reinstall the RDX app this rdx uses, when its window does not open\n  update <machine>  Ask another computer's host to update itself (a saved host's id, a LAN address or a Tailscale name, as join takes)\n  update <machine> --check  Say which build that host runs and whether it is out of date\n  -h, --help        Show help\n  -V, --version     Show version\n"
+        "\nYour RDX account (app streaming and the agent server come with Standard and Unlimited):\n  auth login [--email <address>]  Sign in with the code RDX emails you\n  auth status       Show who is signed in here, and the plan\n  auth devices      Show the computers and browsers signed in to your RDX account\n  auth revoke <id>  Sign out one of them; --others signs out all but this computer\n  auth logout       Sign this computer out of your RDX account\n\nTailscale policy:\n  tailscale policy check|diff|apply [--yes]  Check, preview, or apply getrdx.io/cap/rdx policy grants via Tailscale API v2\n\nOther:\n  doctor [--json] [--ping <device>]  Inspect local capabilities and optionally ping a Tailscale device\n  update            Install the newest rdx of this build's channel in place of this one\n  update --check    Only say whether there is a newer rdx\n  update --repair   Reinstall the RDX app this rdx uses, when its window does not open\n  update <machine>  Ask another computer's host to update itself (a saved host's id, a LAN address or a Tailscale name, as join takes)\n  update <machine> --check  Say which build that host runs and whether it is out of date\n  -h, --help        Show help\n  -V, --version     Show version\n"
     };
 }
 // Linux and some Windows builds leave this section out.
@@ -167,7 +168,7 @@ macro_rules! help_share {
 )]
 macro_rules! help_access {
     () => {
-        "  host access       Show who may connect over Tailscale\n  host access snippet <device>  Print the lines that grant a device in the Tailscale admin console\n  host access --wait <device>   Print them for one device, then wait until the running host lets it in\n"
+        "  host access       Show who may connect over Tailscale\n  host access snippet <device>  Print the lines that grant a device in the Tailscale admin console\n  host access --wait <device>   Print them for one device, then wait until the running host lets it in\n  host access delegated [on|off|status]  Show or set whether this host accepts delegated Tailscale grants\n"
     };
 }
 
@@ -441,7 +442,9 @@ enum Action {
     Version,
     Doctor {
         json: bool,
+        ping: Option<String>,
     },
+    TailscalePolicy(Vec<String>),
     List {
         json: bool,
         /// Only the tracked Tailscale machines, when any is tracked.
@@ -871,8 +874,13 @@ fn parse(args: &[String]) -> Result<Action, &'static str> {
         ["--help" | "-h" | "help"] => Ok(Action::Help),
         ["--version" | "-V"] => Ok(Action::Version),
         ["tui"] => Ok(Action::Tui),
-        ["doctor"] => Ok(Action::Doctor { json: false }),
-        ["doctor", "--json"] => Ok(Action::Doctor { json: true }),
+        ["doctor", flags @ ..] => doctor_action(flags),
+        ["tailscale", "policy", rest @ ..] => Ok(Action::TailscalePolicy(
+            rest.iter().map(|word| (*word).to_owned()).collect(),
+        )),
+        ["tailscale"] | ["tailscale", "--help" | "-h" | "help"] => {
+            Ok(Action::TailscalePolicy(vec!["--help".to_owned()]))
+        }
         ["--json", "--list"] => Ok(Action::List {
             json: true,
             tracked: false,
@@ -935,6 +943,35 @@ fn parse(args: &[String]) -> Result<Action, &'static str> {
 
 const INVALID_ARGUMENTS: &str = "Invalid arguments. Run rdx --help for supported commands.";
 
+fn doctor_action(flags: &[&str]) -> Result<Action, &'static str> {
+    let mut json = false;
+    let mut ping: Option<String> = None;
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i] {
+            "--json" => {
+                if std::mem::replace(&mut json, true) {
+                    return Err(INVALID_ARGUMENTS);
+                }
+                i += 1;
+            }
+            "--ping" => {
+                if ping.is_some() || i + 1 >= flags.len() {
+                    return Err(INVALID_ARGUMENTS);
+                }
+                let device = flags[i + 1];
+                if device.trim().is_empty() || device.starts_with('-') {
+                    return Err(INVALID_ARGUMENTS);
+                }
+                ping = Some(device.to_owned());
+                i += 2;
+            }
+            _ => return Err(INVALID_ARGUMENTS),
+        }
+    }
+    Ok(Action::Doctor { json, ping })
+}
+
 /// `list` takes `--json` and `--tracked`, each at most once and in either order.
 fn list_action(flags: &[&str]) -> Result<Action, &'static str> {
     let (mut json, mut tracked) = (false, false);
@@ -985,6 +1022,12 @@ struct DoctorReport {
     /// It names no device.
     #[serde(skip_serializing_if = "Option::is_none")]
     tailscale_routes: Option<local_facts::RoutesReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tailscale_prefs: Option<local_facts::PrefsReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tailscale_grants: Option<local_facts::GrantsReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tailscale_ping: Option<local_facts::PingSummary>,
     /// What is known of this computer's host. Absent where it is not read: while
     /// `RDX_STATE_DIR` is set the host that answers is the installed RDX's.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1167,6 +1210,8 @@ fn record_tailscale(report: &mut DoctorReport, tailscale: discovery::TailscaleRe
         report.tailscale_notes = facts.causes;
         report.tailscale_routes = facts.routes.as_ref().map(local_facts::Routes::report);
     }
+    report.tailscale_prefs = tailscale.prefs;
+    report.tailscale_grants = tailscale.grants;
 }
 
 fn join_probe<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
@@ -1414,6 +1459,9 @@ fn doctor() -> DoctorReport {
         tailscale_source: None,
         tailscale_notes: Vec::new(),
         tailscale_routes: None,
+        tailscale_prefs: None,
+        tailscale_grants: None,
+        tailscale_ping: None,
         host: None,
         local_network: None,
         graphical_session: None,
@@ -1476,8 +1524,22 @@ fn local_lines(report: &DoctorReport) -> String {
             .iter()
             .map(|cause| format!("Tailscale note: {}", cause.line())),
     );
+    if let Some(prefs) = &report.tailscale_prefs {
+        lines.extend(
+            prefs
+                .warnings
+                .iter()
+                .map(|warning| format!("Tailscale warning: {warning}")),
+        );
+    }
+    if let Some(grants) = &report.tailscale_grants {
+        lines.push(grants.note.clone());
+    }
     if let Some(routes) = &report.tailscale_routes {
         lines.push(routes.note.clone());
+    }
+    if let Some(ping) = &report.tailscale_ping {
+        lines.push(format!("Tailscale ping: {}", ping.note));
     }
     if let Some(host) = &report.host {
         lines.extend(host.lines().map(|line| format!("Running host: {line}")));
@@ -1540,9 +1602,12 @@ fn write_version(output: &mut impl Write) -> Result<(), String> {
     ))
 }
 
-fn write_doctor(output: &mut impl Write, json: bool) -> Result<(), String> {
+fn write_doctor(output: &mut impl Write, json: bool, ping: Option<&str>) -> Result<(), String> {
     let mut report = doctor();
     inspect(&mut report);
+    if let Some(device) = ping {
+        report.tailscale_ping = Some(discovery::ping_device(device));
+    }
     write_doctor_report(output, &report, json)
 }
 
@@ -1936,7 +2001,15 @@ fn run_with(
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         Action::Tui => tui::run(launcher).map_err(|error| error.to_string()),
-        Action::Doctor { json } => write_doctor(output, json),
+        Action::Doctor { json, ping } => write_doctor(output, json, ping.as_deref()),
+        Action::TailscalePolicy(args) => {
+            let code = tailscale_policy_cmd::run(&args);
+            if code == 0 {
+                Ok(())
+            } else {
+                Err(String::new())
+            }
+        }
         Action::List { json, tracked } => write_list(output, json, tracked),
         Action::Devices(command) => devices::run(command, output),
         Action::HostAccess(command) => host_access::run(command, output),
@@ -2114,6 +2187,10 @@ fn main() -> ExitCode {
     };
     // The terminal interface draws through its own stdout handle, and the panic hook writes the
     // restore sequences from another thread: holding the lock here would block that restore.
+    if let Action::TailscalePolicy(args) = action {
+        let code = tailscale_policy_cmd::run(&args);
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     let outcome = match action {
         Action::Tui => run(action, &mut io::sink(), launcher),
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -3310,6 +3387,8 @@ mod tests {
                 no_program,
                 source: None,
                 facts: None,
+                prefs: None,
+                grants: None,
             };
             record_tailscale(&mut report, read);
             let (mut text, mut json) = (Vec::new(), Vec::new());
@@ -3383,6 +3462,8 @@ mod tests {
             no_program: None,
             source: Some(TailscaleSource::Api),
             facts: Some(facts),
+            prefs: None,
+            grants: None,
         };
         let mut report = doctor();
         record_tailscale(&mut report, read);
@@ -3438,6 +3519,8 @@ mod tests {
             no_program: None,
             source: None,
             facts: None,
+            prefs: None,
+            grants: None,
         };
         record_tailscale(&mut bare, nothing);
         let mut json = Vec::new();
@@ -3447,10 +3530,98 @@ mod tests {
             "tailscale_source",
             "tailscale_notes",
             "tailscale_routes",
+            "tailscale_prefs",
+            "tailscale_grants",
+            "tailscale_ping",
             "host",
         ] {
             assert!(json.get(key).is_none(), "{key}");
         }
+    }
+
+    #[test]
+    fn doctor_parses_ping_and_formats_prefs_grants_and_ping_reports() {
+        assert_eq!(
+            parse(&args(&["doctor"])),
+            Ok(Action::Doctor {
+                json: false,
+                ping: None
+            })
+        );
+        assert_eq!(
+            parse(&args(&["doctor", "--json", "--ping", "studio"])),
+            Ok(Action::Doctor {
+                json: true,
+                ping: Some("studio".to_owned())
+            })
+        );
+        assert_eq!(
+            parse(&args(&["doctor", "--ping", "studio", "--json"])),
+            Ok(Action::Doctor {
+                json: true,
+                ping: Some("studio".to_owned())
+            })
+        );
+        for bad in [
+            vec!["doctor", "--ping"],
+            vec!["doctor", "--ping", "--json"],
+            vec!["doctor", "--ping", "studio", "--ping", "den"],
+            vec!["doctor", "--json", "--json"],
+        ] {
+            assert!(parse(&args(&bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            parse(&args(&["tailscale", "policy", "check", "--json"])),
+            Ok(Action::TailscalePolicy(args(&["check", "--json"])))
+        );
+        assert_eq!(
+            parse(&args(&["host", "access", "delegated", "on"])),
+            Ok(Action::HostAccess(host_access::Command::Delegated(
+                host_access::DelegatedCommand::Set(true)
+            )))
+        );
+
+        let mut report = doctor();
+        let prefs = local_facts::PrefsReport::of(&rdx_session::LocalPrefs {
+            shields_up: true,
+            route_all: false,
+            exit_node_id: Some("exit-1".to_owned()),
+            exit_node_ip: None,
+            corp_dns: true,
+        });
+        let grants = local_facts::GrantsReport::new(2, 3, true);
+        record_tailscale(
+            &mut report,
+            discovery::TailscaleReport {
+                state: discovery::TailscaleState::Running,
+                no_program: None,
+                source: Some(rdx_session::TailscaleSource::Api),
+                facts: None,
+                prefs: Some(prefs),
+                grants: Some(grants),
+            },
+        );
+        report.tailscale_ping = Some(local_facts::PingSummary::of(&rdx_session::PingReport {
+            endpoint: Some("192.0.2.5:41641".to_owned()),
+            latency_ms: Some(7.5),
+            ..Default::default()
+        }));
+        let (mut text, mut json) = (Vec::new(), Vec::new());
+        write_doctor_report(&mut text, &report, false).unwrap();
+        write_doctor_report(&mut json, &report, true).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains(
+            "Tailscale warning: Incoming Tailscale connections are blocked by Shields Up."
+        ));
+        assert!(text.contains("Tailscale grants: 2 of 3 devices hold getrdx.io/cap/rdx"));
+        assert!(text.contains("Tailscale ping: Direct UDP (7.5 ms)"));
+        let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(json["tailscale_prefs"]["shields_up"], true);
+        assert_eq!(json["tailscale_prefs"]["exit_node_active"], true);
+        assert_eq!(json["tailscale_grants"]["granted_peers"], 2);
+        assert_eq!(json["tailscale_grants"]["delegated_opt_in"], true);
+        assert_eq!(json["tailscale_ping"]["path"], "direct_udp");
+        assert_eq!(json["tailscale_ping"]["latency_ms"], 7.5);
     }
 
     /// Doctor says which of four things `rdx tui` kept of the viewer: a refusal, macOS

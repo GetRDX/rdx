@@ -1019,9 +1019,11 @@ impl World {
                 ));
                 continue;
             }
+            let bytes_len = outgoing.bytes.len();
             let report = self.host_send(outgoing.local, outgoing.destination, outgoing.bytes);
             if let Some(serial) = self.host.live_serial().filter(|s| *s == outgoing.serial) {
-                self.host.on_send_report(self.now, serial, report);
+                self.host
+                    .on_send_report(self.now, serial, report, bytes_len);
             }
         }
         progressed
@@ -1040,12 +1042,13 @@ impl World {
         }
         for datagram in std::mem::take(&mut self.viewer.out.datagrams) {
             progressed = true;
-            let report = self.inject(Side::Viewer, datagram.len());
+            let bytes_len = datagram.len();
+            let report = self.inject(Side::Viewer, bytes_len);
             self.viewer_sent.push((self.now, datagram[1]));
             if report.delivered {
-                self.viewer_sent_bytes += datagram.len() as u64;
+                self.viewer_sent_bytes += bytes_len as u64;
                 if self.standalone {
-                    let to = (self.now, self.host_addr.ip(), datagram[1], datagram.len());
+                    let to = (self.now, self.host_addr.ip(), datagram[1], bytes_len);
                     self.viewer_sent_to.push(to);
                     self.carry(true, self.viewer_source, self.host_addr, datagram);
                 } else {
@@ -1053,7 +1056,7 @@ impl World {
                         .send(self.now, self.viewer_source, self.host_addr, datagram);
                 }
             }
-            self.viewer.on_send_report(self.now, report);
+            self.viewer.on_send_report(self.now, report, bytes_len);
         }
         // A HELLO that opening a probe socket produced goes out in this same round.
         progressed |= self.drain_probe_sockets();
@@ -1250,9 +1253,11 @@ impl World {
             match self.host.next_video(self.now, serial) {
                 VideoStep::Packet(outgoing) => {
                     progressed = true;
+                    let bytes_len = outgoing.bytes.len();
                     let report =
                         self.host_send(outgoing.local, outgoing.destination, outgoing.bytes);
-                    self.host.on_send_report(self.now, serial, report);
+                    self.host
+                        .on_send_report(self.now, serial, report, bytes_len);
                     if self.host_send_cost_us > 0 {
                         self.video_wait = Some(self.now + self.host_send_cost_us);
                         return progressed;

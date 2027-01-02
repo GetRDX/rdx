@@ -568,6 +568,16 @@ impl Painter<'_> {
     /// drawn without nodes of their own, so they are not read again as loose lines. No row is a
     /// Tab stop: none has an action.
     fn list(&self, index: usize, name: &str, rows: &[ListRow]) -> AnyElement {
+        let mut offset = 0;
+        let items: Vec<AnyElement> = rows
+            .iter()
+            .enumerate()
+            .map(|(position, row)| {
+                let start = offset;
+                offset += row.controls.len();
+                self.list_row(index, position, start, row)
+            })
+            .collect();
         div()
             .id(("list", index))
             .role(Role::List)
@@ -575,17 +585,17 @@ impl Painter<'_> {
             .aria_size_of_set(rows.len())
             .flex()
             .flex_col()
-            .children(
-                rows.iter()
-                    .enumerate()
-                    .map(|(position, row)| self.list_row(position, row)),
-            )
+            .children(items)
             .into_any_element()
     }
 
-    /// One row of a list: its title and note at the start and its word of state, in the card's
-    /// type and colours.
-    fn list_row(&self, position: usize, row: &ListRow) -> AnyElement {
+    fn list_row(
+        &self,
+        block: usize,
+        position: usize,
+        control_offset: usize,
+        row: &ListRow,
+    ) -> AnyElement {
         let quiet = |words: &str, role, token| {
             self.typed(div().min_w_0(), role)
                 .text_color(self.colour(token))
@@ -619,10 +629,29 @@ impl Painter<'_> {
                 .child(self.mark(colour(status.mark)))
                 .child(state.word.clone())
         });
+        let row_controls = (!row.controls.is_empty()).then(|| {
+            let items = row.controls.iter().enumerate().map(|(idx, item)| {
+                self.control(
+                    Place {
+                        block,
+                        control: control_offset + idx,
+                        option: 0,
+                    },
+                    item,
+                    self.base_ground(),
+                    &row.title,
+                )
+            });
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(size(self.metrics.space_s))
+                .children(items)
+        });
         self.row(div().id(("list-row", position)))
             .role(Role::ListItem)
             .aria_label(SharedString::from(row.spoken.clone()))
-            // GPUI's ARIA-named builder takes AccessKit's 0-based index.
             .aria_position_in_set(position)
             .flex_wrap()
             .items_center()
@@ -630,6 +659,7 @@ impl Painter<'_> {
             .gap_y(size(self.metrics.space_s))
             .child(words)
             .children(state)
+            .children(row_controls)
             .into_any_element()
     }
 

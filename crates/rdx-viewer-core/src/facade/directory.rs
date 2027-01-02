@@ -43,6 +43,23 @@ impl DeviceGroup {
     ];
 }
 
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TailscaleFilterMode {
+    #[default]
+    All,
+    Tracked,
+    RdxHosts,
+}
+
+impl TailscaleFilterMode {
+    pub const ALL: [TailscaleFilterMode; 3] = [
+        TailscaleFilterMode::All,
+        TailscaleFilterMode::Tracked,
+        TailscaleFilterMode::RdxHosts,
+    ];
+}
+
 /// A group the person hid: its rows are left out of [`DeviceDirectory::rows`] and its notice
 /// out of [`DeviceDirectory::notices`], and the shell shows `sentence` in its place.
 #[cfg_attr(feature = "bindings", derive(uniffi::Record))]
@@ -250,6 +267,26 @@ impl DeviceDirectory {
     /// only takes rows out of view: nothing is forgotten or asked by it.
     pub fn set_group_hidden(&self, group: DeviceGroup, hidden: bool) {
         self.directory.set_hidden(group, hidden);
+    }
+
+    pub fn filter_mode(&self) -> TailscaleFilterMode {
+        guarded(TailscaleFilterMode::All, || self.directory.filter_mode())
+    }
+
+    pub fn set_filter_mode(&self, mode: TailscaleFilterMode) {
+        self.directory.set_filter_mode(mode);
+    }
+
+    pub fn is_tracked(&self, row_id: String) -> bool {
+        guarded(false, || self.directory.is_tracked(&row_id))
+    }
+
+    pub fn tracked_count(&self) -> u32 {
+        guarded(0, || self.directory.tracked_count())
+    }
+
+    pub fn toggle_tracked(&self, row_id: String, name: String) {
+        self.directory.toggle_tracked(row_id, name);
     }
 
     /// The alert to show while macOS denies this app the local network or has not been
