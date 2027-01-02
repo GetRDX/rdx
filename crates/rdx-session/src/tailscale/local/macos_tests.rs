@@ -404,7 +404,7 @@ async fn standalone_ipnport_verifies_pcblist64_and_falls_back_to_ro_proof() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         bench.fixture.folder("Library", 0o755);
-        bench.fixture.link("Library/ipnport", &port.to_string());
+        bench.fixture.link("Library/ipnport", port.to_string());
         let token_val = if proof_prefix == "sameuserproof" {
             "rw-token"
         } else {
