@@ -29,12 +29,15 @@
 //! this session's input ends, and the host serves no further guest on it until it restarts.
 
 use std::process::ExitCode;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rdx_guest::{ButtonPointer, Buttons, Motion, Picture, Pointer, Wheel};
 use rdx_input::viewer::{parse_grant, EncodedPacket};
 use rdx_input::{Action, Button, Edge, Grant, KeyTransition, PhysicalKey, Point};
-use rdx_x11::{ButtonSet, CaptureOptions, Desktop, DesktopHandle, InPlace};
+use rdx_x11::{
+    ButtonSet, CaptureOptions, Desktop, DesktopError, DesktopHandle, DesktopPhase, InPlace,
+};
 
 use crate::input_lane::{Armed, InputLane};
 use crate::{DesktopFault, SharedDesktop};
@@ -43,6 +46,9 @@ use crate::{DesktopFault, SharedDesktop};
 /// A full screen copied through the capture worker on a slow machine takes
 /// longer than that, and the guest still needs the picture.
 const FRAME_AGE: Duration = Duration::from_secs(1);
+const X11_QUEUE_LIMIT: usize = 24;
+const QUEUE_WAIT_LIMIT: Duration = Duration::from_millis(250);
+const QUEUE_POLL_SLEEP: Duration = Duration::from_millis(2);
 
 /// The capture and input workers re-exec this process. Call this before any other
 /// work in `main`, including a write to stdout.
@@ -59,6 +65,7 @@ pub struct X11Desktop {
     held: Option<ButtonSet>,
     /// The lane's clock.
     started: Instant,
+    logged_fault: bool,
     // Dropping it stops and reaps the capture and input workers, on the desktop thread.
     _desktop: Desktop,
 }
@@ -67,15 +74,46 @@ impl X11Desktop {
     /// Starts the capture worker. A display that cannot be captured fails here, before a
     /// link is offered.
     pub fn start() -> Result<Self, DesktopFault> {
-        let desktop =
-            Desktop::start(CaptureOptions::default()).map_err(|_| DesktopFault::Failed)?;
+        let desktop = Desktop::start(CaptureOptions::default()).map_err(|error| {
+            eprintln!("rdx x11 desktop start failed: {error}");
+            DesktopFault::Failed
+        })?;
         Ok(Self {
             handle: desktop.handle(),
             lane: InputLane::new(),
             held: None,
             started: Instant::now(),
+            logged_fault: false,
             _desktop: desktop,
         })
+    }
+
+    fn drain_input_fault(&self) {
+        if let Some(detail) = self.handle.take_input_fault() {
+            eprintln!("rdx x11 input recovered: {detail}");
+        }
+    }
+
+    fn wait_queue_room(&self, needed: usize) -> bool {
+        if self.handle.queued_input() + needed <= X11_QUEUE_LIMIT
+            && matches!(self.handle.phase(), DesktopPhase::Ready(_))
+        {
+            return true;
+        }
+        let deadline = Instant::now() + QUEUE_WAIT_LIMIT;
+        while Instant::now() < deadline {
+            if self.handle.failure().is_some() {
+                return false;
+            }
+            if matches!(self.handle.phase(), DesktopPhase::Ready(_))
+                && self.handle.queued_input() + needed <= X11_QUEUE_LIMIT
+            {
+                return true;
+            }
+            thread::sleep(QUEUE_POLL_SLEEP);
+        }
+        matches!(self.handle.phase(), DesktopPhase::Ready(_))
+            && self.handle.queued_input() + needed <= X11_QUEUE_LIMIT
     }
 
     /// Arms the worker's lease under its newest grant, handing it the Reset when that makes
@@ -83,6 +121,10 @@ impl X11Desktop {
     /// forgets the set the worker held. An input the worker refuses ends input, never the
     /// session; the worker reports a fault it cannot recover from through `failure`.
     fn arm(&mut self) -> bool {
+        if !self.wait_queue_room(1) {
+            self.unsent();
+            return false;
+        }
         let now = self.started.elapsed();
         let handle = &self.handle;
         match self.lane.arm(|| newest_grant(handle), now) {
@@ -109,8 +151,17 @@ impl X11Desktop {
     }
 
     fn enqueue(&mut self, packets: impl IntoIterator<Item = EncodedPacket>) -> bool {
+        self.drain_input_fault();
+        let packets: Vec<EncodedPacket> = packets.into_iter().collect();
+        if !self.wait_queue_room(packets.len()) {
+            self.unsent();
+            return false;
+        }
         for packet in packets {
-            if self.handle.enqueue(packet.as_bytes()).is_err() {
+            if let Err(error) = self.handle.enqueue(packet.as_bytes()) {
+                if error != DesktopError::NotReady {
+                    eprintln!("rdx x11 input enqueue failed: {error}");
+                }
                 self.unsent();
                 return false;
             }
@@ -120,8 +171,20 @@ impl X11Desktop {
 
     /// Hands the worker pointer input to apply in place, under the lease `arm` armed.
     fn place(&mut self, actions: impl IntoIterator<Item = InPlace>) {
+        self.drain_input_fault();
+        let actions: Vec<InPlace> = actions.into_iter().collect();
+        if actions.is_empty() {
+            return;
+        }
+        if !self.wait_queue_room(actions.len()) {
+            self.unsent();
+            return;
+        }
         for action in actions {
-            if self.handle.enqueue_in_place(action).is_err() {
+            if let Err(error) = self.handle.enqueue_in_place(action) {
+                if error != DesktopError::NotReady {
+                    eprintln!("rdx x11 input in_place enqueue failed: {error}");
+                }
                 self.unsent();
                 return;
             }
@@ -137,9 +200,20 @@ impl X11Desktop {
         self.held = None;
     }
 
-    fn fault(&self) -> Result<(), DesktopFault> {
+    fn fault(&mut self) -> Result<(), DesktopFault> {
+        self.drain_input_fault();
         match self.handle.failure() {
-            Some(_) => Err(DesktopFault::Failed),
+            Some(error) => {
+                if !self.logged_fault {
+                    self.logged_fault = true;
+                    let detail = self
+                        .handle
+                        .failure_detail()
+                        .unwrap_or_else(|| error.to_string());
+                    eprintln!("rdx x11 desktop fault: {detail}");
+                }
+                Err(DesktopFault::Failed)
+            }
             None => Ok(()),
         }
     }
@@ -154,9 +228,7 @@ fn newest_grant(handle: &DesktopHandle) -> Option<Grant> {
 
 impl SharedDesktop for X11Desktop {
     fn begin(&mut self) -> Result<(), DesktopFault> {
-        if self.handle.failure().is_some() {
-            return Err(DesktopFault::Failed);
-        }
+        self.fault()?;
         self.lane = InputLane::new();
         self.held = None;
         self.handle.channel_changed(true);
@@ -165,10 +237,10 @@ impl SharedDesktop for X11Desktop {
 
     fn picture(&mut self) -> Result<Option<Picture>, DesktopFault> {
         self.fault()?;
-        let Some(frame) = self
-            .handle
-            .take_frame_within(FRAME_AGE)
-            .map_err(|_| DesktopFault::Failed)?
+        let Some(frame) = self.handle.take_frame_within(FRAME_AGE).map_err(|error| {
+            eprintln!("rdx x11 desktop frame fault: {error}");
+            DesktopFault::Failed
+        })?
         else {
             return Ok(None);
         };
@@ -248,6 +320,7 @@ impl SharedDesktop for X11Desktop {
     /// The lease of the guest's input is kept here, on every tick of a session whose guest was
     /// granted input (the module's doc).
     fn tick(&mut self) {
+        self.drain_input_fault();
         let now = self.started.elapsed();
         let handle = &self.handle;
         if let Some(beat) = self.lane.heartbeat(|| newest_grant(handle), now) {
@@ -256,6 +329,7 @@ impl SharedDesktop for X11Desktop {
     }
 
     fn end(&mut self) {
+        self.drain_input_fault();
         self.lane = InputLane::new();
         self.held = None;
         self.handle.channel_changed(false);

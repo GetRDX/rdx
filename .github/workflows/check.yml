@@ -104,6 +104,29 @@ jobs:
           else
             python3 -I "$scanner" --ci
           fi
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            pr_meta="$RUNNER_TEMP/pr-metadata.txt"
+            python3 -I - "$pr_meta" <<'PYTHON'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          event_path = os.environ.get("GITHUB_EVENT_PATH", "")
+          if not event_path or not Path(event_path).is_file():
+              raise SystemExit("Missing pull request event payload.")
+          event = json.loads(Path(event_path).read_bytes())
+          pr = event.get("pull_request")
+          if not isinstance(pr, dict):
+              raise SystemExit("Malformed pull request event payload.")
+          parts = []
+          for value in (pr.get("title"), pr.get("body"), (pr.get("head") or {}).get("ref")):
+              if isinstance(value, str) and value:
+                  parts.append(value)
+          Path(sys.argv[1]).write_text("\n".join(parts) + "\n", encoding="utf-8")
+          PYTHON
+            python3 -I "$scanner" --message "$pr_meta"
+          fi
           python3 -I "$scanner" --worktree
           git show "$trusted:scripts/public_workflow_policy.py" > "$RUNNER_TEMP/public_workflow_policy.py"
           python3 -I - <<'PYTHON'

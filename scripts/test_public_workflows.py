@@ -598,13 +598,22 @@ class ContributionChecks(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", *args], text=True, cwd=self.repo).strip()
 
-    def check(self, job, author="alice", actor="alice", rerun="maintainer", target="main"):
+    def check(self, job, author="alice", actor="alice", rerun="maintainer", target="main",
+              title="Clean change", body="Synthetic details only", head_ref="feat/clean"):
         event = self.root / "event"
-        event.write_text(json.dumps({"pull_request": {"user": {"login": author}, "base": {"ref": target}}}))
+        event.write_text(json.dumps({
+            "pull_request": {
+                "user": {"login": author},
+                "base": {"ref": target},
+                "title": title,
+                "body": body,
+                "head": {"ref": head_ref, "sha": self.git("rev-parse", "HEAD")},
+            }
+        }))
         env = dict(os.environ, EVENT_NAME="pull_request", GITHUB_EVENT_NAME="pull_request",
                    GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(self.root / "result"),
                    GITHUB_ACTOR=actor, GITHUB_TRIGGERING_ACTOR=rerun, RUNNER_TEMP=str(self.root),
-                   BASE=self.base)
+                   BASE=self.base, PR_HEAD=self.git("rev-parse", "HEAD"))
         return subprocess.run(["bash", "-c", self.commands[job]], cwd=self.repo, env=env,
                               capture_output=True, text=True)
 
@@ -623,6 +632,42 @@ class ContributionChecks(unittest.TestCase):
         result = self.check("privacy")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("trusted scanner blocked this change", result.stderr)
+
+    def test_privacy_job_scans_pr_title_body_and_branch_name(self):
+        real_scanner = (SCRIPT_DIR / "privacy_check.py").read_text(encoding="utf-8")
+        real_policy = (SCRIPT_DIR / "public_workflow_policy.py").read_text(encoding="utf-8")
+        self.git("config", "user.name", "rdx-fixture")
+        self.git("config", "user.email", "rdx-fixture@users.noreply.github.com")
+        (self.repo / "scripts/privacy_check.py").write_text(real_scanner, encoding="utf-8")
+        (self.repo / "scripts/public_workflow_policy.py").write_text(real_policy, encoding="utf-8")
+        wf_dir = self.repo / ".github/workflows"
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        for wf_name in EXPECTED_PUBLIC_WORKFLOWS:
+            (wf_dir / wf_name).write_text((WORKFLOWS_DIR / wf_name).read_text(encoding="utf-8"), encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-qm", "install real checks")
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        (self.repo / "note.txt").write_text("clean synthetic note\n", encoding="utf-8")
+        self.git("add", "note.txt")
+        self.git("commit", "-qm", "add clean note")
+
+        clean = self.check("privacy")
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+
+        leaked_token = "ghp" + "_" + "a" * 36
+        leaked_email = "person@" + "privacy.invalid"
+        leaked_ip = "192." + "168.55.12"
+        for field, value, category in (
+            ("title", f"Fix using {leaked_token}", "credential"),
+            ("body", f"Contact {leaked_email} for details", "personal email"),
+            ("head_ref", f"fix/{leaked_ip}", "private network address"),
+        ):
+            with self.subTest(field=field):
+                rejected = self.check("privacy", **{field: value})
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn(category, rejected.stderr)
+                self.assertNotIn(value, rejected.stdout + rejected.stderr)
 
 
 class PrContributorGateBehaviorTests(unittest.TestCase):

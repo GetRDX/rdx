@@ -21,7 +21,7 @@ const MAX_FRAME_AGE: Duration = Duration::from_micros(250_000);
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_POLL_WAIT: Duration = Duration::from_millis(50);
 const INPUT_RESTART_WINDOW: Duration = Duration::from_secs(60);
-const MAX_INPUT_RESTARTS: usize = 3;
+const MAX_INPUT_RESTARTS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopError {
@@ -46,11 +46,29 @@ impl fmt::Display for DesktopError {
 
 impl std::error::Error for DesktopError {}
 
+fn is_recoverable_input_error(error: InputError) -> bool {
+    matches!(
+        error,
+        InputError::Invalidated
+            | InputError::Expired
+            | InputError::AlreadyDown
+            | InputError::OutcomeUnknown
+            | InputError::ReleaseUnconfirmed
+            | InputError::Unsupported
+            | InputError::NotReady
+            | InputError::WorkerExited
+    )
+}
+
 fn control_error(error: ControlError<InputError>) -> DesktopError {
     match error {
         ControlError::Sink(InputError::Invalidated) => DesktopError::InputInvalidated,
         _ => DesktopError::Input,
     }
+}
+
+fn is_recoverable_control_error(error: &ControlError<InputError>) -> bool {
+    matches!(error, ControlError::Sink(sink) if is_recoverable_input_error(*sink))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +163,8 @@ struct State {
     frame: Option<(Generation, BgraFrame, Duration)>,
     grant: Option<(Generation, [u8; 24], Duration)>,
     input_restarts: VecDeque<Instant>,
+    fault_detail: Option<String>,
+    last_input_fault: Option<String>,
     stopped: bool,
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -159,8 +179,16 @@ impl State {
             frame: None,
             grant: None,
             input_restarts: VecDeque::new(),
+            fault_detail: None,
+            last_input_fault: None,
             stopped: false,
             notify: None,
+        }
+    }
+
+    fn record_fault_detail(&mut self, detail: impl Into<String>) {
+        if self.fault_detail.is_none() {
+            self.fault_detail = Some(detail.into());
         }
     }
 
@@ -239,6 +267,11 @@ impl State {
         };
     }
 
+    fn retire_with_detail(&mut self, generation: Generation, fault: DesktopError, detail: String) {
+        self.record_fault_detail(detail);
+        self.retire(generation, Some(fault));
+    }
+
     fn restart_input(&mut self, generation: Generation, now: Instant) {
         if !matches!(self.link, Link::Ready(current) if current == generation) {
             return;
@@ -246,12 +279,22 @@ impl State {
         self.input_restarts
             .retain(|started| now.duration_since(*started) < INPUT_RESTART_WINDOW);
         if self.input_restarts.len() == MAX_INPUT_RESTARTS {
+            if let Some(last) = self.last_input_fault.clone() {
+                self.record_fault_detail(format!("input restart limit exceeded (last: {last})"));
+            } else {
+                self.record_fault_detail("input restart limit exceeded");
+            }
             self.retire(generation, Some(DesktopError::Input));
             return;
         }
         self.input_restarts.push_back(now);
         self.retire(generation, None);
         self.channel_changed(true);
+    }
+
+    fn restart_input_for(&mut self, generation: Generation, now: Instant, detail: String) {
+        self.last_input_fault = Some(detail);
+        self.restart_input(generation, now);
     }
 
     fn finish_retirement(&mut self, generation: Generation, released: bool) {
@@ -265,6 +308,7 @@ impl State {
                 return;
             }
             if !released {
+                self.record_fault_detail("input cleanup unconfirmed");
                 self.fail(DesktopError::Cleanup);
             } else if let Some(fault) = fault {
                 self.fail(fault);
@@ -329,7 +373,11 @@ impl State {
             return Err(DesktopError::NotReady);
         };
         if !is_valid {
-            self.retire(generation, Some(DesktopError::Protocol));
+            self.retire_with_detail(
+                generation,
+                DesktopError::Protocol,
+                "invalid input packet".into(),
+            );
             return Err(DesktopError::Protocol);
         }
         if self
@@ -337,7 +385,7 @@ impl State {
             .front()
             .is_some_and(|queued| !queued.is_fresh(now))
         {
-            self.retire(generation, Some(DesktopError::StalePacket));
+            self.restart_input_for(generation, Instant::now(), "stale input packet".into());
             return Err(DesktopError::StalePacket);
         }
         Ok(generation)
@@ -350,7 +398,7 @@ impl State {
         now: Duration,
     ) -> Result<(), DesktopError> {
         if self.queue.len() == MAX_QUEUED_PACKETS {
-            self.retire(generation, Some(DesktopError::Backlog));
+            self.restart_input_for(generation, Instant::now(), "input queue backlog".into());
             return Err(DesktopError::Backlog);
         }
         self.queue.push_back(Queued {
@@ -367,7 +415,7 @@ impl State {
         }
         let queued = self.queue.pop_front()?;
         if queued.generation != generation || !queued.is_fresh(now) {
-            self.retire(generation, Some(DesktopError::StalePacket));
+            self.restart_input_for(generation, Instant::now(), "stale input packet".into());
             return None;
         }
         Some(queued)
@@ -408,6 +456,18 @@ fn notify(state: &Mutex<State>) {
 fn fail_and_notify(state: &Mutex<State>, error: DesktopError) {
     let cb = {
         let mut shared = lock(state);
+        shared.fail(error);
+        shared.notify.clone()
+    };
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+fn fail_with_detail_and_notify(state: &Mutex<State>, error: DesktopError, detail: String) {
+    let cb = {
+        let mut shared = lock(state);
+        shared.record_fault_detail(detail);
         shared.fail(error);
         shared.notify.clone()
     };
@@ -600,6 +660,26 @@ impl DesktopHandle {
         }
     }
 
+    pub fn failure_detail(&self) -> Option<String> {
+        let state = lock(&self.state);
+        match state.link {
+            Link::Failed(error)
+            | Link::Retiring {
+                fault: Some(error), ..
+            } => Some(
+                state
+                    .fault_detail
+                    .clone()
+                    .unwrap_or_else(|| error.to_string()),
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn take_input_fault(&self) -> Option<String> {
+        lock(&self.state).last_input_fault.take()
+    }
+
     pub fn stop(&self) {
         {
             let mut state = lock(&self.state);
@@ -728,6 +808,11 @@ fn close_active(active: ActiveInput) -> InputReport {
     finish_guard(generation, guard, controller_closed)
 }
 
+enum DispatchFault {
+    Recoverable(String),
+    Fatal(DesktopError, String),
+}
+
 /// Applies an in-place action under the lease the Controller armed. Without a lease it is
 /// dropped: the action holds no authority of its own, and a revoke has already let go of
 /// everything the worker held. A lease whose deadline has passed at `now` is no lease, even
@@ -737,7 +822,7 @@ fn apply_in_place(
     input: &mut ActiveInput,
     action: InPlace,
     now: Duration,
-) -> Result<(), DesktopError> {
+) -> Result<(), DispatchFault> {
     let is_lease_alive = input
         .guard
         .accepted_deadline_us()
@@ -745,10 +830,14 @@ fn apply_in_place(
     if !input.controller.is_armed() || !is_lease_alive {
         return Ok(());
     }
-    input
-        .guard
-        .apply_in_place(action)
-        .map_err(|error| control_error(ControlError::Sink(error)))
+    input.guard.apply_in_place(action).map_err(|error| {
+        let detail = format!("input in_place: {error:?}");
+        if is_recoverable_input_error(error) {
+            DispatchFault::Recoverable(detail)
+        } else {
+            DispatchFault::Fatal(DesktopError::Input, detail)
+        }
+    })
 }
 
 fn run_owner(
@@ -761,7 +850,7 @@ fn run_owner(
     let capture_pid = capture.child_id();
     let initial_epoch = random_epoch();
     if let Err(error) = initial_epoch {
-        fail_and_notify(&state, error);
+        fail_with_detail_and_notify(&state, error, format!("initial epoch: {error}"));
     }
     let mut inputs = Vec::new();
     let mut active: Option<ActiveInput> = None;
@@ -784,10 +873,14 @@ fn run_owner(
             DesktopPhase::Waiting => {
                 match capture.poll() {
                     CaptureEvent::Pending | CaptureEvent::Frame(_) => (),
-                    CaptureEvent::Invalidated
+                    event @ (CaptureEvent::Invalidated
                     | CaptureEvent::CleanupUncertain
-                    | CaptureEvent::Finished(_) => {
-                        fail_and_notify(&state, DesktopError::Capture);
+                    | CaptureEvent::Finished(_)) => {
+                        fail_with_detail_and_notify(
+                            &state,
+                            DesktopError::Capture,
+                            format!("capture waiting: {event:?}"),
+                        );
                         continue;
                     }
                 }
@@ -822,7 +915,11 @@ fn run_owner(
                             continue;
                         }
                         let Some(requested_at) = capture.frame_requested_at() else {
-                            fail_and_notify(&state, DesktopError::Capture);
+                            fail_with_detail_and_notify(
+                                &state,
+                                DesktopError::Capture,
+                                "capture missing frame timestamp".into(),
+                            );
                             continue;
                         };
                         if !matches!(lock(&state).link, Link::Opening(current) if current == generation)
@@ -831,22 +928,34 @@ fn run_owner(
                         }
                         let binding = match capture.input_binding(&frame) {
                             Ok(binding) => binding,
-                            Err(_) => {
-                                fail_and_notify(&state, DesktopError::Capture);
+                            Err(error) => {
+                                fail_with_detail_and_notify(
+                                    &state,
+                                    DesktopError::Capture,
+                                    format!("capture input binding: {error:?}"),
+                                );
                                 continue;
                             }
                         };
                         let (sink, mut guard) = match X11Input::start(binding) {
                             Ok(value) => value,
-                            Err(_) => {
-                                fail_and_notify(&state, DesktopError::Input);
+                            Err(error) => {
+                                fail_with_detail_and_notify(
+                                    &state,
+                                    DesktopError::Input,
+                                    format!("input start: {error:?}"),
+                                );
                                 continue;
                             }
                         };
-                        if guard.initialize().is_err() {
+                        if let Err(error) = guard.initialize() {
                             drop(sink);
                             inputs.push(finish_guard(generation, guard, true));
-                            fail_and_notify(&state, DesktopError::Input);
+                            fail_with_detail_and_notify(
+                                &state,
+                                DesktopError::Input,
+                                format!("input initialize: {error:?}"),
+                            );
                             continue;
                         }
                         let epoch =
@@ -854,30 +963,44 @@ fn run_owner(
                         let Ok(epoch) = epoch else {
                             drop(sink);
                             inputs.push(finish_guard(generation, guard, true));
-                            fail_and_notify(&state, DesktopError::Epoch);
+                            fail_with_detail_and_notify(
+                                &state,
+                                DesktopError::Epoch,
+                                "input epoch exhausted".into(),
+                            );
                             continue;
                         };
                         let mut controller = Controller::new(epoch, sink);
                         let grant = input_time()
-                            .map_err(|_| DesktopError::Clock)
+                            .map_err(|_| (DesktopError::Clock, "input clock failed".to_owned()))
                             .and_then(|now| {
                                 controller
                                     .tick(now)
-                                    .map_err(|_| DesktopError::Input)
+                                    .map_err(|error| {
+                                        (
+                                            DesktopError::Input,
+                                            format!("input initial tick: {error:?}"),
+                                        )
+                                    })
                                     .and_then(|grant| {
-                                        grant.map(|grant| (grant, now)).ok_or(DesktopError::Input)
+                                        grant.map(|grant| (grant, now)).ok_or_else(|| {
+                                            (
+                                                DesktopError::Input,
+                                                "input initial tick returned no grant".to_owned(),
+                                            )
+                                        })
                                     })
                             });
                         let (grant, issued_at) = match grant {
                             Ok(value) => value,
-                            Err(error) => {
+                            Err((error, detail)) => {
                                 inputs.push(close_active(ActiveInput {
                                     generation,
                                     controller,
                                     guard,
                                     last_check: Instant::now(),
                                 }));
-                                fail_and_notify(&state, error);
+                                fail_with_detail_and_notify(&state, error, detail);
                                 continue;
                             }
                         };
@@ -902,27 +1025,43 @@ fn run_owner(
                             drop(shared);
                             let report = close_active(new_active);
                             if !report.is_clean() {
-                                fail_and_notify(&state, DesktopError::Cleanup);
+                                fail_with_detail_and_notify(
+                                    &state,
+                                    DesktopError::Cleanup,
+                                    "input cleanup unconfirmed".into(),
+                                );
                             }
                             inputs.push(report);
                         }
                     }
-                    CaptureEvent::Invalidated
+                    event @ (CaptureEvent::Invalidated
                     | CaptureEvent::CleanupUncertain
-                    | CaptureEvent::Finished(_) => fail_and_notify(&state, DesktopError::Capture),
+                    | CaptureEvent::Finished(_)) => fail_with_detail_and_notify(
+                        &state,
+                        DesktopError::Capture,
+                        format!("capture opening: {event:?}"),
+                    ),
                 }
             }
             DesktopPhase::Ready(number) => {
                 let generation = Generation(number);
                 let Some(input) = active.as_mut() else {
-                    fail_and_notify(&state, DesktopError::Input);
+                    fail_with_detail_and_notify(
+                        &state,
+                        DesktopError::Input,
+                        "missing active input worker".into(),
+                    );
                     continue;
                 };
                 let mut should_notify = false;
                 match capture.poll() {
                     CaptureEvent::Frame(mut frame) => {
                         let Some(requested_at) = capture.frame_requested_at() else {
-                            lock(&state).retire(generation, Some(DesktopError::Capture));
+                            lock(&state).retire_with_detail(
+                                generation,
+                                DesktopError::Capture,
+                                "capture missing frame timestamp".into(),
+                            );
                             notify(&state);
                             continue;
                         };
@@ -943,10 +1082,14 @@ fn run_owner(
                         }
                     }
                     CaptureEvent::Pending => (),
-                    CaptureEvent::Invalidated
+                    event @ (CaptureEvent::Invalidated
                     | CaptureEvent::CleanupUncertain
-                    | CaptureEvent::Finished(_) => {
-                        fail_and_notify(&state, DesktopError::Capture);
+                    | CaptureEvent::Finished(_)) => {
+                        fail_with_detail_and_notify(
+                            &state,
+                            DesktopError::Capture,
+                            format!("capture ready: {event:?}"),
+                        );
                         continue;
                     }
                 }
@@ -956,7 +1099,11 @@ fn run_owner(
                     let now = match input_time() {
                         Ok(now) => now,
                         Err(_) => {
-                            lock(&state).retire(generation, Some(DesktopError::Clock));
+                            lock(&state).retire_with_detail(
+                                generation,
+                                DesktopError::Clock,
+                                "input clock failed".into(),
+                            );
                             notify(&state);
                             retired = true;
                             break;
@@ -967,26 +1114,43 @@ fn run_owner(
                     };
                     let result = dispatch_ready(&state, &dispatch_gate, generation, || {
                         input_time()
-                            .map_err(|_| DesktopError::Clock)
+                            .map_err(|_| {
+                                DispatchFault::Fatal(
+                                    DesktopError::Clock,
+                                    "input clock failed".into(),
+                                )
+                            })
                             .and_then(|now| {
                                 if !queued.is_fresh(now) {
-                                    return Err(DesktopError::StalePacket);
+                                    return Err(DispatchFault::Recoverable(
+                                        "stale input packet".into(),
+                                    ));
                                 }
                                 match &queued.item {
                                     Item::Packet(bytes) => input
                                         .controller
                                         .receive(bytes, now)
                                         .map(drop)
-                                        .map_err(control_error),
+                                        .map_err(|error| {
+                                            let detail = format!("input control: {error:?}");
+                                            if is_recoverable_control_error(&error) {
+                                                DispatchFault::Recoverable(detail)
+                                            } else {
+                                                DispatchFault::Fatal(control_error(error), detail)
+                                            }
+                                        }),
                                     Item::InPlace(action) => apply_in_place(input, *action, now),
                                 }
                             })
                     });
-                    if let Some(Err(error)) = result {
-                        if error == DesktopError::InputInvalidated {
-                            lock(&state).restart_input(generation, Instant::now());
-                        } else {
-                            lock(&state).retire(generation, Some(error));
+                    if let Some(Err(fault)) = result {
+                        match fault {
+                            DispatchFault::Recoverable(detail) => {
+                                lock(&state).restart_input_for(generation, Instant::now(), detail);
+                            }
+                            DispatchFault::Fatal(error, detail) => {
+                                lock(&state).retire_with_detail(generation, error, detail);
+                            }
                         }
                         notify(&state);
                         retired = true;
@@ -1000,26 +1164,52 @@ fn run_owner(
                     input.last_check = Instant::now();
                     match input.guard.check() {
                         Ok(crate::InputPhase::AwaitingReset | crate::InputPhase::Active) => (),
-                        Err(InputError::Invalidated) => {
-                            lock(&state).restart_input(generation, Instant::now());
+                        Err(error) if is_recoverable_input_error(error) => {
+                            lock(&state).restart_input_for(
+                                generation,
+                                Instant::now(),
+                                format!("input health check: {error:?}"),
+                            );
                             notify(&state);
                             continue;
                         }
-                        _ => {
-                            lock(&state).retire(generation, Some(DesktopError::Input));
+                        Err(error) => {
+                            lock(&state).retire_with_detail(
+                                generation,
+                                DesktopError::Input,
+                                format!("input health check: {error:?}"),
+                            );
+                            notify(&state);
+                            continue;
+                        }
+                        Ok(other) => {
+                            lock(&state).retire_with_detail(
+                                generation,
+                                DesktopError::Input,
+                                format!("input health phase: {other:?}"),
+                            );
                             notify(&state);
                             continue;
                         }
                     }
                 }
                 let result = input_time()
-                    .map_err(|_| DesktopError::Clock)
+                    .map_err(|_| {
+                        DispatchFault::Fatal(DesktopError::Clock, "input clock failed".into())
+                    })
                     .and_then(|now| {
                         input
                             .controller
                             .tick(now)
                             .map(|grant| (now, grant))
-                            .map_err(control_error)
+                            .map_err(|error| {
+                                let detail = format!("input tick: {error:?}");
+                                if is_recoverable_control_error(&error) {
+                                    DispatchFault::Recoverable(detail)
+                                } else {
+                                    DispatchFault::Fatal(control_error(error), detail)
+                                }
+                            })
                     });
                 match result {
                     Ok((issued_at, Some(grant))) => {
@@ -1027,13 +1217,13 @@ fn run_owner(
                         should_notify = true;
                     }
                     Ok((_, None)) => (),
-                    Err(DesktopError::InputInvalidated) => {
-                        lock(&state).restart_input(generation, Instant::now());
+                    Err(DispatchFault::Recoverable(detail)) => {
+                        lock(&state).restart_input_for(generation, Instant::now(), detail);
                         notify(&state);
                         continue;
                     }
-                    Err(error) => {
-                        lock(&state).retire(generation, Some(error));
+                    Err(DispatchFault::Fatal(error, detail)) => {
+                        lock(&state).retire_with_detail(generation, error, detail);
                         notify(&state);
                         continue;
                     }
@@ -1630,5 +1820,109 @@ mod tests {
         assert_eq!(state.next_epoch(initial).unwrap().get(), 18);
         state.last_published_epoch = u64::MAX;
         assert_eq!(state.next_epoch(initial), Err(DesktopError::Epoch));
+    }
+
+    #[test]
+    fn recoverable_input_errors_are_classified_separately_from_fatal_errors() {
+        for recoverable in [
+            InputError::Invalidated,
+            InputError::Expired,
+            InputError::AlreadyDown,
+            InputError::OutcomeUnknown,
+            InputError::ReleaseUnconfirmed,
+            InputError::Unsupported,
+            InputError::NotReady,
+            InputError::WorkerExited,
+        ] {
+            assert!(is_recoverable_input_error(recoverable), "{recoverable:?}");
+            assert!(is_recoverable_control_error(&ControlError::Sink(
+                recoverable
+            )));
+        }
+        for fatal in [
+            InputError::Unavailable,
+            InputError::Protocol,
+            InputError::Io,
+        ] {
+            assert!(!is_recoverable_input_error(fatal), "{fatal:?}");
+            assert!(!is_recoverable_control_error(&ControlError::Sink(fatal)));
+        }
+        assert!(!is_recoverable_control_error(&ControlError::Closed));
+        assert!(!is_recoverable_control_error(&ControlError::ClockReversed));
+        assert!(!is_recoverable_control_error(&ControlError::Exhausted));
+        assert!(!is_recoverable_control_error(&ControlError::HeldKeyLimit));
+    }
+
+    #[test]
+    fn backlog_and_stale_packet_recover_after_confirmed_cleanup() {
+        let handle = ready_handle();
+        lock(&handle.state).next_generation = 2;
+        let now = input_time().unwrap();
+        for _ in 0..MAX_QUEUED_PACKETS {
+            handle.enqueue(&[1]).unwrap();
+        }
+        assert_eq!(handle.enqueue(&[1]), Err(DesktopError::Backlog));
+        assert_eq!(handle.phase(), DesktopPhase::Retiring(1));
+        assert_eq!(handle.failure(), None);
+        assert_eq!(
+            handle.take_input_fault().as_deref(),
+            Some("input queue backlog")
+        );
+        lock(&handle.state).finish_retirement(Generation(1), true);
+        assert_eq!(handle.phase(), DesktopPhase::Opening(2));
+        assert_eq!(handle.failure(), None);
+
+        let mut state = ready_state(2);
+        state.next_generation = 3;
+        let old = now - MAX_PACKET_AGE - Duration::from_millis(1);
+        state.enqueue(&[1], old).unwrap();
+        assert!(state.pop(Generation(2), now).is_none());
+        assert_eq!(state.phase(), DesktopPhase::Retiring(2));
+        assert_eq!(
+            state.last_input_fault.as_deref(),
+            Some("stale input packet")
+        );
+        state.finish_retirement(Generation(2), true);
+        assert_eq!(state.phase(), DesktopPhase::Opening(3));
+
+        state.link = Link::Ready(Generation(3));
+        state.restart_input_for(
+            Generation(3),
+            Instant::now(),
+            "input control: Sink(OutcomeUnknown)".into(),
+        );
+        state.finish_retirement(Generation(3), false);
+        assert_eq!(state.phase(), DesktopPhase::Failed);
+        assert_eq!(
+            state.fault_detail.as_deref(),
+            Some("input cleanup unconfirmed")
+        );
+    }
+
+    #[test]
+    fn failure_detail_preserves_restart_limit_root_cause() {
+        let handle = ready_handle();
+        let now = Instant::now();
+        for generation in 1..=MAX_INPUT_RESTARTS as u64 {
+            let mut state = lock(&handle.state);
+            state.link = Link::Ready(Generation(generation));
+            state.restart_input_for(
+                Generation(generation),
+                now,
+                "input control: Sink(OutcomeUnknown)".into(),
+            );
+            state.finish_retirement(Generation(generation), true);
+        }
+        let final_gen = Generation(MAX_INPUT_RESTARTS as u64 + 1);
+        {
+            let mut state = lock(&handle.state);
+            state.link = Link::Ready(final_gen);
+            state.restart_input_for(final_gen, now, "input control: Sink(OutcomeUnknown)".into());
+        }
+        assert_eq!(handle.failure(), Some(DesktopError::Input));
+        assert_eq!(
+            handle.failure_detail().as_deref(),
+            Some("input restart limit exceeded (last: input control: Sink(OutcomeUnknown))")
+        );
     }
 }
