@@ -68,7 +68,7 @@ def default_release_base_url(env=None):
 def component_archive_url(base_url, version, archive_sha):
     trimmed = base_url.rstrip("/")
     if is_github_releases_base(trimmed):
-        return f"{trimmed}/download/v{version}/archive-{archive_sha}.tar.gz"
+        return f"{trimmed}/download/v{version}/update-component-{archive_sha}.tar.gz"
     return f"{trimmed}/components/archive-{archive_sha}.tar.gz"
 
 
