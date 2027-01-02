@@ -425,9 +425,41 @@ impl Settings {
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
+    #[cfg(feature = "media")]
     use crate::tests::Root;
     use rdx_devices::settings::FILE_NAME;
     use std::fs;
+
+    #[cfg(not(feature = "media"))]
+    struct Root(PathBuf);
+
+    #[cfg(not(feature = "media"))]
+    impl Root {
+        fn new(label: &str) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            use std::sync::atomic::{AtomicU32, Ordering};
+            use std::time::{SystemTime, UNIX_EPOCH};
+            static COUNT: AtomicU32 = AtomicU32::new(0);
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "rdx-viewer-core-settings-{label}-{}-{unique}-{}",
+                std::process::id(),
+                COUNT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    #[cfg(not(feature = "media"))]
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn chosen() -> ViewerSettings {
         ViewerSettings {

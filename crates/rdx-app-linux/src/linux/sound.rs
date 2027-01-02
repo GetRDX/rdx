@@ -164,7 +164,7 @@ unsafe extern "C" fn playback_write_cb(
 }
 
 fn run(port: HeldPort, wait: Arc<StateWait>, said: &dyn Fn(AudioOutputState)) {
-    let api = PulseApi::open().ok().map(Arc::new);
+    let api = PulseApi::shared().ok();
     let mut last: Option<AudioOutputState> = None;
     let mut say = |state: AudioOutputState| {
         if last != Some(state) {

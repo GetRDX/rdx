@@ -1668,11 +1668,16 @@ HRESULT try_encode(Encoder& encoder, bool may_drain = true) {
     }
     session.next_surface = (index + 1) % kNv12Surfaces;
     if (session.is_nvenc) {
-        rdx_nvenc::EncodedUnit unit;
         const RECT* rects = refresh ? nullptr : dirty_rects.data();
         const uint32_t rect_count = refresh ? 0u : static_cast<uint32_t>(dirty_rects.size());
-        if (!session.nvenc->encode(index, capture_us, key, unit, rects, rect_count)) return E_FAIL;
-        deliver_frame(encoder, unit.bytes.data(), unit.bytes.size(), unit.is_key, host_time_us());
+        struct NvencDeliver {
+            static void call(void* ctx, const uint8_t* bytes, size_t length, bool is_key) {
+                deliver_frame(*static_cast<Encoder*>(ctx), bytes, length, is_key, host_time_us());
+            }
+        };
+        if (!session.nvenc->encode(index, capture_us, key, &NvencDeliver::call, &encoder, rects, rect_count)) {
+            return E_FAIL;
+        }
         return S_OK;
     }
     const bool saved_ltr = session.mft_ltr_enabled;

@@ -1370,6 +1370,7 @@ async fn handle(
                 &site,
                 file,
                 request.accept_encoding,
+                request.if_none_match,
                 keep_alive,
             )
             .await?;
@@ -1419,6 +1420,7 @@ async fn handle(
                 NO_STORE,
                 encoding,
                 true,
+                None,
                 keep_alive,
                 body,
             )
@@ -1693,6 +1695,7 @@ struct Request<'a> {
     length: Length,
     has_transfer_encoding: bool,
     accept_encoding: compress::AcceptEncoding,
+    if_none_match: Option<&'a str>,
     keep_alive: bool,
 }
 
@@ -1926,6 +1929,7 @@ fn parse_request<'a>(bytes: &'a [u8], ip_header: Option<&str>) -> Option<Request
     let mut length = Length::Absent;
     let mut has_transfer_encoding = false;
     let mut accept_encoding = compress::AcceptEncoding::default();
+    let mut if_none_match = None;
     let mut connection_close = false;
     let mut connection_keep_alive = false;
     for line in lines {
@@ -1939,6 +1943,9 @@ fn parse_request<'a>(bytes: &'a [u8], ip_header: Option<&str>) -> Option<Request
         }
         if name.eq_ignore_ascii_case("accept-encoding") {
             accept_encoding.add(value);
+        }
+        if name.eq_ignore_ascii_case("if-none-match") {
+            if_none_match = Some(value);
         }
         if name.eq_ignore_ascii_case("connection") {
             for token in value.split(',') {
@@ -2017,6 +2024,7 @@ fn parse_request<'a>(bytes: &'a [u8], ip_header: Option<&str>) -> Option<Request
         length,
         has_transfer_encoding,
         accept_encoding,
+        if_none_match,
         keep_alive,
     })
 }
@@ -2238,13 +2246,23 @@ fn policy_for_asset<'a>(site: &'a Site, path: &str) -> &'a str {
     }
 }
 
-/// `file` is what follows `/v/`: the version and the path under it. Only the splice's current
-/// version and a file it holds are served. Returns `true` when the file existed and was written.
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    if_none_match.split(',').any(|raw| {
+        let candidate = raw.trim();
+        candidate == "*"
+            || candidate == etag
+            || candidate
+                .strip_prefix("W/")
+                .is_some_and(|weak| weak == etag)
+    })
+}
+
 async fn serve_versioned(
     stream: &mut TcpStream,
     site: &Site,
     file: &str,
     accept: compress::AcceptEncoding,
+    if_none_match: Option<&str>,
     keep_alive: bool,
 ) -> std::io::Result<bool> {
     let served = file
@@ -2254,19 +2272,39 @@ async fn serve_versioned(
     match served {
         Some((path, file)) => {
             let (encoding, body) = file.body_for(accept);
-            write_response_ext(
-                stream,
-                policy_for_asset(site, path),
-                200,
-                "OK",
-                file.content_type,
-                IMMUTABLE,
-                encoding,
-                true,
-                keep_alive,
-                body,
-            )
-            .await?;
+            let etag = format!("\"{}-{}\"", site.version, encoding.etag_tag());
+            let not_modified = if_none_match.is_some_and(|hdr| etag_matches(hdr, &etag));
+            if not_modified {
+                write_response_ext(
+                    stream,
+                    policy_for_asset(site, path),
+                    304,
+                    "Not Modified",
+                    file.content_type,
+                    IMMUTABLE,
+                    encoding,
+                    true,
+                    Some(&etag),
+                    keep_alive,
+                    &[],
+                )
+                .await?;
+            } else {
+                write_response_ext(
+                    stream,
+                    policy_for_asset(site, path),
+                    200,
+                    "OK",
+                    file.content_type,
+                    IMMUTABLE,
+                    encoding,
+                    true,
+                    Some(&etag),
+                    keep_alive,
+                    body,
+                )
+                .await?;
+            }
             Ok(true)
         }
         None => {
@@ -2279,6 +2317,7 @@ async fn serve_versioned(
                 NO_STORE,
                 compress::Encoding::Identity,
                 false,
+                None,
                 false,
                 &[],
             )
@@ -2288,7 +2327,6 @@ async fn serve_versioned(
     }
 }
 
-/// `policy` is the splice's Content-Security-Policy ([`Site::policy`]), on every response.
 async fn write_status(
     mut stream: TcpStream,
     policy: &str,
@@ -2305,6 +2343,7 @@ async fn write_status(
         NO_STORE,
         compress::Encoding::Identity,
         false,
+        None,
         false,
         body,
     )
@@ -2329,6 +2368,7 @@ async fn write_response(
         cache_control,
         compress::Encoding::Identity,
         false,
+        None,
         false,
         body,
     )
@@ -2345,14 +2385,30 @@ async fn write_response_ext(
     cache_control: &str,
     encoding: compress::Encoding,
     vary_encoding: bool,
+    etag: Option<&str>,
     keep_alive: bool,
     body: &[u8],
 ) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let encoding_headers = match (encoding.header_value(), vary_encoding) {
-        (Some(value), _) => format!("Content-Encoding: {value}\r\nVary: Accept-Encoding\r\n"),
-        (None, true) => "Vary: Accept-Encoding\r\n".to_string(),
+        (Some(value), _) if status != 304 => {
+            format!("Content-Encoding: {value}\r\nVary: Accept-Encoding\r\n")
+        }
+        (_, true) => "Vary: Accept-Encoding\r\n".to_string(),
         (None, false) => String::new(),
+        (Some(_), false) => String::new(),
+    };
+    let etag_header = match etag {
+        Some(tag) => format!("ETag: {tag}\r\n"),
+        None => String::new(),
+    };
+    let content_headers = if status == 304 {
+        String::new()
+    } else {
+        format!(
+            "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
+            body.len()
+        )
     };
     let connection = if keep_alive { "keep-alive" } else { "close" };
     let permissions_policy = if status == 200 && content_type.starts_with("text/html") {
@@ -2361,12 +2417,14 @@ async fn write_response_ext(
         PERMISSIONS_POLICY_OFF
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{encoding_headers}Cache-Control: {cache_control}\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {policy}\r\nPermissions-Policy: {permissions_policy}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nCross-Origin-Opener-Policy: same-origin\r\nConnection: {connection}\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status} {reason}\r\n{content_headers}{encoding_headers}{etag_header}Cache-Control: {cache_control}\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {policy}\r\nPermissions-Policy: {permissions_policy}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nCross-Origin-Opener-Policy: same-origin\r\nConnection: {connection}\r\n\r\n"
     );
     timeout(WRITE_TIME, async {
         stream.write_all(head.as_bytes()).await?;
-        stream.write_all(body).await
+        if status != 304 && !body.is_empty() {
+            stream.write_all(body).await?;
+        }
+        Ok(())
     })
     .await
     .map_err(|_| {
@@ -4007,6 +4065,24 @@ mod hardening_tests {
                 AcceptError::Fatal
             );
         }
+    }
+
+    #[test]
+    fn etag_and_if_none_match_matching() {
+        let req = parse_request(
+            b"GET /v/abcd1234/guest.js HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"abcd1234-gz\"\r\n\r\n",
+            None,
+        )
+        .expect("valid request");
+        assert_eq!(req.if_none_match, Some("\"abcd1234-gz\""));
+        assert!(etag_matches("\"abcd1234-gz\"", "\"abcd1234-gz\""));
+        assert!(etag_matches("W/\"abcd1234-gz\"", "\"abcd1234-gz\""));
+        assert!(etag_matches(
+            "\"other\", \"abcd1234-gz\"",
+            "\"abcd1234-gz\""
+        ));
+        assert!(etag_matches("*", "\"abcd1234-gz\""));
+        assert!(!etag_matches("\"abcd1234-id\"", "\"abcd1234-gz\""));
     }
 }
 

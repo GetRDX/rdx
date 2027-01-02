@@ -75,6 +75,7 @@ static const uint32_t RDX_CAPTURE_MAX_EDGE = RDX_CAPTURE_SESSION_MAX_EDGE;
    HEVC 4:4:4 is the active codec. */
 @property(nonatomic) BOOL dynamicPixelFormat;
 @property(nonatomic) uint32_t appliedPixelFormat;
+@property(nonatomic) int32_t appliedCursorVisible;
 @property(nonatomic) rdx_desktop_capture *capture;
 /* The application whose window alone the capture shows (rdx_video_session_open_app), and the size in points the
    viewer asks for it, 0 x 0 until asked. */
@@ -87,6 +88,8 @@ static const uint32_t RDX_CAPTURE_MAX_EDGE = RDX_CAPTURE_SESSION_MAX_EDGE;
 @property(nonatomic) BOOL cleanupUncertain;
 @property(nonatomic) int32_t result;
 @end
+
+static __weak RDXVideoDelegate *rdxActiveSession;
 
 /* Held while a remote viewer watches: keeps the display awake and asks the system not to
    coalesce or defer this process's timers and callbacks. */
@@ -186,6 +189,20 @@ static void drainInput(void *info);
     CFRelease(self.inputWake);
     self.inputWake = NULL;
 }
+- (void)syncCaptureControls:(uint32_t)flags {
+    if (!self.capture || self.stopping || self.finished) return;
+    uint32_t viewportWidth = 0, viewportHeight = 0;
+    if (self.viewport(self.context, &viewportWidth, &viewportHeight))
+        (void)rdx_desktop_capture_set_max_size(self.capture, viewportWidth, viewportHeight);
+    if (self.dynamicPixelFormat) {
+        uint32_t desired = (flags & RDX_VIDEO_POLL_HEVC_444) != 0
+            ? RDX_DESKTOP_PIXELS_BGRA : RDX_DESKTOP_PIXELS_NV12;
+        if (desired != self.appliedPixelFormat) {
+            self.appliedPixelFormat = desired;
+            (void)rdx_desktop_capture_update_pixel_format(self.capture, desired);
+        }
+    }
+}
 - (void)drainInput {
     if (self.stopping || self.finished) return;
     if (![self turnDisplays]) return;
@@ -193,7 +210,11 @@ static void drainInput(void *info);
     const rdx_desktop_geometry *input_geometry = NULL;
     if (self.capture && rdx_desktop_capture_get_geometry(self.capture, &geometry) == RDX_DESKTOP_OK)
         input_geometry = &geometry;
-    if (self.inputDrain(self.context, input_geometry) != 0) [self failAndDisconnect];
+    if (self.inputDrain(self.context, input_geometry) != 0) {
+        [self failAndDisconnect];
+        return;
+    }
+    [self syncCaptureControls:self.poll(self.context)];
 }
 - (void)failAndDisconnect {
     self.result = 1;
@@ -225,11 +246,13 @@ static void drainInput(void *info);
     if (self.inputTick(self.context, input_geometry, &drawCursor) != 0) {
         [self failAndDisconnect];
     }
-    if (self.capture && !self.stopping)
-        rdx_desktop_capture_set_cursor_visible(self.capture, drawCursor ? 1 : 0);
-    uint32_t viewportWidth = 0, viewportHeight = 0;
-    if (self.capture && !self.stopping && self.viewport(self.context, &viewportWidth, &viewportHeight))
-        (void)rdx_desktop_capture_set_max_size(self.capture, viewportWidth, viewportHeight);
+    if (self.capture && !self.stopping) {
+        int32_t visible = drawCursor ? 1 : 0;
+        if (visible != self.appliedCursorVisible) {
+            self.appliedCursorVisible = visible;
+            rdx_desktop_capture_set_cursor_visible(self.capture, visible);
+        }
+    }
     BOOL cleanupUncertain = NO;
     if ((flags & RDX_VIDEO_POLL_AUTHENTICATED) && !self.stopping && !self.attemptedCapture) {
         self.attemptedCapture = YES;
@@ -272,6 +295,7 @@ static void drainInput(void *info);
             }
             if (configured && rdx_desktop_capture_begin(capture) == RDX_DESKTOP_OK) {
                 self.capture = capture;
+                self.appliedCursorVisible = -1;
             } else {
                 (void)rdx_desktop_capture_release(capture);
                 [self failAndDisconnect];
@@ -280,14 +304,7 @@ static void drainInput(void *info);
     }
     BOOL captureFinished = self.capture == NULL;
     if (self.capture != NULL) {
-        if (self.dynamicPixelFormat && !self.stopping) {
-            uint32_t desired = (flags & RDX_VIDEO_POLL_HEVC_444) != 0
-                ? RDX_DESKTOP_PIXELS_BGRA : RDX_DESKTOP_PIXELS_NV12;
-            if (desired != self.appliedPixelFormat) {
-                self.appliedPixelFormat = desired;
-                (void)rdx_desktop_capture_update_pixel_format(self.capture, desired);
-            }
-        }
+        [self syncCaptureControls:flags];
         if (self.stopping) rdx_desktop_capture_stop(self.capture);
         rdx_desktop_capture_state state = {0};
         if (rdx_desktop_capture_snapshot(self.capture, &state) != RDX_DESKTOP_OK) {
@@ -311,6 +328,7 @@ static void drainInput(void *info);
             }
             if (rdx_desktop_capture_release(self.capture) == RDX_DESKTOP_OK) {
                 self.capture = NULL;
+                self.appliedCursorVisible = -1;
                 captureFinished = YES;
             }
         }
@@ -382,6 +400,7 @@ void *rdx_video_session_create(void *context, void *frame_context,
     session.audio = audio;
     session.audioSource = audio_source;
     session.pixelFormat = pixel_format;
+    session.appliedCursorVisible = -1;
     session.inputTick = input_tick;
     session.inputDrain = input_drain;
     session.attachInputWake = attach_input_wake;
@@ -390,6 +409,7 @@ void *rdx_video_session_create(void *context, void *frame_context,
     session.captureRate = capture_rate;
     session.displayTurn = display_turn;
     session.libraryMaxFps = library_max_fps;
+    rdxActiveSession = session;
     [session startInputWake];
     return (__bridge_retained void *)session;
 }
@@ -406,11 +426,21 @@ uint32_t rdx_video_session_tick(void *owner) {
 uint32_t rdx_video_session_capture_status(void *owner, uint32_t *phase, uint32_t *cleanup,
     int32_t *updating);
 void rdx_video_log_lifecycle(const char *line);
+void rdx_video_notify_capture_controls(void);
 uint32_t rdx_video_session_open_app(void *owner, const char *bundle);
 uint32_t rdx_video_session_app_size(void *owner, uint32_t width_pt, uint32_t height_pt);
 uint32_t rdx_video_session_app_state(void *owner, rdx_desktop_app_state *state);
 uint32_t rdx_video_app_list(rdx_desktop_app *apps, uint32_t capacity);
 uint32_t rdx_video_app_icon(const char *bundle, uint32_t edge, uint8_t *png, uint32_t capacity);
+
+void rdx_video_notify_capture_controls(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        RDXVideoDelegate *session = rdxActiveSession;
+        if (session && !session.stopping && !session.finished) {
+            [session syncCaptureControls:session.poll(session.context)];
+        }
+    });
+}
 
 /* One application's window in place of the desktop (desktop_capture.h), for a session that settled `app-window`.
    Main thread. open_app, before the session's capture is made: 0, or 1 for no or a too long bundle identifier, 2 off the main thread or without a session, 3 once capture was made. app_size: 0 once kept for the
@@ -494,7 +524,17 @@ static void rdx_display_reconfigured(CGDirectDisplayID display, CGDisplayChangeS
     void *context) {
     (void)display;
     (void)context;
-    if (!(flags & kCGDisplayBeginConfigurationFlag)) rdx_display_changes++;
+    if (!(flags & kCGDisplayBeginConfigurationFlag)) {
+        rdx_display_changes++;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            RDXVideoDelegate *session = rdxActiveSession;
+            if (session && !session.stopping && !session.finished) {
+                if ([session turnDisplays]) {
+                    [session syncCaptureControls:session.poll(session.context)];
+                }
+            }
+        });
+    }
 }
 
 uint64_t rdx_video_display_changes(void) {
@@ -553,6 +593,7 @@ uint32_t rdx_video_session_release(void *owner) {
     if (![NSThread isMainThread] || !owner) return 1;
     RDXVideoDelegate *session = (__bridge RDXVideoDelegate *)owner;
     if (!session.finished || session.capture) return 1;
+    if (rdxActiveSession == session) rdxActiveSession = nil;
     [session stopInputWake];
     (void)CFBridgingRelease(owner);
     return 0;

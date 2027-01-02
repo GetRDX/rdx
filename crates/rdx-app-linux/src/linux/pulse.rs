@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::audio::{
@@ -190,7 +190,18 @@ pub struct PulseApi {
 unsafe impl Send for PulseApi {}
 unsafe impl Sync for PulseApi {}
 
+static CACHED_PULSE_API: OnceLock<Arc<PulseApi>> = OnceLock::new();
+
 impl PulseApi {
+    pub fn shared() -> Result<Arc<Self>, PulseLoadError> {
+        if let Some(api) = CACHED_PULSE_API.get() {
+            return Ok(Arc::clone(api));
+        }
+        let opened = Arc::new(Self::open()?);
+        let cached = CACHED_PULSE_API.get_or_init(|| Arc::clone(&opened));
+        Ok(Arc::clone(cached))
+    }
+
     pub fn open() -> Result<Self, PulseLoadError> {
         let lib_name = "libpulse.so.0";
         let handle = try_dlopen_library(lib_name)?;
@@ -404,7 +415,7 @@ pub unsafe extern "C" fn stream_state_cb(stream: *mut c_void, userdata: *mut c_v
 /// Queries active non-monitor audio input sources via `pa_context_get_source_info_list`,
 /// returning an empty list if `libpulse.so.0` or the sound server is unavailable.
 pub fn enumerate_input_sources() -> Vec<InputSource> {
-    let Ok(api) = PulseApi::open().map(Arc::new) else {
+    let Ok(api) = PulseApi::shared() else {
         return Vec::new();
     };
     let wait = Arc::new(StateWait::default());

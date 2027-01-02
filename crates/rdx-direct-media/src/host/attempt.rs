@@ -3,7 +3,8 @@
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex};
 
 use ring::rand::SystemRandom;
 
@@ -28,8 +29,128 @@ use crate::v2::paths::datagram_size_on;
 use crate::v2::{GrantError, GRANT_BODY_LEN, GRANT_PACKET_LEN};
 use crate::wire::{self, *};
 
+const HOST_POOL_MAX_SINGLE: usize = 2 * 1024 * 1024;
+const HOST_POOL_MAX_BYTES: usize = 4 * 1024 * 1024;
+const HOST_POOL_MAX_SLABS: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct HostBufPool {
+    slabs: Vec<Vec<u8>>,
+    retained_bytes: usize,
+}
+
+impl HostBufPool {
+    pub(crate) fn acquire(&mut self, min_bytes: usize) -> Vec<u8> {
+        let max_fit = min_bytes.saturating_mul(4).max(64 * 1024);
+        let pick = self
+            .slabs
+            .iter()
+            .enumerate()
+            .filter(|(_, buf)| {
+                let cap = buf.capacity();
+                cap >= min_bytes && cap <= max_fit
+            })
+            .min_by_key(|(_, buf)| buf.capacity())
+            .map(|(i, _)| i)
+            .or_else(|| {
+                self.slabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, buf)| buf.capacity() <= max_fit)
+                    .max_by_key(|(_, buf)| buf.capacity())
+                    .map(|(i, _)| i)
+            });
+        if let Some(index) = pick {
+            let mut buf = self.slabs.swap_remove(index);
+            self.retained_bytes = self.retained_bytes.saturating_sub(buf.capacity());
+            buf.clear();
+            buf
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn release(&mut self, mut buf: Vec<u8>) {
+        let cap = buf.capacity();
+        if cap == 0 || cap > HOST_POOL_MAX_SINGLE {
+            return;
+        }
+        if self.slabs.len() >= HOST_POOL_MAX_SLABS
+            || self.retained_bytes.saturating_add(cap) > HOST_POOL_MAX_BYTES
+        {
+            return;
+        }
+        buf.clear();
+        self.retained_bytes += cap;
+        self.slabs.push(buf);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slab_count(&self) -> usize {
+        self.slabs.len()
+    }
+}
+
+pub(crate) struct PooledBuf {
+    buf: Vec<u8>,
+    pool: Option<Arc<Mutex<HostBufPool>>>,
+}
+
+impl PooledBuf {
+    pub(crate) fn from_vec(buf: Vec<u8>, pool: Option<Arc<Mutex<HostBufPool>>>) -> Self {
+        Self { buf, pool }
+    }
+
+    pub(crate) fn empty() -> Self {
+        Self {
+            buf: Vec::new(),
+            pool: None,
+        }
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl From<Vec<u8>> for PooledBuf {
+    fn from(buf: Vec<u8>) -> Self {
+        Self { buf, pool: None }
+    }
+}
+
+impl Deref for PooledBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl AsRef<[u8]> for PooledBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for PooledBuf {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            let buf = std::mem::take(&mut self.buf);
+            pool.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .release(buf);
+        }
+    }
+}
+
 /// What an accepted frame gives its caller: the frame id, its parity shard count `m` and the frame's shared blob.
-pub(super) type Admitted = (u32, usize, Arc<Vec<u8>>);
+pub(super) type Admitted = (u32, usize, Arc<PooledBuf>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Phase {
@@ -59,11 +180,11 @@ pub(crate) struct Listed {
 struct QueuedFrame {
     id: u32,
     flags: u8,
-    blob: Arc<Vec<u8>>,
+    blob: Arc<PooledBuf>,
     frame_bytes: u32,
     k: usize,
     m: usize,
-    parity: Option<Arc<Vec<u8>>>,
+    parity: Option<Arc<PooledBuf>>,
     next_index: usize,
     started_at: Option<i64>,
     discarded_before: u8,
@@ -76,8 +197,8 @@ struct Retained {
     id: u32,
     flags: u8,
     discarded_before: u8,
-    blob: Arc<Vec<u8>>,
-    parity: Arc<Vec<u8>>,
+    blob: Arc<PooledBuf>,
+    parity: Arc<PooledBuf>,
     frame_bytes: u32,
     k: usize,
     m: usize,
@@ -168,7 +289,7 @@ pub(crate) struct PendingShard {
     pub pn: u64,
     pub packet_type: u8,
     pub shard_header: ShardHeader,
-    pub source: Arc<Vec<u8>>,
+    pub source: Arc<PooledBuf>,
     pub offset: usize,
     pub len: usize,
 }
@@ -424,6 +545,7 @@ pub(crate) struct Attempt {
     random: SystemRandom,
     loads_scratch: Vec<i64>,
     times_scratch: Vec<i64>,
+    empty_buf: Arc<PooledBuf>,
 }
 
 impl Attempt {
@@ -554,6 +676,7 @@ impl Attempt {
             random: SystemRandom::new(),
             loads_scratch: Vec::new(),
             times_scratch: Vec::new(),
+            empty_buf: Arc::new(PooledBuf::empty()),
         };
         attempt.apply_limits(now);
         attempt
@@ -2480,7 +2603,7 @@ impl Attempt {
             frame_bytes: frame.frame_bytes,
             k: frame.k,
             m,
-            parity: (m == 0).then(|| Arc::new(Vec::new())),
+            parity: (m == 0).then(|| Arc::clone(&self.empty_buf)),
             next_index: 0,
             started_at: None,
             discarded_before: 0,
@@ -2490,10 +2613,10 @@ impl Attempt {
         Ok(Some((id, m, blob)))
     }
 
-    pub fn attach_parity(&mut self, id: u32, parity: Vec<u8>) -> bool {
+    pub fn attach_parity(&mut self, id: u32, parity: impl Into<PooledBuf>) -> bool {
         match self.queue.iter_mut().find(|frame| frame.id == id) {
             Some(frame) => {
-                frame.parity = Some(Arc::new(parity));
+                frame.parity = Some(Arc::new(parity.into()));
                 true
             }
             None => false,
@@ -2899,7 +3022,7 @@ pub(crate) struct AdmitFrame {
     pub layout_gen: u16,
     /// The codec the encoder ran in, which the prefix names.
     pub codec: VideoCodec,
-    pub blob: Vec<u8>,
+    pub blob: PooledBuf,
     pub frame_bytes: u32,
     pub k: usize,
     pub capture_us: i64,
@@ -2911,36 +3034,58 @@ pub(crate) struct AdmitFrame {
 
 impl AdmitFrame {
     /// The blob (§5.10): the prefix and the access unit, zero-padded to k data shards.
+    #[cfg(any(test, feature = "sim"))]
     pub fn build(frame: &super::EncodedFrame, shard_size: usize, layout_gen: u16) -> Self {
+        Self::build_slice(&frame.meta(), &frame.data, shard_size, layout_gen, None)
+    }
+
+    pub fn build_slice(
+        meta: &super::EncodedFrameMeta,
+        data: &[u8],
+        shard_size: usize,
+        layout_gen: u16,
+        pool: Option<&Arc<Mutex<HostBufPool>>>,
+    ) -> Self {
         let prefix = FramePrefix {
-            capture_us: frame.capture_us,
-            encoded_us: frame.encoded_us,
-            codec: frame.codec,
-            key: frame.key,
+            capture_us: meta.capture_us,
+            encoded_us: meta.encoded_us,
+            codec: meta.codec,
+            key: meta.key,
             layout_gen,
         };
-        let frame_bytes = PREFIX_LEN + frame.data.len();
+        let frame_bytes = PREFIX_LEN + data.len();
         let k = frame_bytes.div_ceil(shard_size);
-        // An oversized frame is refused by admit (§7.4); its data is never copied.
-        let mut blob = Vec::new();
-        if frame_bytes <= MAX_BLOB && k <= MAX_K {
-            blob.reserve_exact(k * shard_size);
-            blob.extend_from_slice(&prefix.encode());
-            blob.extend_from_slice(&frame.data);
-            blob.resize(k * shard_size, 0);
-        }
+        let blob = if frame_bytes <= MAX_BLOB && k <= MAX_K {
+            let total = k * shard_size;
+            let mut buf = match pool {
+                Some(pool) => pool
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .acquire(total),
+                None => Vec::new(),
+            };
+            if buf.capacity() < total {
+                buf.reserve_exact(total - buf.len());
+            }
+            buf.extend_from_slice(&prefix.encode());
+            buf.extend_from_slice(data);
+            buf.resize(total, 0);
+            PooledBuf::from_vec(buf, pool.map(Arc::clone))
+        } else {
+            PooledBuf::empty()
+        };
         Self {
-            key: frame.key,
-            recovery: frame.recovery,
+            key: meta.key,
+            recovery: meta.recovery,
             layout_gen,
-            codec: frame.codec,
+            codec: meta.codec,
             blob,
             frame_bytes: u32::try_from(frame_bytes).unwrap_or(u32::MAX),
             k,
-            capture_us: frame.capture_us,
-            encoded_us: frame.encoded_us,
-            width: frame.width,
-            height: frame.height,
+            capture_us: meta.capture_us,
+            encoded_us: meta.encoded_us,
+            width: meta.width,
+            height: meta.height,
         }
     }
 
@@ -2956,7 +3101,7 @@ impl AdmitFrame {
                 key: self.key,
                 layout_gen,
             };
-            self.blob[..PREFIX_LEN].copy_from_slice(&prefix.encode());
+            self.blob.as_mut_slice()[..PREFIX_LEN].copy_from_slice(&prefix.encode());
         }
     }
 
@@ -4188,5 +4333,45 @@ mod tests {
             )
             .unwrap();
         assert!(mic_rx.pop().is_none());
+    }
+
+    #[test]
+    fn host_buf_pool_reuses_blob_and_bounds_retention() {
+        let pool = Arc::new(Mutex::new(HostBufPool::default()));
+        let meta = super::super::EncodedFrameMeta {
+            codec: VideoCodec::H264,
+            key: true,
+            recovery: false,
+            capture_us: 100,
+            encoded_us: 200,
+            width: 1280,
+            height: 720,
+        };
+        let payload = vec![0xab; 10_000];
+        let shard_size = 1300;
+        let first_ptr = {
+            let admit = AdmitFrame::build_slice(&meta, &payload, shard_size, 1, Some(&pool));
+            assert_eq!(
+                &admit.blob[PREFIX_LEN..PREFIX_LEN + payload.len()],
+                &payload[..]
+            );
+            admit.blob.as_ptr()
+        };
+        assert_eq!(pool.lock().unwrap().slab_count(), 1);
+        assert!(pool.lock().unwrap().retained_bytes() >= payload.len());
+        let second = AdmitFrame::build_slice(&meta, &payload, shard_size, 2, Some(&pool));
+        assert_eq!(second.blob.as_ptr(), first_ptr);
+        drop(second);
+
+        {
+            let mut guard = pool.lock().unwrap();
+            guard.release(vec![0u8; HOST_POOL_MAX_SINGLE + 1]);
+            assert!(guard.retained_bytes() <= HOST_POOL_MAX_BYTES);
+            for _ in 0..8 {
+                guard.release(vec![0u8; 1024 * 1024]);
+            }
+            assert!(guard.retained_bytes() <= HOST_POOL_MAX_BYTES);
+            assert!(guard.slab_count() <= HOST_POOL_MAX_SLABS);
+        }
     }
 }

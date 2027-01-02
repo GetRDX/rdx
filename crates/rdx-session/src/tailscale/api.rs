@@ -18,7 +18,10 @@
 
 // Only a platform's endpoint rule constructs the client, and so far only macOS has one that
 // does. Elsewhere the client still has to build, and nothing but its tests uses it.
-#![cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#![cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 
 use std::{
     fmt,
@@ -38,14 +41,14 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use super::local::Ticks;
 use super::local::{
     Answer, Asked, Changes, LocalTailscale, NoAnswer, Peers, Proto, Subject, DEADLINE,
 };
 
 // The bus is read where a client is constructed: see `local::subscription`.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod bus;
 mod http;
 #[cfg(test)]
@@ -152,7 +155,7 @@ pub(crate) struct ApiTailscale<C: Connector> {
     /// midway leaves nothing here.
     kept: Mutex<Option<Connected<C::Stream>>>,
     /// The subscription to the notification bus, where anyone reads it.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     ticks: Ticks,
 }
 
@@ -171,7 +174,7 @@ impl<C: Connector> ApiTailscale<C> {
             deadline,
             turns: Semaphore::new(MAX_CONNECTIONS),
             kept: Mutex::new(None),
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_os = "macos", target_os = "linux", test))]
             ticks: Ticks::default(),
         }
     }
@@ -338,7 +341,7 @@ impl<C: Connector> LocalTailscale for ApiTailscale<C> {
 
 impl<C: Connector> ApiTailscale<C> {
     /// The subscription to the notification bus, started where nobody reads it yet.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     fn bus(&self) -> Changes {
         let (connector, deadline) = (Arc::clone(&self.connector), self.deadline);
         self.ticks
@@ -346,7 +349,7 @@ impl<C: Connector> ApiTailscale<C> {
     }
 
     /// No client is constructed on this platform, so there is no bus to read.
-    #[cfg(not(any(target_os = "macos", test)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", test)))]
     fn bus(&self) -> Changes {
         Changes::none()
     }

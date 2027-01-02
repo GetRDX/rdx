@@ -274,7 +274,7 @@ impl SessionChrome {
         model: SessionModel,
     ) -> Result<SessionChrome> {
         let host = Rc::new(Host::new(hwnd, Variant::AlwaysDark)?);
-        // The chrome is always dark, and so is the frame around the remote desktop.
+        host.set_invalidates_window(false);
         backdrop::set_dark_frame(hwnd, true);
         let renderer = Renderer::new()?;
         let mut parts = Vec::with_capacity(SLOTS.len());
@@ -621,7 +621,13 @@ impl SessionChrome {
         });
     }
 
-    /// The window moved to a display of another scale.
+    pub fn set_scale(&self, dpi: u32) {
+        let scale = Scale::from_dpi(dpi);
+        self.host.update(|kit| {
+            kit.set_scale(scale);
+        });
+    }
+
     pub fn scale_changed(&self, dpi: u32, client: (i32, i32), now_ms: u64) -> Result<()> {
         let scale = Scale::from_dpi(dpi);
         self.inner.borrow_mut().client = client;
@@ -1464,6 +1470,16 @@ impl SessionChrome {
                     None => continue,
                 }
             };
+            let paint_rect = match self.host.view(|kit| kit.subtree_hint_rect(group)) {
+                Some(hint) => {
+                    let x = rect.x.min(hint.x);
+                    let y = rect.y.min(hint.y);
+                    let right = rect.right().max(hint.right());
+                    let bottom = rect.bottom().max(hint.bottom());
+                    Rect::new(x, y, right - x, bottom - y)
+                }
+                None => rect,
+            };
             let mut inner = self.inner.borrow_mut();
             let part = &mut inner.parts[slot_index(slot)];
             let Some(visual) = part.visual.as_mut() else {
@@ -1474,7 +1490,7 @@ impl SessionChrome {
                 &self.renderer,
                 &self.host,
                 group,
-                px_rect(scale, rect),
+                px_rect(scale, paint_rect),
                 margin,
             )?;
         }

@@ -16,10 +16,13 @@ pub mod windows_package;
 
 pub mod invitation;
 pub mod lease_move;
+pub mod plan_key;
+pub mod rfc3339;
 mod startup;
 pub mod viewer;
 pub(crate) mod windows_authenticode;
 pub use control_pane::running_control_pane;
+pub use plan_key::{built_in_key, PlanKeyError};
 pub use startup::*;
 
 use serde::{Deserialize, Serialize};

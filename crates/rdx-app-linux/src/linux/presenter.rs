@@ -3,16 +3,176 @@
 //! in the fragment shader, aspect-fit on #0B0C0E. Supports both zero-copy VA-API DMA-BUF
 //! import via `EGL_EXT_image_dma_buf_import` + `GL_OES_EGL_image` and CPU NV12 upload fallback.
 
-use std::ffi::{c_char, CString};
+use std::ffi::{c_char, c_void, CString};
 use std::os::fd::AsRawFd;
 use std::ptr;
 use std::sync::Arc;
 
-use super::gl::{self, DmabufCaps, EglDmabuf, EglImage, Gl, Int, Uint};
+use super::dl::Library;
+use super::gl::{self, DmabufCaps, EglDmabuf, EglImage, Gl, Int, Sizei, Uint};
 use crate::colour::conversion;
 use crate::decode::{DmabufFrame, Nv12, Picture};
 use crate::egl_cache::{DmabufPlaneKey, EglImageTable, SurfaceImageKey, MAX_CACHED_SURFACES};
 use crate::pointer::fit;
+
+const GL_PIXEL_UNPACK_BUFFER: gl::Enum = 0x88EC;
+const GL_STREAM_DRAW: gl::Enum = 0x88E0;
+const GL_MAP_WRITE_BIT: Uint = 0x0002;
+const GL_MAP_INVALIDATE_BUFFER_BIT: Uint = 0x0008;
+
+#[derive(Clone, Copy)]
+struct PboGl {
+    gen_buffers: *const unsafe extern "C" fn(Sizei, *mut Uint),
+    delete_buffers: *const unsafe extern "C" fn(Sizei, *const Uint),
+    bind_buffer: *const unsafe extern "C" fn(gl::Enum, Uint),
+    buffer_data: *const unsafe extern "C" fn(gl::Enum, isize, *const c_void, gl::Enum),
+    map_buffer_range: *const unsafe extern "C" fn(gl::Enum, isize, isize, Uint) -> *mut c_void,
+    unmap_buffer: *const unsafe extern "C" fn(gl::Enum) -> u8,
+}
+
+impl PboGl {
+    fn load() -> Option<Self> {
+        let epoxy = Library::open("libepoxy.so.0").ok()?;
+        Some(Self {
+            gen_buffers: epoxy
+                .address("epoxy_glGenBuffers")
+                .ok()?
+                .cast_const()
+                .cast(),
+            delete_buffers: epoxy
+                .address("epoxy_glDeleteBuffers")
+                .ok()?
+                .cast_const()
+                .cast(),
+            bind_buffer: epoxy
+                .address("epoxy_glBindBuffer")
+                .ok()?
+                .cast_const()
+                .cast(),
+            buffer_data: epoxy
+                .address("epoxy_glBufferData")
+                .ok()?
+                .cast_const()
+                .cast(),
+            map_buffer_range: epoxy
+                .address("epoxy_glMapBufferRange")
+                .ok()?
+                .cast_const()
+                .cast(),
+            unmap_buffer: epoxy
+                .address("epoxy_glUnmapBuffer")
+                .ok()?
+                .cast_const()
+                .cast(),
+        })
+    }
+
+    fn gen_buffers(&self) -> unsafe extern "C" fn(Sizei, *mut Uint) {
+        unsafe { self.gen_buffers.read_volatile() }
+    }
+
+    fn delete_buffers(&self) -> unsafe extern "C" fn(Sizei, *const Uint) {
+        unsafe { self.delete_buffers.read_volatile() }
+    }
+
+    fn bind_buffer(&self) -> unsafe extern "C" fn(gl::Enum, Uint) {
+        unsafe { self.bind_buffer.read_volatile() }
+    }
+
+    fn buffer_data(&self) -> unsafe extern "C" fn(gl::Enum, isize, *const c_void, gl::Enum) {
+        unsafe { self.buffer_data.read_volatile() }
+    }
+
+    fn map_buffer_range(
+        &self,
+    ) -> unsafe extern "C" fn(gl::Enum, isize, isize, Uint) -> *mut c_void {
+        unsafe { self.map_buffer_range.read_volatile() }
+    }
+
+    fn unmap_buffer(&self) -> unsafe extern "C" fn(gl::Enum) -> u8 {
+        unsafe { self.unmap_buffer.read_volatile() }
+    }
+}
+
+struct PboUploader {
+    fns: PboGl,
+    buffers: [[Uint; 2]; 2],
+    capacities: [[usize; 2]; 2],
+    index: usize,
+}
+
+impl PboUploader {
+    unsafe fn new() -> Option<Self> {
+        let fns = PboGl::load()?;
+        let mut raw = [0u32; 4];
+        unsafe { (fns.gen_buffers())(4, raw.as_mut_ptr()) };
+        if raw.contains(&0) {
+            unsafe { (fns.delete_buffers())(4, raw.as_ptr()) };
+            return None;
+        }
+        Some(Self {
+            fns,
+            buffers: [[raw[0], raw[1]], [raw[2], raw[3]]],
+            capacities: [[0; 2]; 2],
+            index: 0,
+        })
+    }
+
+    unsafe fn stage_plane(&mut self, unit: usize, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let Ok(len) = isize::try_from(bytes.len()) else {
+            return false;
+        };
+        let slot = self.index;
+        let buffer = self.buffers[slot][unit];
+        unsafe {
+            (self.fns.bind_buffer())(GL_PIXEL_UNPACK_BUFFER, buffer);
+            if self.capacities[slot][unit] < bytes.len() {
+                (self.fns.buffer_data())(GL_PIXEL_UNPACK_BUFFER, len, ptr::null(), GL_STREAM_DRAW);
+                self.capacities[slot][unit] = bytes.len();
+            }
+            let mapped = (self.fns.map_buffer_range())(
+                GL_PIXEL_UNPACK_BUFFER,
+                0,
+                len,
+                GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT,
+            );
+            if mapped.is_null() {
+                (self.fns.bind_buffer())(GL_PIXEL_UNPACK_BUFFER, 0);
+                return false;
+            }
+            ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
+            if (self.fns.unmap_buffer())(GL_PIXEL_UNPACK_BUFFER) == 0 {
+                (self.fns.bind_buffer())(GL_PIXEL_UNPACK_BUFFER, 0);
+                return false;
+            }
+        }
+        true
+    }
+
+    unsafe fn unbind(&self) {
+        unsafe { (self.fns.bind_buffer())(GL_PIXEL_UNPACK_BUFFER, 0) };
+    }
+
+    fn advance(&mut self) {
+        self.index ^= 1;
+    }
+
+    unsafe fn delete(&self) {
+        let raw = [
+            self.buffers[0][0],
+            self.buffers[0][1],
+            self.buffers[1][0],
+            self.buffers[1][1],
+        ];
+        unsafe {
+            (self.fns.bind_buffer())(GL_PIXEL_UNPACK_BUFFER, 0);
+            (self.fns.delete_buffers())(4, raw.as_ptr());
+        }
+    }
+}
 
 /// The window's colour behind and around the picture: #0B0C0E.
 const BACKGROUND: [f32; 3] = [11.0 / 255.0, 12.0 / 255.0, 14.0 / 255.0];
@@ -79,6 +239,7 @@ pub struct Renderer {
     /// Whether `textures` were last bound from EGLImages (so a subsequent CPU upload uses
     /// `glTexImage2D` to reallocate normal mutable texture storage).
     was_dmabuf: bool,
+    pbo: Option<PboUploader>,
 }
 
 impl Renderer {
@@ -151,6 +312,7 @@ impl Renderer {
             }
             let dmabuf_caps = gl.probe_dmabuf();
             let egl_display = dmabuf_caps.map_or(ptr::null_mut(), |caps| caps.display);
+            let pbo = PboUploader::new();
             Ok(Renderer {
                 gl,
                 program,
@@ -169,6 +331,7 @@ impl Renderer {
                 dmabuf_validated: false,
                 dmabuf_leases: [None, None],
                 was_dmabuf: false,
+                pbo,
             })
         }
     }
@@ -198,7 +361,6 @@ impl Renderer {
             return false;
         }
         self.destroy_egl_images();
-        let gl = &self.gl;
         let (chroma_width, chroma_height) = picture.chroma_size();
         let is_new_storage =
             self.was_dmabuf || self.picture != Some((picture.width, picture.height));
@@ -221,14 +383,24 @@ impl Renderer {
         // SAFETY: GL calls inside the current context; each plane holds its rows tightly,
         // as UNPACK_ALIGNMENT 1 reads them, and lives for the call.
         unsafe {
-            (gl.pixel_store_i())(gl::UNPACK_ALIGNMENT, 1);
+            (self.gl.pixel_store_i())(gl::UNPACK_ALIGNMENT, 1);
+            let mut used_pbo = false;
             for (unit, (bytes, width, height, internal, format)) in planes.into_iter().enumerate() {
-                (gl.active_texture())(gl::TEXTURE0 + unit as u32);
-                (gl.bind_texture())(gl::TEXTURE_2D, self.textures[unit]);
+                (self.gl.active_texture())(gl::TEXTURE0 + unit as u32);
+                (self.gl.bind_texture())(gl::TEXTURE_2D, self.textures[unit]);
                 let (width, height) = (width as i32, height as i32);
-                let data = bytes.as_ptr().cast();
+                let staged = self
+                    .pbo
+                    .as_mut()
+                    .is_some_and(|pbo| pbo.stage_plane(unit, bytes));
+                let data = if staged {
+                    used_pbo = true;
+                    ptr::null()
+                } else {
+                    bytes.as_ptr().cast()
+                };
                 if is_new_storage {
-                    (gl.tex_image_2d())(
+                    (self.gl.tex_image_2d())(
                         gl::TEXTURE_2D,
                         0,
                         internal,
@@ -240,7 +412,7 @@ impl Renderer {
                         data,
                     );
                 } else {
-                    (gl.tex_sub_image_2d())(
+                    (self.gl.tex_sub_image_2d())(
                         gl::TEXTURE_2D,
                         0,
                         0,
@@ -251,6 +423,16 @@ impl Renderer {
                         gl::UNSIGNED_BYTE,
                         data,
                     );
+                }
+                if staged {
+                    if let Some(pbo) = self.pbo.as_ref() {
+                        pbo.unbind();
+                    }
+                }
+            }
+            if used_pbo {
+                if let Some(pbo) = self.pbo.as_mut() {
+                    pbo.advance();
                 }
             }
             self.set_shader_uniforms(
@@ -533,6 +715,9 @@ impl Renderer {
     pub fn delete(&mut self) {
         self.destroy_egl_images();
         self.dmabuf_leases = [None, None];
+        if let Some(pbo) = self.pbo.take() {
+            unsafe { pbo.delete() };
+        }
         let gl = &self.gl;
         // SAFETY: GL calls inside the current context, on objects this renderer made.
         unsafe {

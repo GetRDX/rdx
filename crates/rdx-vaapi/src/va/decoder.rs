@@ -250,7 +250,18 @@ impl Decoder {
 
     /// Decodes one access unit (H.264/HEVC Annex-B or AV1 OBU temporal unit) to CPU NV12.
     pub fn decode(&mut self, access_unit: &[u8]) -> Result<Option<Nv12Picture>, Error> {
-        match self.decode_inner(access_unit, false)? {
+        self.decode_with_buffer(access_unit, Vec::with_capacity)
+    }
+
+    pub fn decode_with_buffer<F>(
+        &mut self,
+        access_unit: &[u8],
+        mut alloc_nv12: F,
+    ) -> Result<Option<Nv12Picture>, Error>
+    where
+        F: FnMut(usize) -> Vec<u8>,
+    {
+        match self.decode_inner(access_unit, false, &mut alloc_nv12)? {
             Some(DecodedPicture::Cpu(pic)) => Ok(Some(pic)),
             Some(DecodedPicture::Dmabuf(_)) => unreachable!("CPU decode requested"),
             None => Ok(None),
@@ -260,7 +271,18 @@ impl Decoder {
     /// Decodes one access unit and exports a zero-copy DMA-BUF surface when possible, falling
     /// back automatically to CPU NV12 readback.
     pub fn decode_dmabuf(&mut self, access_unit: &[u8]) -> Result<Option<DecodedPicture>, Error> {
-        self.decode_inner(access_unit, true)
+        self.decode_dmabuf_with_buffer(access_unit, Vec::with_capacity)
+    }
+
+    pub fn decode_dmabuf_with_buffer<F>(
+        &mut self,
+        access_unit: &[u8],
+        mut alloc_nv12: F,
+    ) -> Result<Option<DecodedPicture>, Error>
+    where
+        F: FnMut(usize) -> Vec<u8>,
+    {
+        self.decode_inner(access_unit, true, &mut alloc_nv12)
     }
 
     /// Forgets the stream: nothing decodes until the next key frame.
@@ -268,17 +290,24 @@ impl Decoder {
         self.h264_state.reset();
         self.hevc_state.reset();
         self.av1_state.reset();
+        if let Some(session) = self.session.as_mut() {
+            session.prime_cache.clear();
+        }
     }
 
-    fn decode_inner(
+    fn decode_inner<F>(
         &mut self,
         access_unit: &[u8],
         prefer_dmabuf: bool,
-    ) -> Result<Option<DecodedPicture>, Error> {
+        alloc_nv12: &mut F,
+    ) -> Result<Option<DecodedPicture>, Error>
+    where
+        F: FnMut(usize) -> Vec<u8>,
+    {
         match self.active_codec {
-            Codec::H264 => self.decode_h264(access_unit, prefer_dmabuf),
-            Codec::Hevc => self.decode_hevc(access_unit, prefer_dmabuf),
-            Codec::Av1 => self.decode_av1(access_unit, prefer_dmabuf),
+            Codec::H264 => self.decode_h264(access_unit, prefer_dmabuf, alloc_nv12),
+            Codec::Hevc => self.decode_hevc(access_unit, prefer_dmabuf, alloc_nv12),
+            Codec::Av1 => self.decode_av1(access_unit, prefer_dmabuf, alloc_nv12),
         }
     }
 
@@ -300,11 +329,15 @@ impl Decoder {
         }
     }
 
-    fn decode_h264(
+    fn decode_h264<F>(
         &mut self,
         access_unit: &[u8],
         prefer_dmabuf: bool,
-    ) -> Result<Option<DecodedPicture>, Error> {
+        alloc_nv12: &mut F,
+    ) -> Result<Option<DecodedPicture>, Error>
+    where
+        F: FnMut(usize) -> Vec<u8>,
+    {
         let (extra_slots, pinned) = self.live_slot_budget();
         let plan = match self
             .h264_state
@@ -350,7 +383,15 @@ impl Decoder {
                 }
             }
             session
-                .read_cpu(plan.slot, dw, dh, crop_left, crop_top, plan.sps.colour)
+                .read_cpu(
+                    plan.slot,
+                    dw,
+                    dh,
+                    crop_left,
+                    crop_top,
+                    plan.sps.colour,
+                    alloc_nv12,
+                )
                 .map(DecodedPicture::Cpu)
         })();
         match res {
@@ -366,11 +407,15 @@ impl Decoder {
         }
     }
 
-    fn decode_hevc(
+    fn decode_hevc<F>(
         &mut self,
         access_unit: &[u8],
         prefer_dmabuf: bool,
-    ) -> Result<Option<DecodedPicture>, Error> {
+        alloc_nv12: &mut F,
+    ) -> Result<Option<DecodedPicture>, Error>
+    where
+        F: FnMut(usize) -> Vec<u8>,
+    {
         let (extra_slots, pinned) = self.live_slot_budget();
         let plan = match self
             .hevc_state
@@ -406,7 +451,15 @@ impl Decoder {
                 }
             }
             session
-                .read_cpu(plan.slot, dw, dh, crop_left, crop_top, plan.sps.colour)
+                .read_cpu(
+                    plan.slot,
+                    dw,
+                    dh,
+                    crop_left,
+                    crop_top,
+                    plan.sps.colour,
+                    alloc_nv12,
+                )
                 .map(DecodedPicture::Cpu)
         })();
         match res {
@@ -422,11 +475,15 @@ impl Decoder {
         }
     }
 
-    fn decode_av1(
+    fn decode_av1<F>(
         &mut self,
         access_unit: &[u8],
         prefer_dmabuf: bool,
-    ) -> Result<Option<DecodedPicture>, Error> {
+        alloc_nv12: &mut F,
+    ) -> Result<Option<DecodedPicture>, Error>
+    where
+        F: FnMut(usize) -> Vec<u8>,
+    {
         let items = match split_temporal_unit(access_unit) {
             Ok(items) => items,
             Err(error) => {
@@ -491,7 +548,7 @@ impl Decoder {
                             }
                         }
                         session
-                            .read_cpu(plan.slot, dw, dh, 0, 0, plan.seq.colour)
+                            .read_cpu(plan.slot, dw, dh, 0, 0, plan.seq.colour, alloc_nv12)
                             .map(|pic| Some(DecodedPicture::Cpu(pic)))
                     })();
                     match res {
@@ -546,6 +603,63 @@ impl Decoder {
     }
 }
 
+struct CachedPrimeExport {
+    coded_width: u32,
+    coded_height: u32,
+    objects: Vec<OwnedFd>,
+    luma: DmabufPlane,
+    chroma: DmabufPlane,
+}
+
+struct PrimeSurfaceCache {
+    session_id: u64,
+    slots: Vec<Option<CachedPrimeExport>>,
+}
+
+impl PrimeSurfaceCache {
+    fn new(session_id: u64, slot_count: usize) -> Self {
+        let mut slots = Vec::with_capacity(slot_count);
+        slots.resize_with(slot_count, || None);
+        Self { session_id, slots }
+    }
+
+    fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
+    }
+
+    fn reset_session(&mut self, session_id: u64, slot_count: usize) {
+        self.clear();
+        self.session_id = session_id;
+        self.slots.clear();
+        self.slots.resize_with(slot_count, || None);
+    }
+
+    fn get_or_export<F>(
+        &mut self,
+        session_id: u64,
+        slot: usize,
+        export: F,
+    ) -> Option<&CachedPrimeExport>
+    where
+        F: FnOnce() -> Option<CachedPrimeExport>,
+    {
+        if self.session_id != session_id {
+            self.clear();
+            return None;
+        }
+        if slot >= self.slots.len() {
+            return None;
+        }
+        if self.slots[slot].is_none() {
+            let entry = export()?;
+            self.slots[slot] = Some(entry);
+        }
+        self.slots[slot].as_ref()
+    }
+}
+
 /// A VA-API decode session (config, context, surface pool) for one codec + resolution.
 struct Session {
     session_id: u64,
@@ -560,6 +674,7 @@ struct Session {
     pinned: Arc<AtomicU64>,
     image: Option<Image>,
     dmabuf_unavailable: bool,
+    prime_cache: PrimeSurfaceCache,
 }
 
 impl Session {
@@ -587,6 +702,7 @@ impl Session {
             pinned: Arc::new(AtomicU64::new(0)),
             image: None,
             dmabuf_unavailable,
+            prime_cache: PrimeSurfaceCache::new(session_id, 0),
         };
         let mut attribute = VAConfigAttrib {
             type_: VA_CONFIG_ATTRIB_RT_FORMAT,
@@ -622,6 +738,9 @@ impl Session {
             )
         };
         va.check(status, "vaCreateSurfaces")?;
+        session
+            .prime_cache
+            .reset_session(session_id, surfaces.len());
         session.surfaces = surfaces;
 
         let mut context = VA_INVALID_ID;
@@ -1066,79 +1185,120 @@ impl Session {
         crop_top: u32,
         colour: Colour,
     ) -> Option<DmabufPicture> {
-        if self.dmabuf_unavailable {
+        if self.dmabuf_unavailable || slot >= self.surfaces.len() {
             return None;
         }
         let export_fn = self.va.lib.export_surface_handle?;
+        let dpy = self.va.dpy;
         let surface = self.surfaces[slot];
-        let mut desc: VADRMPRIMESurfaceDescriptor = zeroed();
-        // SAFETY: `surface` is a synced surface owned by this session.
-        let status = unsafe {
-            export_fn(
-                self.va.dpy,
-                surface,
-                VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-                VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS,
-                (&mut desc as *mut VADRMPRIMESurfaceDescriptor).cast(),
-            )
-        };
-        if status != VA_STATUS_SUCCESS {
-            self.dmabuf_unavailable = true;
-            return None;
-        }
-        let count_valid = (1..=desc.objects.len() as u32).contains(&desc.num_objects);
-        let num_objects = (desc.num_objects as usize).min(desc.objects.len());
-        let mut objects = Vec::with_capacity(num_objects);
-        let mut raw_fds = [0i32; 4];
-        let mut raw_len = 0usize;
-        let mut modifiers = [0u64; 4];
-        let mut had_bad_fd = false;
-        for (i, obj) in desc.objects[..num_objects].iter().enumerate() {
-            if obj.fd < 0 || raw_fds[..raw_len].contains(&obj.fd) {
-                had_bad_fd = true;
-                continue;
+        let mut mark_unavailable = false;
+        let cached = self.prime_cache.get_or_export(self.session_id, slot, || {
+            let mut desc: VADRMPRIMESurfaceDescriptor = zeroed();
+            let status = unsafe {
+                export_fn(
+                    dpy,
+                    surface,
+                    VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                    VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS,
+                    (&mut desc as *mut VADRMPRIMESurfaceDescriptor).cast(),
+                )
+            };
+            if status != VA_STATUS_SUCCESS {
+                mark_unavailable = true;
+                return None;
             }
-            raw_fds[raw_len] = obj.fd;
-            raw_len += 1;
-            // SAFETY: `vaExportSurfaceHandle` transferred ownership of a fresh unique PRIME fd.
-            objects.push(unsafe { OwnedFd::from_raw_fd(obj.fd) });
-            modifiers[i] = obj.drm_format_modifier;
-        }
-        if !count_valid || had_bad_fd {
+            let count_valid = (1..=desc.objects.len() as u32).contains(&desc.num_objects);
+            let num_objects = (desc.num_objects as usize).min(desc.objects.len());
+            let mut objects = Vec::with_capacity(num_objects);
+            let mut raw_fds = [0i32; 4];
+            let mut raw_len = 0usize;
+            let mut modifiers = [0u64; 4];
+            let mut had_bad_fd = false;
+            for (i, obj) in desc.objects[..num_objects].iter().enumerate() {
+                if obj.fd < 0 || raw_fds[..raw_len].contains(&obj.fd) {
+                    had_bad_fd = true;
+                    continue;
+                }
+                raw_fds[raw_len] = obj.fd;
+                raw_len += 1;
+                objects.push(unsafe { OwnedFd::from_raw_fd(obj.fd) });
+                modifiers[i] = obj.drm_format_modifier;
+            }
+            if !count_valid || had_bad_fd {
+                mark_unavailable = true;
+                return None;
+            }
+            let valid_header = desc.fourcc == VA_FOURCC_NV12
+                && desc.width > 0
+                && desc.height > 0
+                && desc.num_layers == 2
+                && !objects.is_empty();
+            if !valid_header {
+                mark_unavailable = true;
+                return None;
+            }
+            let y_layer = &desc.layers[0];
+            let uv_layer = &desc.layers[1];
+            let y_obj = y_layer.object_index[0] as usize;
+            let uv_obj = uv_layer.object_index[0] as usize;
+            let valid_layers = y_layer.drm_format == DRM_FORMAT_R8
+                && uv_layer.drm_format == DRM_FORMAT_GR88
+                && y_layer.num_planes == 1
+                && uv_layer.num_planes == 1
+                && y_obj < objects.len()
+                && uv_obj < objects.len()
+                && y_layer.pitch[0] > 0
+                && uv_layer.pitch[0] > 0;
+            if !valid_layers {
+                mark_unavailable = true;
+                return None;
+            }
+            Some(CachedPrimeExport {
+                coded_width: desc.width,
+                coded_height: desc.height,
+                objects,
+                luma: DmabufPlane {
+                    object_index: y_obj,
+                    drm_format: y_layer.drm_format,
+                    offset: y_layer.offset[0],
+                    pitch: y_layer.pitch[0],
+                    modifier: modifiers[y_obj],
+                },
+                chroma: DmabufPlane {
+                    object_index: uv_obj,
+                    drm_format: uv_layer.drm_format,
+                    offset: uv_layer.offset[0],
+                    pitch: uv_layer.pitch[0],
+                    modifier: modifiers[uv_obj],
+                },
+            })
+        });
+        if mark_unavailable {
             self.dmabuf_unavailable = true;
             return None;
         }
-        let valid_header = desc.fourcc == VA_FOURCC_NV12
-            && desc.width > 0
-            && desc.height > 0
-            && desc.num_layers == 2
-            && !objects.is_empty()
-            && crop_left
-                .checked_add(display_width)
-                .is_some_and(|right| right <= desc.width)
+        let cached = cached?;
+        let crop_fits = crop_left
+            .checked_add(display_width)
+            .is_some_and(|right| right <= cached.coded_width)
             && crop_top
                 .checked_add(display_height)
-                .is_some_and(|bottom| bottom <= desc.height);
-        if !valid_header {
+                .is_some_and(|bottom| bottom <= cached.coded_height);
+        if !crop_fits {
             self.dmabuf_unavailable = true;
             return None;
         }
-        let y_layer = &desc.layers[0];
-        let uv_layer = &desc.layers[1];
-        let y_obj = y_layer.object_index[0] as usize;
-        let uv_obj = uv_layer.object_index[0] as usize;
-        let valid_layers = y_layer.drm_format == DRM_FORMAT_R8
-            && uv_layer.drm_format == DRM_FORMAT_GR88
-            && y_layer.num_planes == 1
-            && uv_layer.num_planes == 1
-            && y_obj < objects.len()
-            && uv_obj < objects.len()
-            && y_layer.pitch[0] > 0
-            && uv_layer.pitch[0] > 0;
-        if !valid_layers {
-            self.dmabuf_unavailable = true;
-            return None;
+        let mut objects = Vec::with_capacity(cached.objects.len());
+        for fd in &cached.objects {
+            let Ok(dup) = fd.try_clone() else {
+                return None;
+            };
+            objects.push(dup);
         }
+        let coded_width = cached.coded_width;
+        let coded_height = cached.coded_height;
+        let luma = cached.luma;
+        let chroma = cached.chroma;
         if slot < 64 {
             self.pinned.fetch_or(1u64 << slot, Ordering::AcqRel);
         }
@@ -1151,31 +1311,20 @@ impl Session {
             surface_slot: slot,
             width: display_width,
             height: display_height,
-            coded_width: desc.width,
-            coded_height: desc.height,
+            coded_width,
+            coded_height,
             crop_left,
             crop_top,
             objects,
-            luma: DmabufPlane {
-                object_index: y_obj,
-                drm_format: y_layer.drm_format,
-                offset: y_layer.offset[0],
-                pitch: y_layer.pitch[0],
-                modifier: modifiers[y_obj],
-            },
-            chroma: DmabufPlane {
-                object_index: uv_obj,
-                drm_format: uv_layer.drm_format,
-                offset: uv_layer.offset[0],
-                pitch: uv_layer.pitch[0],
-                modifier: modifiers[uv_obj],
-            },
+            luma,
+            chroma,
             colour,
             lease,
         })
     }
 
-    fn read_cpu(
+    #[allow(clippy::too_many_arguments)]
+    fn read_cpu<F>(
         &mut self,
         slot: usize,
         display_width: u32,
@@ -1183,7 +1332,11 @@ impl Session {
         crop_left: u32,
         crop_top: u32,
         colour: Colour,
-    ) -> Result<Nv12Picture, Error> {
+        alloc_nv12: &mut F,
+    ) -> Result<Nv12Picture, Error>
+    where
+        F: FnMut(usize) -> Vec<u8>,
+    {
         let surface = self.surfaces[slot];
         let (width, height) = (self.coded_width, self.coded_height);
         let derived = Image::derive(self.va, surface);
@@ -1216,7 +1369,8 @@ impl Session {
             width: display_width as usize,
             height: display_height as usize,
         };
-        let data = image.with_bytes(|bytes| copy_cropped(&image.image, bytes, &crop))??;
+        let data = image
+            .with_bytes(|bytes| copy_cropped_with(&image.image, bytes, &crop, alloc_nv12))??;
         Ok(Nv12Picture {
             width: display_width,
             height: display_height,
@@ -1228,6 +1382,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.prime_cache.clear();
         self.image = None;
         // SAFETY: ids this session made, each given back once; invalid ones were never made.
         unsafe {
@@ -1277,7 +1432,20 @@ fn picture_fields(pps: &Pps, is_reference: bool) -> u32 {
         | (u32::from(is_reference) << 10)
 }
 
+#[cfg(test)]
 fn copy_cropped(layout: &VAImage, bytes: &[u8], crop: &Crop) -> Result<Vec<u8>, Error> {
+    copy_cropped_with(layout, bytes, crop, &mut Vec::with_capacity)
+}
+
+fn copy_cropped_with<F>(
+    layout: &VAImage,
+    bytes: &[u8],
+    crop: &Crop,
+    alloc_nv12: &mut F,
+) -> Result<Vec<u8>, Error>
+where
+    F: FnMut(usize) -> Vec<u8>,
+{
     let (y_offset, uv_offset) = (layout.offsets[0] as usize, layout.offsets[1] as usize);
     let (y_pitch, uv_pitch) = (layout.pitches[0] as usize, layout.pitches[1] as usize);
     let too_small = || Error::Driver("an NV12 image is smaller than its picture");
@@ -1305,7 +1473,11 @@ fn copy_cropped(layout: &VAImage, bytes: &[u8], crop: &Crop) -> Result<Vec<u8>, 
         .and_then(|n| n.checked_mul(3))
         .map(|n| n / 2)
         .ok_or_else(too_small)?;
-    let mut data = Vec::with_capacity(capacity);
+    let mut data = alloc_nv12(capacity);
+    data.clear();
+    if data.capacity() < capacity {
+        data.reserve(capacity);
+    }
     for row in crop.top..bottom {
         let start = y_offset + row * y_pitch + crop.left;
         data.extend_from_slice(&bytes[start..start + crop.width]);
@@ -1779,5 +1951,130 @@ mod tests {
         assert_eq!(iq.scaling_list_8x8[3][63], 91);
         assert_eq!(iq.scaling_list_32x32[0], iq.scaling_list_8x8[0]);
         assert_eq!(iq.scaling_list_32x32[1], iq.scaling_list_8x8[3]);
+    }
+
+    fn pipe_pair() -> (OwnedFd, OwnedFd) {
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    fn pipe_closed(read_end: &OwnedFd) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut pfd = libc::pollfd {
+            fd: read_end.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready <= 0 {
+            return false;
+        }
+        let mut byte = 0u8;
+        let n = unsafe { libc::read(read_end.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) };
+        n == 0
+    }
+
+    fn synthetic_prime(write_end: OwnedFd) -> CachedPrimeExport {
+        CachedPrimeExport {
+            coded_width: 64,
+            coded_height: 64,
+            objects: vec![write_end],
+            luma: DmabufPlane {
+                object_index: 0,
+                drm_format: DRM_FORMAT_R8,
+                offset: 0,
+                pitch: 64,
+                modifier: 0,
+            },
+            chroma: DmabufPlane {
+                object_index: 0,
+                drm_format: DRM_FORMAT_GR88,
+                offset: 4096,
+                pitch: 64,
+                modifier: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn prime_surface_cache_reuses_slot_and_closes_fds_on_invalidation() {
+        let mut cache = PrimeSurfaceCache::new(10, 4);
+        let (read_a, write_a) = pipe_pair();
+        let mut exports = 0usize;
+
+        let first = cache
+            .get_or_export(10, 1, || {
+                exports += 1;
+                Some(synthetic_prime(write_a))
+            })
+            .expect("first export");
+        assert_eq!(first.coded_width, 64);
+        assert_eq!(exports, 1);
+        assert!(!pipe_closed(&read_a));
+
+        let dup = first.objects[0].try_clone().expect("dup cached fd");
+        drop(dup);
+        assert!(!pipe_closed(&read_a));
+
+        let second = cache
+            .get_or_export(10, 1, || {
+                exports += 1;
+                None
+            })
+            .expect("cached hit");
+        assert_eq!(second.coded_height, 64);
+        assert_eq!(exports, 1);
+
+        assert!(cache.get_or_export(10, 99, || None).is_none());
+
+        assert!(cache.get_or_export(11, 1, || None).is_none());
+        assert!(pipe_closed(&read_a));
+
+        let (read_b, write_b) = pipe_pair();
+        cache.reset_session(11, 2);
+        assert!(cache
+            .get_or_export(11, 0, || Some(synthetic_prime(write_b)))
+            .is_some());
+        assert!(!pipe_closed(&read_b));
+
+        cache.reset_session(12, 2);
+        assert!(pipe_closed(&read_b));
+    }
+
+    #[test]
+    fn copy_cropped_with_reuses_pooled_buffer() {
+        let mut layout: VAImage = zeroed();
+        layout.width = 4;
+        layout.height = 4;
+        layout.pitches = [4, 4, 0];
+        layout.offsets = [0, 16, 0];
+        let src: Vec<u8> = (0u8..24).collect();
+        let crop = Crop {
+            left: 0,
+            top: 0,
+            width: 4,
+            height: 4,
+        };
+        let reusable = Vec::with_capacity(64);
+        let expected_ptr = reusable.as_ptr();
+        let mut taken = Some(reusable);
+        let out = copy_cropped_with(&layout, &src, &crop, &mut |_| taken.take().unwrap()).unwrap();
+        assert_eq!(out.as_ptr(), expected_ptr);
+        assert_eq!(out, src);
+
+        let mut called = false;
+        let bad_crop = Crop {
+            left: 0,
+            top: 0,
+            width: 8,
+            height: 4,
+        };
+        assert!(copy_cropped_with(&layout, &src, &bad_crop, &mut |n| {
+            called = true;
+            Vec::with_capacity(n)
+        })
+        .is_err());
+        assert!(!called);
     }
 }

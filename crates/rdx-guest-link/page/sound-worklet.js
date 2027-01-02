@@ -296,6 +296,19 @@ if (typeof AudioWorkletProcessor !== "undefined" && typeof registerProcessor ===
         if (!data) return;
         if (data.type === "pcm") {
           this.buffer.push(data.left, data.right, Boolean(data.pause));
+          if (
+            typeof this.port.postMessage === "function" &&
+            data.left instanceof Float32Array &&
+            data.right instanceof Float32Array &&
+            data.left.buffer !== data.right.buffer &&
+            data.left.buffer.byteLength > 0 &&
+            data.right.buffer.byteLength > 0
+          ) {
+            this.port.postMessage(
+              { type: "recycle", left: data.left, right: data.right },
+              [data.left.buffer, data.right.buffer],
+            );
+          }
         } else if (data.type === "reset") {
           this.buffer.reset();
         } else if (data.type === "mute") {

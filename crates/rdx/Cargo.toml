@@ -35,6 +35,7 @@ rdx-control = { path = "../rdx-control" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rdx-guest-link = { path = "../rdx-guest-link", features = ["x11", "billing"] }
+rdx-ops = { path = "../rdx-ops", features = ["guest-x11"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rdx-guest-link = { path = "../rdx-guest-link", features = ["billing"] }

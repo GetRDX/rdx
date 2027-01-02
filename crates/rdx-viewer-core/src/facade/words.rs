@@ -11,10 +11,9 @@ use super::{
     AgentPill, AudioFailure, AudioState, CardAction, ClipboardDirection, ClipboardNotice,
     ClipboardStatus, DeviceGroup, GuestP2pStatus, GuestPath, GuestRoute, GuestStats, MicUiState,
     PathClass, PathWord, QualityChange, QualityCondition, QualityMode, QualityReason,
-    QualitySettings, SessionStats, SoundPoint,
+    QualitySettings, SessionStats, SoundPoint, VideoCodec,
 };
 use rdx_devices::rows::Group;
-use rdx_direct_media::VideoCodec;
 use rdx_words::{agent, app, app_shell, audio, guest, mic, quality};
 
 pub use rdx_words::app::{KeyboardKind, ModifierKey};

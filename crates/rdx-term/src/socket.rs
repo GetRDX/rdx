@@ -38,8 +38,15 @@ struct SocketFile {
     generation: String,
 }
 
-/// The default server's identity, or `None` when no default server is running.
-pub fn resolve_default_server(tmux: &Tmux) -> Result<Option<ServerIdentity>, HelperError> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedServer {
+    pub identity: ServerIdentity,
+    pub pid: Option<String>,
+}
+
+const SERVER_HEADER_PREFIX: &str = "RDX_TERM_SERVER\t";
+
+pub fn resolve_default_server(tmux: &Tmux) -> Result<Option<ResolvedServer>, HelperError> {
     let output = tmux.on_default_server(&["display-message", "-p", "#{socket_path}"])?;
     if !output.success {
         let diagnostic = String::from_utf8_lossy(&output.stderr).to_lowercase();
@@ -58,25 +65,107 @@ pub fn resolve_default_server(tmux: &Tmux) -> Result<Option<ServerIdentity>, Hel
     inspect_server(tmux, &path).map(Some)
 }
 
-/// Whether two identities name the same live server.
 pub fn same_server(left: Option<&ServerIdentity>, right: Option<&ServerIdentity>) -> bool {
     left == right
 }
 
-fn inspect_server(tmux: &Tmux, path: &str) -> Result<ServerIdentity, HelperError> {
+pub fn socket_matches(identity: &ServerIdentity) -> bool {
+    inspect_socket(&identity.path).is_ok_and(|socket| {
+        socket.path == identity.path
+            && socket.device == identity.device
+            && socket.inode == identity.inode
+            && socket.generation == identity.generation
+    })
+}
+
+pub fn server_header_format() -> String {
+    format!(
+        "{SERVER_HEADER_PREFIX}#{{socket_path}}\t#{{pid}}\t#{{{LIFETIME_OPTION}}}\t#{{{NONCE_OPTION}}}"
+    )
+}
+
+pub fn verify_server_header(
+    line: &[u8],
+    expected: &ServerIdentity,
+    expected_pid: Option<&str>,
+) -> bool {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return false;
+    };
+    let Some(rest) = text.strip_prefix(SERVER_HEADER_PREFIX) else {
+        return false;
+    };
+    let mut parts = rest.split('\t');
+    let (Some(path), Some(pid), Some(lifetime), Some(nonce), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let path_matches =
+        path == expected.path || canonical(path).is_ok_and(|resolved| resolved == expected.path);
+    if !path_matches || lifetime != expected.lifetime || nonce != expected.nonce {
+        return false;
+    }
+    if !is_pid(pid) {
+        return false;
+    }
+    expected_pid.is_none_or(|known| known == pid)
+}
+
+pub fn verify_known_server(
+    tmux: &Tmux,
+    identity: &ServerIdentity,
+    expected_pid: Option<&str>,
+) -> Result<bool, HelperError> {
+    if !socket_matches(identity) {
+        return Ok(false);
+    }
+    let header = server_header_format();
+    let output = tmux.on_socket(&identity.path, &["display-message", "-p", &header], true)?;
+    if !output.success {
+        return Ok(false);
+    }
+    let mut lines = output
+        .stdout
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return Ok(false);
+    };
+    if lines.next().is_some() {
+        return Ok(false);
+    }
+    if !verify_server_header(first, identity, expected_pid) {
+        return Ok(false);
+    }
+    Ok(socket_matches(identity))
+}
+
+fn is_pid(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn inspect_server(tmux: &Tmux, path: &str) -> Result<ResolvedServer, HelperError> {
     for _ in 0..IDENTITY_ATTEMPTS {
         let socket = inspect_socket(path)?;
-        let (lifetime, nonce) = install_server_values(tmux, &socket.path)?;
+        let (lifetime, nonce, pid) = install_server_values(tmux, &socket.path)?;
         if inspect_socket(path)? != socket {
             continue;
         }
-        return Ok(ServerIdentity {
-            path: socket.path,
-            device: socket.device,
-            inode: socket.inode,
-            generation: socket.generation,
-            lifetime,
-            nonce,
+        return Ok(ResolvedServer {
+            identity: ServerIdentity {
+                path: socket.path,
+                device: socket.device,
+                inode: socket.inode,
+                generation: socket.generation,
+                lifetime,
+                nonce,
+            },
+            pid,
         });
     }
     Err(HelperError::new(
@@ -85,9 +174,10 @@ fn inspect_server(tmux: &Tmux, path: &str) -> Result<ServerIdentity, HelperError
     ))
 }
 
-/// Stores a fresh lifetime and nonce in the server unless it already holds them, and reads
-/// back the values it holds.
-fn install_server_values(tmux: &Tmux, socket: &str) -> Result<(String, String), HelperError> {
+fn install_server_values(
+    tmux: &Tmux,
+    socket: &str,
+) -> Result<(String, String, Option<String>), HelperError> {
     let lifetime_candidate = random_identifier()?;
     let nonce_candidate = random_identifier()?;
     let output = tmux.on_socket(
@@ -112,15 +202,18 @@ fn install_server_values(tmux: &Tmux, socket: &str) -> Result<(String, String), 
             "show-options",
             "-gv",
             NONCE_OPTION,
+            ";",
+            "display-message",
+            "-p",
+            "#{pid}",
         ],
         false,
     )?;
     let text = String::from_utf8_lossy(&output.stdout);
     let mut values = text.trim().split('\n');
-    let (lifetime, nonce) = (
-        values.next().unwrap_or_default(),
-        values.next().unwrap_or_default(),
-    );
+    let lifetime = values.next().unwrap_or_default();
+    let nonce = values.next().unwrap_or_default();
+    let pid = values.next();
     if values.next().is_some() || !is_identifier(lifetime) {
         return Err(HelperError::fatal(
             "server_lifetime_invalid",
@@ -133,7 +226,17 @@ fn install_server_values(tmux: &Tmux, socket: &str) -> Result<(String, String), 
             "The default tmux server nonce is invalid",
         ));
     }
-    Ok((lifetime.to_owned(), nonce.to_owned()))
+    let pid = match pid {
+        Some(value) if is_pid(value) => Some(value.to_owned()),
+        Some(_) => {
+            return Err(HelperError::fatal(
+                "server_lifetime_invalid",
+                "The default tmux server lifetime discriminator is invalid",
+            ))
+        }
+        None => None,
+    };
+    Ok((lifetime.to_owned(), nonce.to_owned(), pid))
 }
 
 /// 256 random bits in unpadded base64url.
@@ -260,4 +363,64 @@ fn generation(metadata: &Metadata) -> Result<String, HelperError> {
         .or_else(change)
         .map(|nanos| nanos.to_string())
         .ok_or_else(|| unsafe_socket("The tmux socket creation generation is invalid"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+
+    use super::*;
+
+    #[test]
+    fn verify_server_header_accepts_symlinked_parent_alias_and_rejects_other_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "rdx-term-sock-test-{}-{}",
+            std::process::id(),
+            random_identifier().unwrap()
+        ));
+        let real_dir = base.join("real");
+        let alias_dir = base.join("alias");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &alias_dir).unwrap();
+        let real_socket = real_dir.join("default");
+        let _listener = UnixListener::bind(&real_socket).unwrap();
+        let canonical_socket = fs::canonicalize(&real_socket).unwrap();
+        let alias_socket = alias_dir.join("default");
+
+        let identity = ServerIdentity {
+            path: canonical_socket.to_str().unwrap().to_owned(),
+            device: 1,
+            inode: 2,
+            generation: "3".to_owned(),
+            lifetime: "A".repeat(43),
+            nonce: "B".repeat(43),
+        };
+
+        let alias_line = format!(
+            "{SERVER_HEADER_PREFIX}{}\t4242\t{}\t{}",
+            alias_socket.display(),
+            identity.lifetime,
+            identity.nonce
+        );
+        assert!(verify_server_header(
+            alias_line.as_bytes(),
+            &identity,
+            Some("4242")
+        ));
+
+        let wrong_line = format!(
+            "{SERVER_HEADER_PREFIX}{}/other\t4242\t{}\t{}",
+            real_dir.display(),
+            identity.lifetime,
+            identity.nonce
+        );
+        assert!(!verify_server_header(
+            wrong_line.as_bytes(),
+            &identity,
+            Some("4242")
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

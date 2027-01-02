@@ -169,6 +169,11 @@ static void rdx_de_sync(RDXDirectEncoder *e, dispatch_block_t block) {
     else dispatch_sync(e->_queue, block);
 }
 
+static void rdx_de_async(RDXDirectEncoder *e, dispatch_block_t block) {
+    if (dispatch_get_specific(kRdxEncoderQueueKey) == (__bridge void *)e) block();
+    else dispatch_async(e->_queue, block);
+}
+
 static BOOL rdx_de_config_valid(const rdx_direct_encoder_config *config) {
     return config->bitrate_bps >= RDX_DE_MIN_BITRATE && config->bitrate_bps <= RDX_DE_MAX_BITRATE &&
         config->expected_fps >= 1 && config->expected_fps <= RDX_DE_MAX_FPS && config->max_qp <= RDX_DE_MAX_QP &&
@@ -1081,7 +1086,8 @@ uint32_t rdx_direct_encoder_set_rate(rdx_direct_encoder *encoder, uint32_t bitra
     RDXDirectEncoder *e = rdx_de_object(encoder);
     rdx_direct_encoder_config rate = {bitrate_bps, expected_fps, max_qp, 0, RDX_DIRECT_ENCODER_CODEC_H264};
     if (!rdx_de_config_valid(&rate)) return RDX_DIRECT_ENCODER_INVALID;
-    rdx_de_sync(e, ^{
+    rdx_de_async(e, ^{
+        if (e->_destroyed) return;
         e->_wanted.bitrate_bps = bitrate_bps;
         e->_wanted.expected_fps = expected_fps;
         e->_wanted.max_qp = max_qp;
@@ -1093,7 +1099,7 @@ uint32_t rdx_direct_encoder_set_max_fps(rdx_direct_encoder *encoder, uint32_t ma
     if (!encoder || max_fps > RDX_DE_MAX_FPS) return RDX_DIRECT_ENCODER_INVALID;
     RDXDirectEncoder *e = rdx_de_object(encoder);
     int64_t interval_us = max_fps ? 1000000 / max_fps : 0;
-    rdx_de_sync(e, ^{
+    rdx_de_async(e, ^{
         if (e->_destroyed || interval_us == e->_capIntervalUs) return;
         e->_capIntervalUs = interval_us;
         e->_capNextUs = 0;

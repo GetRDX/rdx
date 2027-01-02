@@ -10,7 +10,10 @@ mod interfaces;
 #[cfg(any(target_os = "linux", test))]
 mod linux_net;
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(all(
+    feature = "media",
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
 mod clipboard;
 
 #[cfg(target_os = "macos")]
@@ -28,12 +31,12 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as desktop;
 
-/// The core's services for this computer, logging to `log`.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg_attr(feature = "bindings", uniffi::export)]
 pub fn platform(log: Arc<dyn LogSink>) -> Result<Arc<dyn PlatformServices>, PlatformError> {
     Ok(Arc::new(Services {
         log,
+        #[cfg(feature = "media")]
         clipboard: Arc::new(clipboard::Clipboard::default()),
         path: desktop::PathWatch::new(),
     }))
@@ -67,10 +70,8 @@ impl std::error::Error for PlatformError {}
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 struct Services {
     log: Arc<dyn LogSink>,
+    #[cfg(feature = "media")]
     clipboard: Arc<clipboard::Clipboard>,
-    /// Answers `network_path` without waiting for the network: on macOS from what
-    /// Network.framework last said, on Windows and Linux from the system's local tables,
-    /// read on each call (on Linux `/proc/net` and `/sys/class/net`).
     path: desktop::PathWatch,
 }
 
@@ -116,7 +117,14 @@ impl PlatformServices for Services {
     }
 
     fn clipboard(&self) -> Option<Arc<dyn rdx_viewer_core::facade::PlatformClipboard>> {
-        Some(self.clipboard.clone())
+        #[cfg(feature = "media")]
+        {
+            Some(self.clipboard.clone())
+        }
+        #[cfg(not(feature = "media"))]
+        {
+            None
+        }
     }
 
     /// The channel's settings folder, which `rdx viewer` and `rdx quality` write too. None

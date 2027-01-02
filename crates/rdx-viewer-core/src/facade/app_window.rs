@@ -4,8 +4,11 @@
 //! of it. The title is the window's own and may say what the person is working on: the core
 //! keeps it in memory and writes it to no log.
 
+#[cfg(feature = "media")]
 use super::events::ClipboardDirection;
+#[cfg(feature = "media")]
 use super::session::ViewerSession;
+#[cfg(feature = "media")]
 use crate::shared::Ask;
 use std::fmt;
 
@@ -87,7 +90,7 @@ impl fmt::Display for AppWindowError {
     }
 }
 
-/// The calls of the application's window, an exported block of their own.
+#[cfg(feature = "media")]
 #[cfg_attr(feature = "bindings", uniffi::export)]
 impl ViewerSession {
     /// The application's window as the host described it last. None for a session that was

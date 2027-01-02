@@ -27,10 +27,7 @@ struct OpenParams {
     uint32_t flags = 0;
 };
 
-struct EncodedUnit {
-    std::vector<uint8_t> bytes;
-    bool is_key = false;
-};
+using BitstreamCallback = void (*)(void* ctx, const uint8_t* bytes, size_t length, bool is_key);
 
 class NvencSession {
 public:
@@ -65,7 +62,8 @@ public:
 
     // Synchronous encode of registered surface `surface_index`. Optional `dirty_rects` (in encoded
     // picture coordinates) drive NVENC `qpDeltaMap` ROI bias at 2-12 Mbps for crisp text.
-    bool encode(uint32_t surface_index, int64_t capture_us, bool force_key, EncodedUnit& out,
+    bool encode(uint32_t surface_index, int64_t capture_us, bool force_key,
+                BitstreamCallback callback, void* callback_ctx,
                 const RECT* dirty_rects = nullptr, uint32_t dirty_count = 0,
                 NVENCSTATUS* status_out = nullptr);
 
@@ -141,6 +139,7 @@ private:
     bool qp_delta_map_enabled_ = false;
     bool low_delay_kf_scale_supported_ = true;
     bool preset_reconfigure_supported_ = true;
+    bool bitstream_locked_ = false;
 };
 
 // Probes the NVIDIA primary adapter for NVENC-supported codecs, returning a bitmask of

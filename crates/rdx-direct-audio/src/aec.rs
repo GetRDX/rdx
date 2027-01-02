@@ -16,9 +16,12 @@ const PAD_LEN: usize = FFT_LEN - 2 * BLOCK_LEN;
 const PARTITIONS: usize = 16;
 const CONSTRAIN_PER_BLOCK: usize = 4;
 
+const HALF_FFT: usize = FFT_LEN / 2;
 const _: () = assert!(BLOCK_LEN == 480);
 const _: () = assert!(MIC_FRAME_LEN == 2 * BLOCK_LEN);
 const _: () = assert!(PAD_LEN == 64);
+const _: () = assert!(CONSTRAIN_PER_BLOCK.is_multiple_of(2));
+const _: () = assert!(PAD_LEN.is_multiple_of(2) && BLOCK_LEN.is_multiple_of(2));
 
 const STEP_SIZE: f32 = 0.45;
 const POWER_ALPHA: f32 = 0.85;
@@ -105,8 +108,9 @@ impl Complex {
 
 struct FftTables {
     bit_rev: [u16; FFT_LEN],
-    twiddles_fwd: [Complex; FFT_LEN / 2],
-    twiddles_inv: [Complex; FFT_LEN / 2],
+    bit_rev_half: [u16; HALF_FFT],
+    twiddles_fwd: [Complex; HALF_FFT],
+    twiddles_inv: [Complex; HALF_FFT],
 }
 
 impl FftTables {
@@ -116,9 +120,14 @@ impl FftTables {
         for (i, slot) in bit_rev.iter_mut().enumerate() {
             *slot = (i.reverse_bits() >> (usize::BITS - bits)) as u16;
         }
-        let mut twiddles_fwd = [Complex::default(); FFT_LEN / 2];
-        let mut twiddles_inv = [Complex::default(); FFT_LEN / 2];
-        for k in 0..FFT_LEN / 2 {
+        let mut bit_rev_half = [0u16; HALF_FFT];
+        let half_bits = HALF_FFT.trailing_zeros();
+        for (i, slot) in bit_rev_half.iter_mut().enumerate() {
+            *slot = (i.reverse_bits() >> (usize::BITS - half_bits)) as u16;
+        }
+        let mut twiddles_fwd = [Complex::default(); HALF_FFT];
+        let mut twiddles_inv = [Complex::default(); HALF_FFT];
+        for k in 0..HALF_FFT {
             let angle = TAU * (k as f32) / (FFT_LEN as f32);
             let (s, c) = angle.sin_cos();
             twiddles_fwd[k] = Complex { re: c, im: -s };
@@ -126,6 +135,7 @@ impl FftTables {
         }
         Box::new(Self {
             bit_rev,
+            bit_rev_half,
             twiddles_fwd,
             twiddles_inv,
         })
@@ -144,7 +154,7 @@ impl FftTables {
             &self.twiddles_fwd
         };
         let mut half = 1usize;
-        let mut stride = FFT_LEN / 2;
+        let mut stride = HALF_FFT;
         while half < FFT_LEN {
             let step = half * 2;
             for base in (0..FFT_LEN).step_by(step) {
@@ -167,6 +177,96 @@ impl FftTables {
             }
         }
     }
+
+    fn transform_half(&self, buf: &mut [Complex; HALF_FFT], inverse: bool) {
+        for (i, &rev) in self.bit_rev_half.iter().enumerate() {
+            let j = usize::from(rev);
+            if i < j {
+                buf.swap(i, j);
+            }
+        }
+        let twiddles = if inverse {
+            &self.twiddles_inv
+        } else {
+            &self.twiddles_fwd
+        };
+        let mut half = 1usize;
+        let mut stride = HALF_FFT;
+        while half < HALF_FFT {
+            let step = half * 2;
+            for base in (0..HALF_FFT).step_by(step) {
+                for j in 0..half {
+                    let w = twiddles[j * stride];
+                    let u = buf[base + j];
+                    let v = buf[base + j + half].mul(w);
+                    buf[base + j] = u.add(v);
+                    buf[base + j + half] = u.sub(v);
+                }
+            }
+            half = step;
+            stride >>= 1;
+        }
+        if inverse {
+            let scale = 1.0 / HALF_FFT as f32;
+            for sample in buf.iter_mut() {
+                sample.re *= scale;
+                sample.im *= scale;
+            }
+        }
+    }
+
+    fn real_fft_fwd(&self, half_buf: &mut [Complex; HALF_FFT], out: &mut [Complex; BINS]) {
+        self.transform_half(half_buf, false);
+        let c0 = half_buf[0];
+        out[0] = Complex {
+            re: c0.re + c0.im,
+            im: 0.0,
+        };
+        out[HALF_FFT] = Complex {
+            re: c0.re - c0.im,
+            im: 0.0,
+        };
+        for k in 1..HALF_FFT {
+            let c1 = half_buf[k];
+            let c2 = half_buf[HALF_FFT - k];
+            let even = Complex {
+                re: 0.5 * (c1.re + c2.re),
+                im: 0.5 * (c1.im - c2.im),
+            };
+            let odd = Complex {
+                re: 0.5 * (c1.im + c2.im),
+                im: 0.5 * (c2.re - c1.re),
+            };
+            out[k] = even.add(self.twiddles_fwd[k].mul(odd));
+        }
+    }
+
+    fn real_fft_inv(&self, spec: &[Complex; BINS], half_buf: &mut [Complex; HALF_FFT]) {
+        let x0 = spec[0].re;
+        let xn = spec[HALF_FFT].re;
+        half_buf[0] = Complex {
+            re: 0.5 * (x0 + xn),
+            im: 0.5 * (x0 - xn),
+        };
+        for k in 1..HALF_FFT {
+            let x1 = spec[k];
+            let x2 = spec[HALF_FFT - k];
+            let even = Complex {
+                re: 0.5 * (x1.re + x2.re),
+                im: 0.5 * (x1.im - x2.im),
+            };
+            let diff = Complex {
+                re: 0.5 * (x1.re - x2.re),
+                im: 0.5 * (x1.im + x2.im),
+            };
+            let odd = self.twiddles_inv[k].mul(diff);
+            half_buf[k] = Complex {
+                re: even.re - odd.im,
+                im: even.im + odd.re,
+            };
+        }
+        self.transform_half(half_buf, true);
+    }
 }
 
 struct State {
@@ -180,6 +280,7 @@ struct State {
     y_spec: [Complex; BINS],
     e_spec: [Complex; BINS],
     fft_buf: [Complex; FFT_LEN],
+    half_buf: [Complex; HALF_FFT],
     hist_head: usize,
     constrain_cursor: usize,
     erle_smooth: f32,
@@ -201,6 +302,7 @@ impl State {
             y_spec: [Complex::default(); BINS],
             e_spec: [Complex::default(); BINS],
             fft_buf: [Complex::default(); FFT_LEN],
+            half_buf: [Complex::default(); HALF_FFT],
             hist_head: 0,
             constrain_cursor: 0,
             erle_smooth: 1.0,
@@ -225,6 +327,7 @@ impl State {
         self.y_spec.fill(Complex::default());
         self.e_spec.fill(Complex::default());
         self.fft_buf.fill(Complex::default());
+        self.half_buf.fill(Complex::default());
         self.hist_head = 0;
         self.constrain_cursor = 0;
         self.erle_smooth = 1.0;
@@ -326,29 +429,37 @@ impl AecProcessor {
     fn process_10ms(&mut self, far: &[f32], near: &[f32], out: &mut [f32]) {
         let s = &mut *self.state;
         let tables = &*self.tables;
+        let pad_half = PAD_LEN / 2;
+        let block_half = BLOCK_LEN / 2;
+        let offset_half = pad_half + block_half;
 
         // Overlap-save layout: [0..PAD_LEN]=0, [PAD_LEN..PAD_LEN+BLOCK_LEN]=prev_far,
         // [PAD_LEN+BLOCK_LEN..FFT_LEN]=far. Constrained 480-tap partitions then yield exact
         // zero-latency linear convolution on [PAD_LEN+BLOCK_LEN..FFT_LEN].
-        for slot in &mut s.fft_buf[..PAD_LEN] {
-            *slot = Complex::default();
-        }
+        s.half_buf[..pad_half].fill(Complex::default());
         let mut far_energy = 0.0f32;
         let mut far_peak = 0.0f32;
-        for i in 0..BLOCK_LEN {
-            let prev = sanitize(s.prev_far[i]);
-            let cur = sanitize(far[i]);
-            s.fft_buf[PAD_LEN + i] = Complex { re: prev, im: 0.0 };
-            s.fft_buf[PAD_LEN + BLOCK_LEN + i] = Complex { re: cur, im: 0.0 };
-            s.prev_far[i] = cur;
-            far_energy += cur * cur;
-            far_peak = far_peak.max(cur.abs());
+        for m in 0..block_half {
+            let i0 = 2 * m;
+            let i1 = i0 + 1;
+            let prev0 = sanitize(s.prev_far[i0]);
+            let prev1 = sanitize(s.prev_far[i1]);
+            let cur0 = sanitize(far[i0]);
+            let cur1 = sanitize(far[i1]);
+            s.half_buf[pad_half + m] = Complex {
+                re: prev0,
+                im: prev1,
+            };
+            s.half_buf[offset_half + m] = Complex { re: cur0, im: cur1 };
+            s.prev_far[i0] = cur0;
+            s.prev_far[i1] = cur1;
+            far_energy += cur0 * cur0 + cur1 * cur1;
+            far_peak = far_peak.max(cur0.abs()).max(cur1.abs());
         }
         far_energy /= BLOCK_LEN as f32;
 
-        tables.transform(&mut s.fft_buf, false);
         s.hist_head = (s.hist_head + PARTITIONS - 1) % PARTITIONS;
-        s.x_hist[s.hist_head].copy_from_slice(&s.fft_buf[..BINS]);
+        tables.real_fft_fwd(&mut s.half_buf, &mut s.x_hist[s.hist_head]);
         s.far_peak_ring[s.hist_head] = far_peak;
         s.far_energy_ring[s.hist_head] = far_energy;
 
@@ -365,38 +476,28 @@ impl AecProcessor {
             }
         }
 
-        s.fft_buf[0] = Complex {
-            re: s.y_spec[0].re,
-            im: 0.0,
-        };
-        s.fft_buf[FFT_LEN / 2] = Complex {
-            re: s.y_spec[BINS - 1].re,
-            im: 0.0,
-        };
-        for b in 1..FFT_LEN / 2 {
-            s.fft_buf[b] = s.y_spec[b];
-            s.fft_buf[FFT_LEN - b] = s.y_spec[b].conj();
-        }
-        tables.transform(&mut s.fft_buf, true);
+        tables.real_fft_inv(&s.y_spec, &mut s.half_buf);
 
         let mut near_energy = 0.0f32;
         let mut echo_energy = 0.0f32;
         let mut err_energy = 0.0f32;
         let mut near_peak = 0.0f32;
         let mut dot_dy = 0.0f32;
-        let offset = PAD_LEN + BLOCK_LEN;
 
-        for i in 0..BLOCK_LEN {
-            let d = sanitize(near[i]);
-            let y = sanitize(s.fft_buf[offset + i].re);
-            let e = flush_subnormal(d - y);
-            s.lin_err[i] = e;
-            out[i] = e;
-            near_energy += d * d;
-            echo_energy += y * y;
-            err_energy += e * e;
-            near_peak = near_peak.max(d.abs());
-            dot_dy += d * y;
+        for m in 0..block_half {
+            let pair = s.half_buf[offset_half + m];
+            for (k, raw_y) in [(2 * m, pair.re), (2 * m + 1, pair.im)] {
+                let d = sanitize(near[k]);
+                let y = sanitize(raw_y);
+                let e = flush_subnormal(d - y);
+                s.lin_err[k] = e;
+                out[k] = e;
+                near_energy += d * d;
+                echo_energy += y * y;
+                err_energy += e * e;
+                near_peak = near_peak.max(d.abs());
+                dot_dy += d * y;
+            }
         }
         near_energy /= BLOCK_LEN as f32;
         echo_energy /= BLOCK_LEN as f32;
@@ -464,17 +565,14 @@ impl AecProcessor {
         // Adapt frequency-domain NLMS weights on the true linear error `e = d - y` (never on the
         // bypassed `out` fallback) when far-end is active and no double-talk is detected.
         if far_active && !double_talk {
-            for slot in &mut s.fft_buf[..offset] {
-                *slot = Complex::default();
-            }
-            for i in 0..BLOCK_LEN {
-                s.fft_buf[offset + i] = Complex {
-                    re: s.lin_err[i],
-                    im: 0.0,
+            s.half_buf[..offset_half].fill(Complex::default());
+            for m in 0..block_half {
+                s.half_buf[offset_half + m] = Complex {
+                    re: s.lin_err[2 * m],
+                    im: s.lin_err[2 * m + 1],
                 };
             }
-            tables.transform(&mut s.fft_buf, false);
-            s.e_spec.copy_from_slice(&s.fft_buf[..BINS]);
+            tables.real_fft_fwd(&mut s.half_buf, &mut s.e_spec);
 
             let mut inst_power = [0.0f32; BINS];
             for p in 0..PARTITIONS {
@@ -517,35 +615,66 @@ impl AecProcessor {
             // Project a slice of partitions onto causal [0..BLOCK_LEN) support each hop to prevent
             // circular wrap-around while bounding per-block FFT work.
             if weights_ok {
-                for _ in 0..CONSTRAIN_PER_BLOCK {
-                    let p = s.constrain_cursor;
-                    s.constrain_cursor = (s.constrain_cursor + 1) % PARTITIONS;
+                for _ in 0..(CONSTRAIN_PER_BLOCK / 2) {
+                    let p0 = s.constrain_cursor;
+                    let p1 = (p0 + 1) % PARTITIONS;
+                    s.constrain_cursor = (p0 + 2) % PARTITIONS;
                     s.fft_buf[0] = Complex {
-                        re: s.weights[p][0].re,
-                        im: 0.0,
+                        re: s.weights[p0][0].re,
+                        im: s.weights[p1][0].re,
                     };
-                    s.fft_buf[FFT_LEN / 2] = Complex {
-                        re: s.weights[p][BINS - 1].re,
-                        im: 0.0,
+                    s.fft_buf[HALF_FFT] = Complex {
+                        re: s.weights[p0][BINS - 1].re,
+                        im: s.weights[p1][BINS - 1].re,
                     };
-                    for b in 1..FFT_LEN / 2 {
-                        s.fft_buf[b] = s.weights[p][b];
-                        s.fft_buf[FFT_LEN - b] = s.weights[p][b].conj();
+                    for b in 1..HALF_FFT {
+                        let a = s.weights[p0][b];
+                        let c = s.weights[p1][b];
+                        s.fft_buf[b] = Complex {
+                            re: a.re - c.im,
+                            im: a.im + c.re,
+                        };
+                        s.fft_buf[FFT_LEN - b] = Complex {
+                            re: a.re + c.im,
+                            im: c.re - a.im,
+                        };
                     }
                     tables.transform(&mut s.fft_buf, true);
-                    for slot in &mut s.fft_buf[..BLOCK_LEN] {
-                        slot.im = 0.0;
-                    }
-                    for slot in &mut s.fft_buf[BLOCK_LEN..] {
-                        *slot = Complex::default();
-                    }
+                    s.fft_buf[BLOCK_LEN..].fill(Complex::default());
                     tables.transform(&mut s.fft_buf, false);
-                    for b in 0..BINS {
-                        let w = s.fft_buf[b];
-                        if !w.is_finite() {
+                    let z0 = s.fft_buf[0];
+                    let zn = s.fft_buf[HALF_FFT];
+                    let w0_0 = Complex { re: z0.re, im: 0.0 };
+                    let w1_0 = Complex { re: z0.im, im: 0.0 };
+                    let w0_n = Complex { re: zn.re, im: 0.0 };
+                    let w1_n = Complex { re: zn.im, im: 0.0 };
+                    if !w0_0.is_finite()
+                        || !w1_0.is_finite()
+                        || !w0_n.is_finite()
+                        || !w1_n.is_finite()
+                    {
+                        weights_ok = false;
+                    }
+                    s.weights[p0][0] = w0_0.flush_subnormal();
+                    s.weights[p1][0] = w1_0.flush_subnormal();
+                    s.weights[p0][BINS - 1] = w0_n.flush_subnormal();
+                    s.weights[p1][BINS - 1] = w1_n.flush_subnormal();
+                    for b in 1..HALF_FFT {
+                        let z1 = s.fft_buf[b];
+                        let z2 = s.fft_buf[FFT_LEN - b];
+                        let w0 = Complex {
+                            re: 0.5 * (z1.re + z2.re),
+                            im: 0.5 * (z1.im - z2.im),
+                        };
+                        let w1 = Complex {
+                            re: 0.5 * (z1.im + z2.im),
+                            im: 0.5 * (z2.re - z1.re),
+                        };
+                        if !w0.is_finite() || !w1.is_finite() {
                             weights_ok = false;
                         }
-                        s.weights[p][b] = w.flush_subnormal();
+                        s.weights[p0][b] = w0.flush_subnormal();
+                        s.weights[p1][b] = w1.flush_subnormal();
                     }
                 }
             }
@@ -933,5 +1062,113 @@ mod tests {
             erle_reset >= 15.0,
             "post-reset process_in_place ERLE expected >= 15 dB, got {erle_reset:.2} dB"
         );
+    }
+
+    #[test]
+    fn real_fft_and_packed_constraint_match_complex_fft() {
+        let tables = FftTables::new();
+        let mut rng = Rng(0x1234_5678_9abc_def0);
+        let mut a_time = [0.0f32; FFT_LEN];
+        let mut b_time = [0.0f32; FFT_LEN];
+        for i in 0..FFT_LEN {
+            a_time[i] = rng.next_f32();
+            b_time[i] = rng.next_f32();
+        }
+
+        let mut full_a = [Complex::default(); FFT_LEN];
+        let mut full_b = [Complex::default(); FFT_LEN];
+        for i in 0..FFT_LEN {
+            full_a[i] = Complex {
+                re: a_time[i],
+                im: 0.0,
+            };
+            full_b[i] = Complex {
+                re: b_time[i],
+                im: 0.0,
+            };
+        }
+        tables.transform(&mut full_a, false);
+        tables.transform(&mut full_b, false);
+
+        let mut half = [Complex::default(); HALF_FFT];
+        for m in 0..HALF_FFT {
+            half[m] = Complex {
+                re: a_time[2 * m],
+                im: a_time[2 * m + 1],
+            };
+        }
+        let mut spec_a = [Complex::default(); BINS];
+        tables.real_fft_fwd(&mut half, &mut spec_a);
+        for k in 0..BINS {
+            assert!((spec_a[k].re - full_a[k].re).abs() < 1e-4, "bin {k} re");
+            assert!((spec_a[k].im - full_a[k].im).abs() < 1e-4, "bin {k} im");
+        }
+
+        let mut half_inv = [Complex::default(); HALF_FFT];
+        tables.real_fft_inv(&spec_a, &mut half_inv);
+        for m in 0..HALF_FFT {
+            assert!((half_inv[m].re - a_time[2 * m]).abs() < 1e-4);
+            assert!((half_inv[m].im - a_time[2 * m + 1]).abs() < 1e-4);
+        }
+
+        let mut packed = [Complex::default(); FFT_LEN];
+        packed[0] = Complex {
+            re: full_a[0].re,
+            im: full_b[0].re,
+        };
+        packed[HALF_FFT] = Complex {
+            re: full_a[BINS - 1].re,
+            im: full_b[BINS - 1].re,
+        };
+        for k in 1..HALF_FFT {
+            let a = full_a[k];
+            let b = full_b[k];
+            packed[k] = Complex {
+                re: a.re - b.im,
+                im: a.im + b.re,
+            };
+            packed[FFT_LEN - k] = Complex {
+                re: a.re + b.im,
+                im: b.re - a.im,
+            };
+        }
+        tables.transform(&mut packed, true);
+        packed[BLOCK_LEN..].fill(Complex::default());
+        tables.transform(&mut packed, false);
+
+        tables.transform(&mut full_a, true);
+        for slot in &mut full_a[..BLOCK_LEN] {
+            slot.im = 0.0;
+        }
+        full_a[BLOCK_LEN..].fill(Complex::default());
+        tables.transform(&mut full_a, false);
+
+        tables.transform(&mut full_b, true);
+        for slot in &mut full_b[..BLOCK_LEN] {
+            slot.im = 0.0;
+        }
+        full_b[BLOCK_LEN..].fill(Complex::default());
+        tables.transform(&mut full_b, false);
+
+        assert!((packed[0].re - full_a[0].re).abs() < 1e-4);
+        assert!((packed[0].im - full_b[0].re).abs() < 1e-4);
+        assert!((packed[HALF_FFT].re - full_a[BINS - 1].re).abs() < 1e-4);
+        assert!((packed[HALF_FFT].im - full_b[BINS - 1].re).abs() < 1e-4);
+        for k in 1..HALF_FFT {
+            let z1 = packed[k];
+            let z2 = packed[FFT_LEN - k];
+            let a = Complex {
+                re: 0.5 * (z1.re + z2.re),
+                im: 0.5 * (z1.im - z2.im),
+            };
+            let b = Complex {
+                re: 0.5 * (z1.im + z2.im),
+                im: 0.5 * (z2.re - z1.re),
+            };
+            assert!((a.re - full_a[k].re).abs() < 1e-4, "a bin {k} re");
+            assert!((a.im - full_a[k].im).abs() < 1e-4, "a bin {k} im");
+            assert!((b.re - full_b[k].re).abs() < 1e-4, "b bin {k} re");
+            assert!((b.im - full_b[k].im).abs() < 1e-4, "b bin {k} im");
+        }
     }
 }

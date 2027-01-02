@@ -27,10 +27,13 @@ pub use route::peer_paths;
 #[cfg(target_os = "macos")]
 #[path = "local/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "local/linux.rs"]
+mod platform;
 #[cfg(target_os = "windows")]
 #[path = "local/windows.rs"]
 mod platform;
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[path = "local/other.rs"]
 mod platform;
 // The table every backend is fed. The local-API client's driver starts a server on a unix
@@ -41,9 +44,9 @@ pub(crate) mod table;
 // The subscription a backend shares among those who read its changes. Only the local-API
 // client has one, and only a Mac's endpoint rule constructs that client, so it is compiled
 // where that is, and for the tests that drive the client on every platform.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod subscription;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(in crate::tailscale) use subscription::{Ticker, Ticks};
 use tokio::{
     sync::mpsc,
@@ -376,7 +379,7 @@ enum Source {
     Silent,
     Channel(mpsc::Receiver<()>),
     /// One backend's subscription, which every `Changes` of that backend reads.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     Shared(tokio::sync::watch::Receiver<u64>),
 }
 
@@ -386,7 +389,7 @@ impl Source {
         let is_live = match self {
             Self::Silent => false,
             Self::Channel(ticks) => ticks.recv().await.is_some(),
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_os = "macos", target_os = "linux", test))]
             Self::Shared(ticks) => ticks.changed().await.is_ok(),
         };
         if !is_live {

@@ -69,49 +69,77 @@ final class GuestSound {
         guard let session, !hasStarted else { return }
         hasStarted = true
         let wasMicOnly = output != nil && !(output?.hasPlaybackPort ?? false)
-        if wasMicOnly {
-            output?.stop()
-            output = nil
-        }
         let port = session.audioPort()
-        let generation = generation
-        output = port == 0 ? nil : SoundOutput(port: port) { [weak self] hasOutput in
-            guard let self, self.generation == generation else { return }
-            self.deviceChanged(hasOutput: hasOutput)
+        guard port != 0 else {
+            if wasMicOnly {
+                output?.stop()
+                output = nil
+            }
+            session.audioOutput(state: .failed)
+            return
         }
-        session.audioOutput(state: output == nil ? .failed : .started)
-        if wasMicOnly && output != nil {
-            onOutputRouteChanged?()
-        }
+        generation &+= 1
+        let gen = generation
+        let soundOutput = output ?? SoundOutput()
+        output = soundOutput
+        soundOutput.startPlayback(
+            port: port,
+            deviceChanged: { [weak self] hasOutput in
+                guard let self, self.generation == gen else { return }
+                self.deviceChanged(hasOutput: hasOutput)
+            },
+            completion: { [weak self] started, _ in
+                guard let self, self.generation == gen, self.session === session, self.output === soundOutput
+                else { return }
+                if !started {
+                    self.output = nil
+                    session.audioOutput(state: .failed)
+                } else {
+                    session.audioOutput(state: .started)
+                    if wasMicOnly {
+                        self.onOutputRouteChanged?()
+                    }
+                }
+            })
     }
 
-    /// Switches cleanly to single duplex VoiceProcessingIO for guest microphone capture.
-    @discardableResult
     func enableMicrophone(
         micPort: UInt64,
         inputDeviceID: UInt32,
-        inputChanged: @escaping @MainActor (MicHardwareChange) -> Void
-    ) -> Bool {
-        if let output {
-            let started = output.enableMicrophone(
-                micPort: micPort, inputDeviceID: inputDeviceID, inputChanged: inputChanged)
-            if !started {
-                handlePlaybackRestartFailure()
-            }
-            return started
-        }
-        guard let created = SoundOutput(micPort: micPort, inputDeviceID: inputDeviceID, inputChanged: inputChanged)
-        else { return false }
-        output = created
-        return true
+        inputChanged: @escaping @MainActor (MicHardwareChange) -> Void,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        let gen = generation
+        let soundOutput = output ?? SoundOutput()
+        output = soundOutput
+        soundOutput.enableMicrophone(
+            micPort: micPort,
+            inputDeviceID: inputDeviceID,
+            inputChanged: inputChanged,
+            completion: { [weak self] started, snap in
+                guard let self, self.generation == gen, self.output === soundOutput else {
+                    completion(false)
+                    return
+                }
+                if !started {
+                    if snap.hasPlaybackPort {
+                        self.handlePlaybackRestartFailure()
+                    } else {
+                        self.output = nil
+                        soundOutput.stop()
+                    }
+                }
+                completion(started)
+            })
     }
 
-    /// Stops duplex VoiceProcessingIO and restores output-only AUHAL (if host sound is running).
     func disableMicrophone() {
         guard let output else { return }
         if output.hasPlaybackPort {
-            if !output.disableMicrophone() {
-                handlePlaybackRestartFailure()
+            let gen = generation
+            output.disableMicrophone { [weak self] restored, _ in
+                guard let self, self.generation == gen, self.output === output, !restored else { return }
+                self.handlePlaybackRestartFailure()
             }
         } else {
             self.output = nil
@@ -119,9 +147,6 @@ final class GuestSound {
         }
     }
 
-    /// The default output device changed. The unit follows it by itself; the core is told that
-    /// its output stopped and, where there is a new device, started again, as an owner's
-    /// session window tells it.
     private func deviceChanged(hasOutput: Bool) {
         guard let session, output != nil else { return }
         session.audioOutput(state: .stopped)
@@ -177,10 +202,6 @@ final class GuestSound {
     }
 }
 
-/// A guest window's microphone control: hidden unless the host offered `OFFERS_EXT_MICROPHONE`,
-/// shows a live red indicator when `isMicReadyForVoiceCommand(state:)` is true, and opens the
-/// shared `MicPopover` (toggle / Hold-to-Talk, live meter, mode, input device picker, and
-/// GUI-safe status/setup note). Always defaults OFF and never auto-re-enables on reconnect.
 @MainActor
 @Observable
 final class GuestMic {
@@ -210,6 +231,7 @@ final class GuestMic {
     @ObservationIgnored private var inputMonitor: AudioInputMonitor?
     @ObservationIgnored private var meterTimer: DispatchSourceTimer?
     @ObservationIgnored private var requestGeneration: UInt64 = 0
+    @ObservationIgnored private var deviceRefreshGeneration: UInt64 = 0
     @ObservationIgnored private var awaitingMicStart = false
 
     var isShown: Bool { state != .unavailable }
@@ -251,7 +273,6 @@ final class GuestMic {
             if MicPopover.settlesStart(current: current, eventState: fromEvent ? next : nil) {
                 awaitingMicStart = false
             } else {
-                // Keep duplex capture alive until the core publishes `.starting` after `setMicEnabled(true)`.
                 updateMeterTimer()
                 return
             }
@@ -317,24 +338,36 @@ final class GuestMic {
                 return
             }
             let requestedUID = self.selectedDeviceID
-            self.refreshDevices()
-            guard let deviceID = AudioInputDevices.resolve(uid: requestedUID, in: self.devices) else {
-                self.selectedDeviceID = nil
-                self.failLocalMic(session, error: .noInputDevice)
-                return
+            AudioInputDevices.availableAsync { [weak self] available in
+                guard let self,
+                      self.requestGeneration == generation,
+                      self.session === session,
+                      self.isShown else { return }
+                self.devices = available
+                guard let deviceID = AudioInputDevices.resolve(uid: requestedUID, in: available) else {
+                    self.selectedDeviceID = nil
+                    self.failLocalMic(session, error: .noInputDevice)
+                    return
+                }
+                self.startCapture(for: session, deviceID: deviceID) { [weak self] started in
+                    guard let self,
+                          self.requestGeneration == generation,
+                          self.session === session,
+                          self.isShown else { return }
+                    guard started else {
+                        self.failLocalMic(session, error: .noInputDevice)
+                        return
+                    }
+                    self.awaitingMicStart = true
+                    session.setMicSoftwareAec(enabled: false)
+                    session.setMicAecActive(active: true)
+                    session.setMicEnabled(enabled: true)
+                    if self.state != .active {
+                        self.state = .starting
+                    }
+                    self.updateMeterTimer()
+                }
             }
-            guard self.startCapture(for: session, deviceID: deviceID) else {
-                self.failLocalMic(session, error: .noInputDevice)
-                return
-            }
-            self.awaitingMicStart = true
-            session.setMicSoftwareAec(enabled: false)
-            session.setMicAecActive(active: true)
-            session.setMicEnabled(enabled: true)
-            if self.state != .active {
-                self.state = .starting
-            }
-            self.updateMeterTimer()
         }
     }
 
@@ -351,17 +384,35 @@ final class GuestMic {
     func selectDevice(_ uid: String?) {
         guard selectedDeviceID != uid else { return }
         selectedDeviceID = uid
-        guard let session, sound.isDuplexActive else { return }
-        guard let deviceID = AudioInputDevices.resolve(uid: uid),
-              startCapture(for: session, deviceID: deviceID) else {
-            sound.disableMicrophone()
-            failLocalMic(session, error: .noInputDevice)
-            return
+        guard let session, sound.isDuplexActive || awaitingMicStart else { return }
+        requestGeneration &+= 1
+        let generation = requestGeneration
+        AudioInputDevices.availableAsync { [weak self] available in
+            guard let self,
+                  self.requestGeneration == generation,
+                  self.session === session,
+                  self.sound.isDuplexActive || self.awaitingMicStart else { return }
+            self.devices = available
+            guard let deviceID = AudioInputDevices.resolve(uid: uid, in: available) else {
+                self.sound.disableMicrophone()
+                self.failLocalMic(session, error: .noInputDevice)
+                return
+            }
+            self.startCapture(for: session, deviceID: deviceID) { [weak self] started in
+                guard let self,
+                      self.requestGeneration == generation,
+                      self.session === session else { return }
+                if !started {
+                    self.sound.disableMicrophone()
+                    self.failLocalMic(session, error: .noInputDevice)
+                }
+            }
         }
     }
 
     func stop() {
         requestGeneration &+= 1
+        deviceRefreshGeneration &+= 1
         awaitingMicStart = false
         stopMeterTimer()
         stopInputMonitor()
@@ -379,12 +430,23 @@ final class GuestMic {
         stop()
     }
 
-    private func startCapture(for session: GuestSession, deviceID: UInt32) -> Bool {
+    private func startCapture(
+        for session: GuestSession,
+        deviceID: UInt32,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
         let micPort = session.micPortHandle()
-        guard micPort != 0 else { return false }
-        return sound.enableMicrophone(micPort: micPort, inputDeviceID: deviceID) { [weak self] change in
-            self?.handleHardwareChange(change)
+        guard micPort != 0 else {
+            completion(false)
+            return
         }
+        sound.enableMicrophone(
+            micPort: micPort,
+            inputDeviceID: deviceID,
+            inputChanged: { [weak self] change in
+                self?.handleHardwareChange(change)
+            },
+            completion: completion)
     }
 
     private func interruptSelectedMicLost(_ session: GuestSession) {
@@ -400,14 +462,28 @@ final class GuestMic {
 
     private func reattachAfterOutputRouteChange() {
         guard let session, state == .active || state == .starting || awaitingMicStart else { return }
-        guard let deviceID = AudioInputDevices.resolve(uid: selectedDeviceID) else {
-            // Never fall back to built-in Mac mic (deviceID 0) when an explicit mic disappeared.
-            interruptSelectedMicLost(session)
-            return
-        }
-        if !startCapture(for: session, deviceID: deviceID) {
-            sound.disableMicrophone()
-            failLocalMic(session, error: .noInputDevice)
+        requestGeneration &+= 1
+        let generation = requestGeneration
+        let requestedUID = selectedDeviceID
+        AudioInputDevices.availableAsync { [weak self] available in
+            guard let self,
+                  self.requestGeneration == generation,
+                  self.session === session,
+                  self.state == .active || self.state == .starting || self.awaitingMicStart else { return }
+            self.devices = available
+            guard let deviceID = AudioInputDevices.resolve(uid: requestedUID, in: available) else {
+                self.interruptSelectedMicLost(session)
+                return
+            }
+            self.startCapture(for: session, deviceID: deviceID) { [weak self] started in
+                guard let self,
+                      self.requestGeneration == generation,
+                      self.session === session else { return }
+                if !started {
+                    self.sound.disableMicrophone()
+                    self.failLocalMic(session, error: .noInputDevice)
+                }
+            }
         }
     }
 
@@ -424,9 +500,16 @@ final class GuestMic {
             return
         }
         if change.defaultChanged, selectedDeviceID == nil {
-            if !startCapture(for: session, deviceID: 0) {
-                sound.disableMicrophone()
-                failLocalMic(session, error: .noInputDevice)
+            requestGeneration &+= 1
+            let generation = requestGeneration
+            startCapture(for: session, deviceID: 0) { [weak self] started in
+                guard let self,
+                      self.requestGeneration == generation,
+                      self.session === session else { return }
+                if !started {
+                    self.sound.disableMicrophone()
+                    self.failLocalMic(session, error: .noInputDevice)
+                }
             }
         }
     }
@@ -434,7 +517,9 @@ final class GuestMic {
     private func ensureInputMonitor() {
         guard inputMonitor == nil else { return }
         refreshDevices()
-        inputMonitor = AudioInputMonitor { [weak self] in self?.refreshDevices() }
+        inputMonitor = AudioInputMonitor { [weak self] available in
+            self?.applyDevices(available)
+        }
     }
 
     private func stopInputMonitor() {
@@ -443,7 +528,15 @@ final class GuestMic {
     }
 
     private func refreshDevices() {
-        let available = AudioInputDevices.available()
+        deviceRefreshGeneration &+= 1
+        let generation = deviceRefreshGeneration
+        AudioInputDevices.availableAsync { [weak self] available in
+            guard let self, self.deviceRefreshGeneration == generation else { return }
+            self.applyDevices(available)
+        }
+    }
+
+    private func applyDevices(_ available: [MicInputDevice]) {
         devices = available
         if let selected = selectedDeviceID, !available.contains(where: { $0.id == selected }) {
             if let session, sound.isDuplexActive || awaitingMicStart {

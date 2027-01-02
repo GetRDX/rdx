@@ -141,7 +141,7 @@ macro_rules! help_tui {
 }
 macro_rules! help_other {
     () => {
-        "\nYour RDX account (app streaming and the agent server come with Standard and Unlimited):\n  auth login [--email <address>]  Sign in with the code RDX emails you\n  auth status       Show who is signed in here, and the plan\n  auth devices      Show the computers and browsers signed in to your RDX account\n  auth revoke <id>  Sign out one of them; --others signs out all but this computer\n  auth logout       Sign this computer out of your RDX account\n\nOther:\n  doctor [--json]   Inspect local capabilities without requesting permission\n  update            Install the newest rdx of this build's channel in place of this one\n  update --check    Only say whether there is a newer rdx\n  update --repair   Reinstall the RDX app this rdx uses, when its window does not open\n  update <machine>  Ask another computer's host to update itself (a saved host's id, a LAN address or a Tailscale name, as join takes)\n  update <machine> --check  Say which build that host runs and whether it is out of date\n  -h, --help        Show help\n  -V, --version     Show version\n"
+        "\nAgent server (MCP):\n  mcp [--headed]    Run the MCP agent server on standard input and output (--headed drives an open RDX app window)\n  mcp on|off|status  Turn agent control on or off, or show its status\n\nYour RDX account (app streaming comes with Standard and Unlimited):\n  auth login [--email <address>]  Sign in with the code RDX emails you\n  auth status       Show who is signed in here, and the plan\n  auth devices      Show the computers and browsers signed in to your RDX account\n  auth revoke <id>  Sign out one of them; --others signs out all but this computer\n  auth logout       Sign this computer out of your RDX account\n\nOther:\n  doctor [--json]   Inspect local capabilities without requesting permission\n  update            Install the newest rdx of this build's channel in place of this one\n  update --check    Only say whether there is a newer rdx\n  update --repair   Reinstall the RDX app this rdx uses, when its window does not open\n  update <machine>  Ask another computer's host to update itself (a saved host's id, a LAN address or a Tailscale name, as join takes)\n  update <machine> --check  Say which build that host runs and whether it is out of date\n  -h, --help        Show help\n  -V, --version     Show version\n"
     };
 }
 // Linux and some Windows builds leave this section out.
@@ -243,7 +243,7 @@ macro_rules! help_media {
 )]
 macro_rules! help_audio {
     () => {
-        "  host audio        Show whether this computer shares its sound, saved and in the running host\n  host audio on|off  Share this computer's sound with viewers, or not; a running host follows within about two seconds\n  host up --no-audio  Host without sharing sound; kept for later starts until host up --audio\n  host web          Show whether this computer can be opened from your RDX account in a browser (RDX Hosted)\n  host web on|off   Let your RDX account's page open this computer in a browser, or not; on unless saved\n"
+        "  host audio        Show whether this computer shares its sound, saved and in the running host\n  host audio on|off  Share this computer's sound with viewers, or not; a running host follows within about two seconds\n  host up --no-audio  Host without sharing sound; kept for later starts until host up --audio\n  host web          Show whether this computer can be opened from your RDX account in a browser (RDX Hosted)\n  host web on|off   Let your RDX account's page open this computer in a browser, or not; on unless saved\n  host web password [--stdin]  Set the connection password for opening this computer from the web (clear removes it; reset-attempts ends a pause)\n"
     };
 }
 
@@ -438,6 +438,7 @@ enum Action {
     /// `rdx` with no arguments: a few lines on how to start.
     Summary,
     Help,
+    SubcommandHelp(&'static str),
     Version,
     Doctor {
         json: bool,
@@ -859,8 +860,54 @@ mod windows_foreground_test {
     }
 }
 
+fn subcommand_help(words: &[&str]) -> Option<&'static str> {
+    let topic = match words {
+        ["help", cmd] | [cmd, "--help" | "-h"] => match *cmd {
+            "host" => "host",
+            "join" => "join",
+            "stream" => "stream",
+            "list" | "--list" => "list",
+            "devices" | "pairings" => "devices",
+            "viewer" => "viewer",
+            "quality" => "quality",
+            "update" => "update",
+            "mcp" => "mcp",
+            "auth" => "auth",
+            "doctor" => "doctor",
+            "tui" => "tui",
+            _ => return None,
+        },
+        ["host", sub, "--help" | "-h"] => match *sub {
+            "up" => "host up",
+            "down" => "host down",
+            "allow-firewall" => "host allow-firewall",
+            "access" => "host access",
+            "lan" => "host lan",
+            "guest" => "host guest",
+            "media" => "host media",
+            "audio" => "host audio",
+            "mic" => "host mic",
+            "web" => "host web",
+            "p2p" => "host p2p",
+            "status" => "host status",
+            "list" => "host list",
+            #[cfg(target_os = "macos")]
+            "reset" => "host reset",
+            #[cfg(target_os = "macos")]
+            "permissions" => "host permissions",
+            _ => return None,
+        },
+        ["host", "web", "password", "--help" | "-h"] => "host web password",
+        _ => return None,
+    };
+    Some(topic)
+}
+
 fn parse(args: &[String]) -> Result<Action, &'static str> {
     let words = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if let Some(topic) = subcommand_help(&words) {
+        return Ok(Action::SubcommandHelp(topic));
+    }
     if let ["host", rest @ ..] = words.as_slice() {
         if let Some(parsed) = host_args::parse(rest) {
             return parsed.map(host_action);
@@ -1485,10 +1532,7 @@ fn local_lines(report: &DoctorReport) -> String {
     lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
-fn write_help(output: &mut impl Write) -> Result<(), String> {
-    // The settings these commands show are the RDX app's. Only Linux decides at run time
-    // whether a build has the app: a development build and a release build compiled with its
-    // app catalog do, and a release build without it does not.
+fn render_help() -> String {
     #[cfg(target_os = "linux")]
     let viewer_settings = if rdx::component::has_app() {
         help_viewer_settings!()
@@ -1497,11 +1541,43 @@ fn write_help(output: &mut impl Write) -> Result<(), String> {
     };
     #[cfg(not(target_os = "linux"))]
     let viewer_settings = "";
+    HELP.replace("{version}", env!("CARGO_PKG_VERSION"))
+        .replace("{viewer_settings}", viewer_settings)
+}
+
+fn write_help(output: &mut impl Write) -> Result<(), String> {
+    write_output(write!(output, "{}", render_help()))
+}
+
+fn write_subcommand_help(output: &mut impl Write, prefix: &str) -> Result<(), String> {
+    let full = render_help();
+    let mut matched = Vec::new();
+    let mut include_continuation = false;
+    for line in full.lines() {
+        if line.starts_with("    ") && include_continuation {
+            matched.push(line);
+            continue;
+        }
+        include_continuation = false;
+        if let Some(rest) = line.strip_prefix("  ") {
+            let matches_prefix = rest
+                .strip_prefix(prefix)
+                .is_some_and(|after| after.is_empty() || after.starts_with(' '));
+            if matches_prefix {
+                matched.push(line);
+                include_continuation = true;
+            }
+        }
+    }
+    if matched.is_empty() {
+        return write_output(write!(output, "{full}"));
+    }
     write_output(write!(
         output,
-        "{}",
-        HELP.replace("{version}", env!("CARGO_PKG_VERSION"))
-            .replace("{viewer_settings}", viewer_settings)
+        "RDX {}\n\nUsage: rdx {} ...\n\n{}\n\nRun rdx --help for every command.\n",
+        env!("CARGO_PKG_VERSION"),
+        prefix,
+        matched.join("\n")
     ))
 }
 
@@ -1692,13 +1768,7 @@ fn doctor_desktop_lines(_report: &DoctorReport) -> String {
     "Hosting and joining are not available on this platform.\nRemote readiness has not been checked. Use --list for authenticated status.".into()
 }
 
-/// What `rdx list --tracked` says when it scanned every machine after all. Linux has no
-/// terminal interface to choose them in.
-const NOTHING_TRACKED: &str = if cfg!(target_os = "linux") {
-    "No machines are tracked, so every machine was scanned."
-} else {
-    "No machines are tracked, so every machine was scanned. Choose them in rdx tui: press t on the Devices tab."
-};
+const NOTHING_TRACKED: &str = "No machines are tracked, so every machine was scanned. Choose them in rdx tui: press t on the Devices tab.";
 
 /// The machines `rdx list --tracked` is narrowed to by what `read` found of the tracked
 /// machines, and what to say when there is none to go by: every machine is then scanned.
@@ -1843,6 +1913,7 @@ fn run_with(
     match action {
         Action::Summary => write_output(write!(output, "{}", summary())),
         Action::Help => write_help(output),
+        Action::SubcommandHelp(topic) => write_subcommand_help(output, topic),
         Action::Version => write_version(output),
         Action::Planned => Err(NOT_IMPLEMENTED.into()),
         #[cfg(target_os = "macos")]
@@ -2090,7 +2161,7 @@ fn run_after_lan_flag(
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn live_list(output: &mut impl Write, is_tracked: bool) -> Result<(), String> {
     let (tracked, notice) = list_scope(is_tracked);
-    list_live::run(output, &tracked, notice)
+    list_live::run(output, &tracked, notice, host_lookup_warning)
 }
 
 fn main() -> ExitCode {
@@ -2907,14 +2978,64 @@ mod tests {
     #[test]
     fn tui_takes_no_arguments() {
         assert_eq!(parse(&args(&["tui"])), Ok(Action::Tui));
-        for values in [
-            vec!["tui", "--json"],
-            vec!["tui", "extra"],
-            vec!["tui", "--help"],
-            vec!["--tui"],
-        ] {
+        assert_eq!(
+            parse(&args(&["tui", "--help"])),
+            Ok(Action::SubcommandHelp("tui"))
+        );
+        for values in [vec!["tui", "--json"], vec!["tui", "extra"], vec!["--tui"]] {
             assert!(parse(&args(&values)).is_err(), "{values:?}");
         }
+    }
+
+    #[test]
+    fn subcommand_help_prints_focused_help_and_unknown_commands_fail() {
+        for (words, topic) in [
+            (vec!["host", "--help"], "host"),
+            (vec!["host", "-h"], "host"),
+            (vec!["host", "web", "--help"], "host web"),
+            (
+                vec!["host", "web", "password", "--help"],
+                "host web password",
+            ),
+            (vec!["join", "--help"], "join"),
+            (vec!["list", "-h"], "list"),
+            (vec!["devices", "--help"], "devices"),
+            (vec!["pairings", "-h"], "devices"),
+            (vec!["auth", "--help"], "auth"),
+            (vec!["mcp", "--help"], "mcp"),
+            (vec!["doctor", "-h"], "doctor"),
+            (vec!["update", "--help"], "update"),
+            (vec!["viewer", "--help"], "viewer"),
+            (vec!["quality", "--help"], "quality"),
+            (vec!["help", "mcp"], "mcp"),
+        ] {
+            let action = parse(&args(&words)).unwrap();
+            assert_eq!(action, Action::SubcommandHelp(topic), "{words:?}");
+            let mut output = Vec::new();
+            run(action, &mut output, None).unwrap();
+            let text = String::from_utf8(output).unwrap();
+            assert!(text.starts_with("RDX "), "{words:?}:\n{text}");
+        }
+        for unknown in [
+            vec!["bogus", "--help"],
+            vec!["account", "--help"],
+            vec!["host", "bogus", "--help"],
+            vec!["help", "bogus"],
+        ] {
+            assert_eq!(
+                parse(&args(&unknown)),
+                Err(INVALID_ARGUMENTS),
+                "{unknown:?}"
+            );
+        }
+        let mut help = Vec::new();
+        write_help(&mut help).unwrap();
+        let help = String::from_utf8(help).unwrap();
+        assert!(!help.contains("agent server come with Standard and Unlimited"));
+        assert!(help.contains("mcp [--headed]"));
+        assert!(help.contains("mcp on|off|status"));
+        assert_eq!(help.contains("host web password"), CAN_HOST);
+        assert!(NOTHING_TRACKED.contains("rdx tui"));
     }
 
     /// Every build that can host lists the command; a Windows build without a host catalog

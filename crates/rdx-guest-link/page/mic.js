@@ -25,12 +25,14 @@ const SAMPLE_RATE = 48000;
 const CHANNELS = 1;
 const FRAME_20MS_SAMPLES = 960;
 const FRAME_20MS_US = 20000;
+const FRAME_10MS_SAMPLES = 480;
+const FRAME_10MS_US = 10000;
 const BITRATE_BPS = 32000;
 const MAX_OPUS_BYTES = 400;
 const MAX_ENCODE_QUEUE = 4;
 const WORKLET_NAME = "rdx-mic-capture";
-// RFC 6716 canonical 20 ms 48 kHz mono Opus silence frame (TOC 0xf8 + 2-byte zero payload).
 const OPUS_SILENCE_20MS = new Uint8Array([0xf8, 0xff, 0xfe]);
+const OPUS_SILENCE_10MS = new Uint8Array([0xf0, 0xff, 0xfe]);
 
 /// Whether this browser runs on WebKit's OS VoiceProcessingIO audio engine (macOS Safari or any
 /// iOS/iPadOS browser), which cancels tab AudioContext playback natively under echoCancellation: true.
@@ -144,8 +146,9 @@ export function createMic({
   let offered = false;
   let hostState = null;
   let accepts10ms = false;
-  let mode = "toggle"; // "toggle" | "ptt"
-  let localPhase = "off"; // "off" | "starting" | "live"
+  let active10ms = false;
+  let mode = "toggle";
+  let localPhase = "off";
   let activeRequestState = MIC_REQ_OFF;
   let hasSentRequest = false;
   let selectedDeviceId = "";
@@ -156,7 +159,7 @@ export function createMic({
   let viewerAecActive = false;
   let needsLoopback = false;
   let aecUnavailable = false;
-  let localError = null; // null | "permission_denied" | "no_input" | "unsupported" | "interrupted" | "reconnect"
+  let localError = null;
   let level = 0;
   let seq = 0;
   let needsReset = true;
@@ -195,6 +198,7 @@ export function createMic({
       offered,
       hostState,
       accepts10ms,
+      active10ms,
       mode,
       localPhase,
       isOn,
@@ -234,8 +238,6 @@ export function createMic({
     const willUseDatagram = activeLane?.canSendMic?.() === true && owner.canSendDatagramMic?.() === true;
     const isPause = (flags & FLAG_PAUSE) !== 0;
 
-    // Check socket state and backpressure BEFORE sealing on the Noise stream so a dropped
-    // mic frame never consumes and skips a Noise stream nonce.
     if (!willUseDatagram) {
       if (!isSocketOpen()) {
         packetsDropped += 1;
@@ -247,9 +249,10 @@ export function createMic({
       }
     }
 
+    const codec = active10ms ? CODEC_OPUS_MONO_10MS : CODEC_OPUS_MONO_20MS;
     let pkt;
     try {
-      pkt = owner.sendMicOpus(seq, captureUs, CODEC_OPUS_MONO_20MS, flags, opusBytes);
+      pkt = owner.sendMicOpus(seq, captureUs, codec, flags, opusBytes);
     } catch (_error) {
       packetsDropped += 1;
       return false;
@@ -277,9 +280,11 @@ export function createMic({
 
   function emitPausePackets() {
     let captureUs = Math.max(0, Math.round(now() * 1000));
+    const silence = active10ms ? OPUS_SILENCE_10MS : OPUS_SILENCE_20MS;
+    const stepUs = active10ms ? FRAME_10MS_US : FRAME_20MS_US;
     for (let i = 0; i < PAUSE_PACKETS; i += 1) {
-      sealAndSendOpus(OPUS_SILENCE_20MS, captureUs, FLAG_PAUSE);
-      captureUs += FRAME_20MS_US;
+      sealAndSendOpus(silence, captureUs, FLAG_PAUSE);
+      captureUs += stepUs;
     }
   }
 
@@ -342,6 +347,7 @@ export function createMic({
       track.onended = null;
       track = null;
     }
+    active10ms = false;
     activeEchoCancellation = true;
     applyingConstraints = false;
     stopMediaStream(stream);
@@ -398,20 +404,28 @@ export function createMic({
       }
       emitChange();
     } catch (_error) {
-      // Enumeration is optional; keep System default.
     }
     return devices;
   }
 
-  async function selectWebCodecsConfig() {
+  async function selectWebCodecsConfig(prefer10ms) {
     if (typeof Encoder !== "function" || typeof AudioDataCtor !== "function") return null;
     if (typeof Encoder.isConfigSupported !== "function") return null;
+    if (prefer10ms) {
+      for (const config of buildAudioEncoderConfigs(FRAME_10MS_US)) {
+        if (config.opus?.frameDuration !== FRAME_10MS_US) continue;
+        try {
+          const result = await Encoder.isConfigSupported(config);
+          if (result?.supported === true) return { config, is10ms: true };
+        } catch (_error) {
+        }
+      }
+    }
     for (const config of buildAudioEncoderConfigs(FRAME_20MS_US)) {
       try {
         const result = await Encoder.isConfigSupported(config);
-        if (result?.supported === true) return config;
+        if (result?.supported === true) return { config, is10ms: false };
       } catch (_error) {
-        // Try next narrower config when a browser rejects an option (e.g. bitrateMode).
       }
     }
     return null;
@@ -506,18 +520,18 @@ export function createMic({
     };
 
     try {
-      // 1. Verify WebCodecs Opus encoding is supported before capturing or asking the host to
-      //    open its virtual microphone.
-      const encoderConfig = await selectWebCodecsConfig();
+      const selected = await selectWebCodecsConfig(accepts10ms);
       if (gen !== attemptGen || isOver()) {
         cleanupAcquired();
         return false;
       }
-      if (!encoderConfig) {
+      if (!selected) {
         return failStart("unsupported");
       }
+      const encoderConfig = selected.config;
+      const use10ms = selected.is10ms;
+      const frameSamples = use10ms ? FRAME_10MS_SAMPLES : FRAME_20MS_SAMPLES;
 
-      // 2. Acquire microphone stream with AEC/NS/AGC and probe echoCancellation: "all".
       const startedNoiseSuppression = noiseSuppression;
       const audioConstraints = {
         echoCancellation: true,
@@ -560,7 +574,6 @@ export function createMic({
           });
           appliedNoiseSuppression = targetNs;
         } catch (_error) {
-          // Keep echoCancellation: true and let the loopback layer cover AudioContext AEC.
         }
         if (gen !== attemptGen || isOver()) {
           cleanupAcquired();
@@ -582,7 +595,6 @@ export function createMic({
             sampleRate: SAMPLE_RATE,
           });
         } catch (_error) {
-          // Keep acquired track; next toggle or capture retries with current noiseSuppression.
         }
         if (gen !== attemptGen || isOver()) {
           cleanupAcquired();
@@ -613,14 +625,12 @@ export function createMic({
           }
           aecActive = playing ? loopbackOk === true : true;
         } else {
-          // No AudioContext sound playback active; basic getUserMedia AEC is sufficient.
           aecActive = true;
         }
       } else {
         aecActive = false;
       }
 
-      // 3. Configure WebCodecs AudioEncoder.
       acquiredEncoder = new Encoder({
         output(chunk) {
           if (gen !== attemptGen || !chunk || chunk.byteLength <= 0 || chunk.byteLength > MAX_OPUS_BYTES) {
@@ -638,7 +648,6 @@ export function createMic({
       });
       acquiredEncoder.configure(encoderConfig);
 
-      // 4. Wire AudioWorklet capture graph (48 kHz mono 20 ms framing + level meter).
       acquiredContext = new Context({ sampleRate: SAMPLE_RATE, latencyHint: "interactive" });
       if (typeof acquiredContext.resume === "function") {
         await Promise.resolve(acquiredContext.resume()).catch(() => {});
@@ -664,19 +673,33 @@ export function createMic({
         numberOfInputs: 1,
         numberOfOutputs: 0,
         channelCount: CHANNELS,
-        processorOptions: { frameSamples: FRAME_20MS_SAMPLES },
+        processorOptions: { frameSamples },
       });
       acquiredWorklet.port.onmessage = ({ data }) => {
         if (gen !== attemptGen || !data || data.type !== "pcm") return;
         const peak = typeof data.peak === "number" ? data.peak : 0;
         setLevel(Math.max(peak, level * 0.65));
-        if (data.pcm) feedPcmFrame(data.pcm);
+        if (data.pcm) {
+          feedPcmFrame(data.pcm);
+          if (
+            gen === attemptGen &&
+            workletNode === acquiredWorklet &&
+            data.pcm instanceof Float32Array &&
+            data.pcm.buffer.byteLength > 0 &&
+            typeof acquiredWorklet.port.postMessage === "function"
+          ) {
+            try {
+              acquiredWorklet.port.postMessage({ type: "recycle", pcm: data.pcm }, [data.pcm.buffer]);
+            } catch (_error) {
+            }
+          }
+        }
       };
       acquiredSource.connect(acquiredWorklet);
 
-      // Commit acquired resources and send MIC_REQUEST with accurate viewer_aec_active.
       stream = acquiredStream;
       track = audioTrack;
+      active10ms = use10ms;
       activeEchoCancellation = trackEchoCancellation;
       captureContext = acquiredContext;
       sourceNode = acquiredSource;

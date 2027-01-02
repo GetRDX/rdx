@@ -100,4 +100,8 @@ impl crate::facade::SessionEvents for Quiet {
     fn on_quality(&self, _status: crate::facade::QualityStatus) {}
     fn on_notice(&self, _notice: Option<crate::facade::QualityNotice>) {}
     fn on_audio(&self, _state: crate::facade::AudioState) {}
+    fn on_displays(&self, _list: crate::facade::DisplayList) {}
+    fn on_display_switched(&self, _switch: crate::facade::DisplaySwitch) {}
+    fn on_app_window(&self, _window: crate::facade::AppWindow) {}
+    fn on_mic(&self, _state: crate::facade::MicUiState) {}
 }

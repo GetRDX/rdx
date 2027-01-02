@@ -1318,3 +1318,61 @@ test("createPointer observes canvas with ResizeObserver to invalidate cachedRect
     globalThis.ResizeObserver = prevResizeObserver;
   }
 });
+
+test("two-finger touch scroll releases primary hold, sends wheel deltas, and suppresses stray lift clicks", () => {
+  const page = rig();
+  page.canvas.dispatch("pointerdown", { isPrimary: true, pointerId: 1, pointerType: "touch", button: 0, buttons: PRIMARY, clientX: 100, clientY: 100 });
+  assert.deepEqual(page.told(), [["buttons", 100, 100, PRIMARY]]);
+
+  page.canvas.dispatch("pointerdown", { isPrimary: false, pointerId: 2, pointerType: "touch", button: 0, buttons: PRIMARY, clientX: 120, clientY: 100 });
+  assert.deepEqual(page.told().at(-1), ["buttons", 120, 100, 0]);
+
+  page.canvas.dispatch("pointermove", { isPrimary: true, pointerId: 1, pointerType: "touch", button: -1, buttons: PRIMARY, clientX: 100, clientY: 60 });
+  page.canvas.dispatch("pointermove", { isPrimary: false, pointerId: 2, pointerType: "touch", button: -1, buttons: PRIMARY, clientX: 120, clientY: 60 });
+  page.advance(20);
+  const wheels = page.told().filter((entry) => entry[0] === "wheel");
+  assert.ok(wheels.length > 0, "two-finger move emits wheel events");
+  const totalDy = wheels.reduce((acc, entry) => acc + entry[2], 0);
+  assert.equal(totalDy, 40, "two-finger upward swipe scrolls down by centroid delta");
+
+  const countBeforeLift = page.told().length;
+  page.canvas.dispatch("pointerup", { isPrimary: false, pointerId: 2, pointerType: "touch", button: 0, buttons: PRIMARY, clientX: 120, clientY: 60 });
+  page.canvas.dispatch("pointerup", { isPrimary: true, pointerId: 1, pointerType: "touch", button: 0, buttons: 0, clientX: 100, clientY: 60 });
+  assert.equal(page.told().length, countBeforeLift, "lifting two-finger scroll fingers sends no stray button release");
+
+  page.canvas.dispatch("pointerdown", { isPrimary: true, pointerId: 3, pointerType: "touch", button: 0, buttons: PRIMARY, clientX: 50, clientY: 50 });
+  page.canvas.dispatch("pointerup", { isPrimary: true, pointerId: 3, pointerType: "touch", button: 0, buttons: 0, clientX: 50, clientY: 50 });
+  assert.deepEqual(page.told().slice(-2), [
+    ["buttons", 50, 50, PRIMARY],
+    ["buttons", 50, 50, 0],
+  ]);
+});
+
+test("single-finger touch long-press triggers secondary click after 500 ms and moving past slop cancels it", () => {
+  const page = rig();
+  page.canvas.dispatch("pointerdown", { isPrimary: true, pointerId: 10, pointerType: "touch", button: 0, buttons: PRIMARY, clientX: 80, clientY: 90 });
+  assert.deepEqual(page.told(), [["buttons", 80, 90, PRIMARY]]);
+
+  page.advance(499);
+  assert.equal(page.told().length, 1, "does not fire right-click before 500 ms");
+
+  page.advance(1);
+  assert.deepEqual(page.told().slice(-3), [
+    ["buttons", 80, 90, 0],
+    ["buttons", 80, 90, SECONDARY],
+    ["buttons", 80, 90, 0],
+  ]);
+
+  const countBeforeUp = page.told().length;
+  page.canvas.dispatch("pointerup", { isPrimary: true, pointerId: 10, pointerType: "touch", button: 0, buttons: 0, clientX: 80, clientY: 90 });
+  assert.equal(page.told().length, countBeforeUp, "suppresses pointerup after long-press right-click");
+
+  page.canvas.dispatch("pointerdown", { isPrimary: true, pointerId: 11, pointerType: "touch", button: 0, buttons: PRIMARY, clientX: 10, clientY: 10 });
+  page.canvas.dispatch("pointermove", { isPrimary: true, pointerId: 11, pointerType: "touch", button: -1, buttons: PRIMARY, clientX: 40, clientY: 10 });
+  page.advance(600);
+  const secondaryCount = page.told().filter((entry) => entry[0] === "buttons" && entry[3] === SECONDARY).length;
+  assert.equal(secondaryCount, 1, "dragging past slop cancels long-press right-click");
+  page.canvas.dispatch("pointerup", { isPrimary: true, pointerId: 11, pointerType: "touch", button: 0, buttons: 0, clientX: 40, clientY: 10 });
+  assert.deepEqual(page.told().at(-1), ["buttons", 40, 10, 0]);
+});
+

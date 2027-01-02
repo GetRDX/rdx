@@ -46,6 +46,7 @@ pub fn run(
     output: &mut impl Write,
     tracked: &Tracked,
     notice: Option<&'static str>,
+    host_warning: impl FnOnce() -> Option<String> + Send,
 ) -> Result<(), String> {
     let inventory = discovery::InstalledInventory;
     let history = discovery::read_history(&inventory.state_directory()?)?;
@@ -58,13 +59,13 @@ pub fn run(
     let names = given_names();
     let mut board = Board::new(&pass, &lan, names.clone());
     let Ok(raw) = Raw::on(output) else {
-        let report = unwatched(&mut board, pass, probe, lan, notice);
+        let report = unwatched(&mut board, pass, probe, lan, notice, host_warning());
         return crate::write_device_table(output, &board.finished(&report), &report.warnings);
     };
     let (events, heard) = mpsc::channel();
     let keys = Keys::listen(events.clone());
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let lan_result = thread::scope(|scope| {
+    let (checks, lan_result, lookup_warning) = thread::scope(|scope| {
         let ended = ChecksEnded(events.clone());
         let checks = scope.spawn(move || {
             let answered = |index, device: &discovery::Device| {
@@ -76,14 +77,20 @@ pub fn run(
             drop(ended);
             pass
         });
+        let lookup_warning = scope.spawn(host_warning);
         lan.send_to(events);
         let lan = watch(output, &mut board, &heard, stop);
-        (checks.join(), lan)
+        (checks.join(), lan, lookup_warning.join().ok().flatten())
     });
     drop(keys);
-    let (checks, lan_result) = lan_result;
     let pass = checks.map_err(|_| "RDX status checks ended unexpectedly.".to_owned())?;
-    let report = finish(&mut board, pass.finish(), lan_result, notice);
+    let report = finish(
+        &mut board,
+        pass.finish(),
+        lan_result,
+        notice,
+        lookup_warning,
+    );
     board.erase(output).map_err(|error| error.to_string())?;
     drop(raw);
     crate::write_device_table(output, &board.finished(&report), &report.warnings)
@@ -111,6 +118,7 @@ fn unwatched<F, Fut>(
     probe: F,
     lan: Lan,
     notice: Option<&'static str>,
+    host_warning: Option<String>,
 ) -> DeviceListReport
 where
     F: Fn(rdx_session::PublicTarget, String) -> Fut,
@@ -123,7 +131,7 @@ where
         board.answer(index, Row::named(device, &names));
     };
     pass.check(probe, answered, std::future::pending());
-    finish(board, pass.finish(), lan.wait(), notice)
+    finish(board, pass.finish(), lan.wait(), notice, host_warning)
 }
 
 /// Draws the board as answers come in, until the checks have ended and the saved LAN
@@ -170,6 +178,7 @@ fn finish(
     mut report: DeviceListReport,
     lan: Option<DeviceListReport>,
     notice: Option<&'static str>,
+    host_warning: Option<String>,
 ) -> DeviceListReport {
     board.note_unfinished();
     match lan {
@@ -182,6 +191,7 @@ fn finish(
     }
     discovery::sort_devices(&mut report.devices);
     report.warnings.extend(notice.map(str::to_owned));
+    report.warnings.extend(host_warning);
     report
 }
 
@@ -246,10 +256,107 @@ impl Lan {
     }
 }
 
+#[cfg(unix)]
+fn wake_pipe() -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let read = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+    let write = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+    Some((read, write))
+}
+
+#[cfg(unix)]
+fn poll_until_input_or_wake(
+    input_fd: libc::c_int,
+    wake_fd: libc::c_int,
+) -> io::Result<Option<i16>> {
+    loop {
+        let mut fds = [
+            libc::pollfd {
+                fd: input_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if fds[1].revents != 0 {
+            return Ok(None);
+        }
+        return Ok(Some(fds[0].revents));
+    }
+}
+
+#[cfg(unix)]
+fn listen_unix(
+    events: mpsc::Sender<Heard>,
+    ended: Arc<AtomicBool>,
+    wake_read: std::os::fd::OwnedFd,
+) {
+    use std::os::fd::AsRawFd;
+    let stdin_fd = io::stdin().as_raw_fd();
+    let wake_fd = wake_read.as_raw_fd();
+    while !ended.load(Ordering::SeqCst) {
+        if matches!(event::poll(Duration::ZERO), Ok(true)) {
+            if is_stop(event::read()) {
+                let _ = events.send(Heard::Stop);
+                return;
+            }
+            continue;
+        }
+        let Ok(Some(revents)) = poll_until_input_or_wake(stdin_fd, wake_fd) else {
+            return;
+        };
+        if ended.load(Ordering::SeqCst) || revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return;
+        }
+        if revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            match event::poll(Duration::from_millis(10)) {
+                Ok(true) if is_stop(event::read()) => {
+                    let _ = events.send(Heard::Stop);
+                    return;
+                }
+                Ok(_) if revents & libc::POLLHUP != 0 => return,
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+fn listen_poll(events: mpsc::Sender<Heard>, ended: Arc<AtomicBool>) {
+    while !ended.load(Ordering::SeqCst) {
+        match event::poll(KEY_WAIT) {
+            Ok(true) if is_stop(event::read()) => {
+                let _ = events.send(Heard::Stop);
+                return;
+            }
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
+}
+
 /// The keys that stop a list, heard on a thread of their own until this is dropped, also in
 /// a panic, which is before the terminal leaves raw mode.
 struct Keys {
     has_ended: Arc<AtomicBool>,
+    #[cfg(unix)]
+    wake_write: Option<std::os::fd::OwnedFd>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -257,26 +364,46 @@ impl Keys {
     fn listen(events: mpsc::Sender<Heard>) -> Self {
         let has_ended = Arc::new(AtomicBool::new(false));
         let ended = has_ended.clone();
-        let thread = thread::spawn(move || {
-            while !ended.load(Ordering::SeqCst) {
-                match event::poll(KEY_WAIT) {
-                    Ok(true) if is_stop(event::read()) => {
-                        let _ = events.send(Heard::Stop);
-                        return;
-                    }
-                    Ok(_) => {}
-                    Err(_) => return,
+        #[cfg(unix)]
+        {
+            if io::stdin().is_terminal() {
+                if let Some((wake_read, wake_write)) = wake_pipe() {
+                    let thread = thread::spawn(move || listen_unix(events, ended, wake_read));
+                    return Self {
+                        has_ended,
+                        wake_write: Some(wake_write),
+                        thread: Some(thread),
+                    };
                 }
             }
-        });
-        let thread = Some(thread);
-        Self { has_ended, thread }
+            let thread = thread::spawn(move || listen_poll(events, ended));
+            Self {
+                has_ended,
+                wake_write: None,
+                thread: Some(thread),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let thread = thread::spawn(move || listen_poll(events, ended));
+            Self {
+                has_ended,
+                thread: Some(thread),
+            }
+        }
     }
 }
 
 impl Drop for Keys {
     fn drop(&mut self) {
         self.has_ended.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        if let Some(wake) = self.wake_write.take() {
+            use std::os::fd::AsRawFd;
+            let byte = [1_u8];
+            let _ = unsafe { libc::write(wake.as_raw_fd(), byte.as_ptr().cast(), 1) };
+            drop(wake);
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -655,7 +782,7 @@ mod tests {
         let names = rdx_devices::device_names::set(&state.0, "tailscale:a", Some("Studio"));
         let mut board = Board::new(&pass, &lan, names.unwrap());
         let probe = |target, node| std::future::ready(Ok(available(target, node)));
-        let report = unwatched(&mut board, pass, probe, lan, None);
+        let report = unwatched(&mut board, pass, probe, lan, None, None);
         let entries = board.finished(&report);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].status, rdx_words::AVAILABLE.full);
@@ -685,9 +812,54 @@ mod tests {
     #[test]
     fn a_lan_check_that_ended_lists_each_saved_computer_once() {
         let mut board = board([false, false, false], &["192.0.2.30"]);
-        let report = finish(&mut board, saved_lan(&[]), Some(saved_lan(&[1])), None);
+        let report = finish(
+            &mut board,
+            saved_lan(&[]),
+            Some(saved_lan(&[1])),
+            None,
+            None,
+        );
         let entries = board.finished(&report);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].notes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn finish_preserves_notice_and_host_lookup_warning_in_order() {
+        let mut board = board([false, false, false], &[]);
+        let report = finish(
+            &mut board,
+            saved_lan(&[]),
+            Some(saved_lan(&[])),
+            Some("Tracked notice."),
+            Some("Host lookup warning.".to_owned()),
+        );
+        assert_eq!(
+            report.warnings,
+            vec![
+                "Tracked notice.".to_owned(),
+                "Host lookup warning.".to_owned()
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wake_pipe_interrupts_poll_without_waiting_for_key_poll_interval() {
+        use std::os::fd::AsRawFd;
+        let (input_read, _input_write) = wake_pipe().unwrap();
+        let (wake_read, wake_write) = wake_pipe().unwrap();
+        let handle = thread::spawn(move || {
+            poll_until_input_or_wake(input_read.as_raw_fd(), wake_read.as_raw_fd())
+        });
+        let started = Instant::now();
+        let byte = [1_u8];
+        assert_eq!(
+            unsafe { libc::write(wake_write.as_raw_fd(), byte.as_ptr().cast(), 1) },
+            1
+        );
+        let result = handle.join().unwrap().unwrap();
+        assert_eq!(result, None);
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 }

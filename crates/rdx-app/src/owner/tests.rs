@@ -21,11 +21,10 @@ use rdx_session::lan::{
 };
 use rdx_session::peer_name::Sharing;
 use rdx_session::{AuthenticatedIntent, DesktopService, Features, HostInstance, Session};
-#[cfg(not(feature = "bindings"))]
-use rdx_viewer_core::facade::DisplayList;
 use rdx_viewer_core::facade::{
-    AudioState, ClipboardEvent, CursorEvent, EndedReason, FailReason, InputState, PathInfo,
-    QualityNotice, QualityStatus, SessionState, SessionStats,
+    AppWindow, AudioState, ClipboardEvent, CursorEvent, DisplayList, DisplaySwitch, EndedReason,
+    FailReason, InputState, MicUiState, PathInfo, QualityNotice, QualityStatus, SessionState,
+    SessionStats,
 };
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::net::UnixStream;
@@ -36,20 +35,15 @@ use tokio::time::Instant;
 
 const CODE: &[u8; 8] = b"ABCD2345";
 
-/// The pairing library turns a third password computation away as busy, and a host's store
-/// and a pairing each make some, so the tests with a host end take turns.
 static HOSTS: Mutex<()> = Mutex::new(());
 
 fn until() -> Instant {
     Instant::now() + WAIT
 }
 
-/// A window's session events: the states, and the host's display lists, as the shell would
-/// see them.
 #[derive(Default)]
 struct Seen {
     states: Mutex<Vec<SessionState>>,
-    #[cfg(not(feature = "bindings"))]
     lists: Mutex<Vec<DisplayList>>,
     changed: Condvar,
 }
@@ -68,9 +62,6 @@ impl Seen {
         self.states.lock().unwrap().clone()
     }
 
-    /// The ids of the displays in the first list that named any (the core also gives the
-    /// empty list it holds before the host answers), once there is one.
-    #[cfg(not(feature = "bindings"))]
     fn first_listed_ids(&self) -> Option<Vec<u8>> {
         let deadline = until();
         while Instant::now() < deadline {
@@ -98,10 +89,12 @@ impl SessionEvents for Seen {
     fn on_quality(&self, _status: QualityStatus) {}
     fn on_notice(&self, _notice: Option<QualityNotice>) {}
     fn on_audio(&self, _state: AudioState) {}
-    #[cfg(not(feature = "bindings"))]
     fn on_displays(&self, list: DisplayList) {
         self.lists.lock().unwrap().push(list);
     }
+    fn on_display_switched(&self, _switch: DisplaySwitch) {}
+    fn on_app_window(&self, _window: AppWindow) {}
+    fn on_mic(&self, _state: MicUiState) {}
 }
 
 /// A host end on loopback, on a runtime of its own: it pairs with the code [`CODE`], admits
@@ -606,7 +599,6 @@ fn the_app_the_open_named_reaches_the_window_that_takes_the_session() {
 
 /// The host's list of displays reaches the window's own events, not only the session's
 /// state: without it a window opened through the owner has no list to show.
-#[cfg(not(feature = "bindings"))]
 #[test]
 fn the_hosts_display_list_reaches_the_events_of_the_window_that_takes_the_session() {
     let offers = Features::new(vec![rdx_session::FEATURE_DISPLAYS.to_owned()]).unwrap();

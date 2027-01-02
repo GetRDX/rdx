@@ -222,6 +222,7 @@ final class SessionModel {
     /// The saved choice to send the system's own keys to the remote computer in full screen.
     var isSystemShortcutsOn = true
     var openPopover: PillPopover?
+    var screenVisibleHeight: Double?
     var latched: Set<LatchedModifier> = []
     /// Raised by the chord: the pill takes the keyboard.
     var focusRequest = 0

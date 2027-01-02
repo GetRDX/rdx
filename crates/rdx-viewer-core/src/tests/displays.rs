@@ -173,22 +173,20 @@ fn a_switch_holds_input_until_the_new_display_is_shown_and_ready_follows_its_fra
     let selects: Vec<_> = host.seen.display_selects();
     let chosen: Vec<_> = selects.iter().map(|(_, select)| select.display).collect();
     assert_eq!(chosen, [2], "one choice, and none of the display shown");
-    if cfg!(not(feature = "bindings")) {
-        let reasons: Vec<_> = switches(&viewer)
-            .iter()
-            .map(|switch| (switch.display, switch.reason, switch.refused))
-            .collect();
-        assert_eq!(
-            reasons,
-            [
-                (Some(1), DisplayReason::Start, None),
-                (Some(2), DisplayReason::Requested, None)
-            ]
-        );
-        let lists = viewer.seen.displays.lock().unwrap().clone();
-        assert!(lists.iter().any(|list| list.switching));
-        assert_eq!(lists.last(), Some(&viewer.session.displays()));
-    }
+    let reasons: Vec<_> = switches(&viewer)
+        .iter()
+        .map(|switch| (switch.display, switch.reason, switch.refused))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            (Some(1), DisplayReason::Start, None),
+            (Some(2), DisplayReason::Requested, None)
+        ]
+    );
+    let lists = viewer.seen.displays.lock().unwrap().clone();
+    assert!(lists.iter().any(|list| list.switching));
+    assert_eq!(lists.last(), Some(&viewer.session.displays()));
     assert_eq!(viewer.session.told(), None);
     let lines: Vec<_> = viewer
         .lines()
@@ -219,13 +217,11 @@ fn a_host_without_the_feature_is_asked_for_no_display() {
         viewer.session.select_display(2),
         Err(DisplayError::HostUnsupported)
     );
-    if cfg!(not(feature = "bindings")) {
-        wait_for("the list given to the shell", || {
-            let given = viewer.seen.displays.lock().unwrap();
-            let last = given.last().map(|list| list.availability);
-            last == Some(DisplayAvailability::HostUnsupported)
-        });
-    }
+    wait_for("the list given to the shell", || {
+        let given = viewer.seen.displays.lock().unwrap();
+        let last = given.last().map(|list| list.availability);
+        last == Some(DisplayAvailability::HostUnsupported)
+    });
     assert_eq!(
         viewer.session.told().as_deref(),
         Some("That computer does not offer a choice of displays. Showing its main display.")
@@ -322,15 +318,13 @@ fn an_unplugged_display_falls_back_to_the_main_one_and_the_session_says_so() {
     let ready_at = host.seen.display_readies()[1].0;
     control_after(&viewer, &host, ready_at, "control after the fallback");
     assert_eq!(viewer.session.state(), SessionState::Presenting);
-    if cfg!(not(feature = "bindings")) {
-        let last = switches(&viewer).last().copied();
-        let removed = DisplaySwitch {
-            display: Some(1),
-            reason: DisplayReason::DisplayRemoved,
-            refused: None,
-        };
-        assert_eq!(last, Some(removed));
-    }
+    let last = switches(&viewer).last().copied();
+    let removed = DisplaySwitch {
+        display: Some(1),
+        reason: DisplayReason::DisplayRemoved,
+        refused: None,
+    };
+    assert_eq!(last, Some(removed));
 }
 
 /// `StartOptions::display`: the n-th display of the host's first list is asked for as soon
@@ -403,14 +397,12 @@ fn a_host_with_no_display_to_show_is_sent_no_ready_and_input_stays_paused() {
     );
     assert_eq!(viewer.seen.input().last(), Some(&InputState::Paused));
     assert_eq!(viewer.session.state(), SessionState::Presenting);
-    if cfg!(not(feature = "bindings")) {
-        let none = DisplaySwitch {
-            display: None,
-            reason: DisplayReason::DisplayRemoved,
-            refused: None,
-        };
-        assert_eq!(switches(&viewer).last().copied(), Some(none));
-    }
+    let none = DisplaySwitch {
+        display: None,
+        reason: DisplayReason::DisplayRemoved,
+        refused: None,
+    };
+    assert_eq!(switches(&viewer).last().copied(), Some(none));
 }
 
 /// A choice the host never answers is given up 3 s after it was made, as a display the host
@@ -432,14 +424,12 @@ fn a_choice_the_host_never_answers_is_given_up_after_three_seconds() {
     );
     assert_eq!(viewer.session.state(), SessionState::Presenting);
     assert_eq!(host.seen.display_selects().len(), 1);
-    if cfg!(not(feature = "bindings")) {
-        let given_up = DisplaySwitch {
-            display: Some(1),
-            reason: DisplayReason::Start,
-            refused: Some(DisplayRefusal::CaptureFailed),
-        };
-        assert_eq!(switches(&viewer).last().copied(), Some(given_up));
-    }
+    let given_up = DisplaySwitch {
+        display: Some(1),
+        reason: DisplayReason::Start,
+        refused: Some(DisplayRefusal::CaptureFailed),
+    };
+    assert_eq!(switches(&viewer).last().copied(), Some(given_up));
 }
 
 /// Switches to display 2 under a presenter of `behaviour`, and waits for the switch's end:

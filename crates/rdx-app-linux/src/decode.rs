@@ -350,6 +350,7 @@ pub enum Picture {
 }
 
 impl Picture {
+    #[cfg(test)]
     pub fn cpu(width: u32, height: u32, planes: Vec<u8>, colour: Colour) -> Self {
         Self::Cpu(Nv12 {
             width,

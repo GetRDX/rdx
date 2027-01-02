@@ -8,10 +8,14 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(all(unix, feature = "media"))]
+pub(super) use unix::is_held_elsewhere;
 #[cfg(unix)]
-pub(super) use unix::{is_held_elsewhere, set_deadline, Holding, Place, Stream};
+pub(super) use unix::{set_deadline, Holding, Place, Stream};
+#[cfg(all(windows, feature = "media"))]
+pub(super) use windows::is_held_elsewhere;
 #[cfg(windows)]
-pub(super) use windows::{is_held_elsewhere, set_deadline, Holding, Place, Stream};
+pub(super) use windows::{set_deadline, Holding, Place, Stream};
 
 use rdx_control::client_owner::OwnerInstance;
 use rdx_control::viewer;

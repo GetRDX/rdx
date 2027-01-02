@@ -129,6 +129,7 @@ struct ScreenState {
     /// Frames the source encoded: each carries its count after the colour, so a page can tell a
     /// delta whose predecessor it never got.
     encoded: u32,
+    key_asks: u32,
 }
 
 #[derive(Clone, Default)]
@@ -153,6 +154,10 @@ impl Screen {
 
     fn rates(&self) -> Vec<VideoRate> {
         self.0.lock().unwrap().rates.clone()
+    }
+
+    fn key_asks(&self) -> u32 {
+        self.0.lock().unwrap().key_asks
     }
 }
 
@@ -228,6 +233,9 @@ impl VideoSource for Painter {
     fn submit(&mut self, _: (u16, u16), _: VideoCodec, key: bool) -> Result<(), VideoFault> {
         let wake = {
             let mut screen = self.screen.0.lock().unwrap();
+            if key {
+                screen.key_asks += 1;
+            }
             let key = key && !screen.deltas_only;
             let mut annex_b = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
             annex_b.extend_from_slice(&screen.colour);
@@ -788,9 +796,13 @@ async fn stalled_and_answered(deltas_only: bool) -> (Host, Minted, Page) {
 
 /// The probe's PONGs, a PING's interval at a time, enough for a pass; the video frames that came
 /// on the stream meanwhile.
-async fn answer_the_probe(page: &mut Page) -> usize {
+async fn answer_the_probe(page: &mut Page, screen: &Screen) -> usize {
+    let before = screen.key_asks();
     let mut stream_videos = 0;
-    for _ in 0..12 {
+    for _ in 0..50 {
+        if screen.key_asks() > before {
+            return stream_videos;
+        }
         page.manual.advance(Duration::from_millis(20));
         loop {
             match page.next().await {
@@ -803,6 +815,7 @@ async fn answer_the_probe(page: &mut Page) -> usize {
             }
         }
     }
+    assert!(screen.key_asks() > before, "the probe never passed");
     stream_videos
 }
 
@@ -1082,8 +1095,8 @@ async fn a_pass_switches_video_to_datagrams_past_a_stalled_stream() {
 /// attempt with OVER `host`, which counts no fallback, so the next HELLO is answered at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pass_with_no_key_frame_waits_for_the_stream_and_counts_no_fallback() {
-    let (_host, _minted, mut page) = stalled_and_answered(true).await;
-    let mut stream_videos = answer_the_probe(&mut page).await;
+    let (host, _minted, mut page) = stalled_and_answered(true).await;
+    let mut stream_videos = answer_the_probe(&mut page, &host.screen).await;
     page.manual.advance(Duration::from_millis(1_100));
     let ended = loop {
         match page.next().await {

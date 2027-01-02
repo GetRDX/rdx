@@ -75,7 +75,7 @@ impl Account {
         let mut used_bytes = 0;
         for row in self.rows(USAGE, now)? {
             let period = row["period_start"].as_str();
-            let period = period.and_then(rdx_guest_link::rfc3339::unix_seconds);
+            let period = period.and_then(rdx_control::rfc3339::unix_seconds);
             let bytes = row["bytes"].as_u64();
             let (Some(period), Some(bytes)) = (period, bytes) else {
                 return Err(Lock::Unchecked);
@@ -139,7 +139,7 @@ fn parse_entitlement(row: &Value) -> Option<Entitlement> {
     let time = |field: &str| {
         row[field]
             .as_str()
-            .and_then(rdx_guest_link::rfc3339::unix_seconds)
+            .and_then(rdx_control::rfc3339::unix_seconds)
     };
     let tier = match row["tier"].as_str() {
         Some("standard") => Some(Tier::Standard),

@@ -7,7 +7,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -22,7 +22,10 @@ use crate::protocol::{
 };
 use crate::replay::bounded_pane_capture;
 use crate::server::{server_epoch, ServerIdentity};
-use crate::socket::{random_identifier, resolve_default_server, same_server};
+use crate::socket::{
+    random_identifier, resolve_default_server, same_server, server_header_format, socket_matches,
+    verify_known_server, verify_server_header,
+};
 use crate::tmux::Tmux;
 use crate::topology::{parse_topology, topology_format};
 use crate::version::check_version_output;
@@ -67,7 +70,7 @@ where
     R: Read + Send + 'static,
     W: Write + AsRawFd,
 {
-    let mut writer = FrameWriter { output };
+    let mut writer = FrameWriter::new(output);
     let (label, tmux_status) = read_tmux_version(&options.tmux);
     let ready = Frame::Ready(ReadyFrame {
         helper_version: options.helper_version.clone(),
@@ -143,30 +146,109 @@ trait Output: Write + AsRawFd {}
 
 impl<T: Write + AsRawFd> Output for T {}
 
+struct PipeWriter {
+    jobs: Option<mpsc::SyncSender<Vec<u8>>>,
+    replies: mpsc::Receiver<io::Result<()>>,
+    handle: Option<thread::JoinHandle<()>>,
+    timed_out: bool,
+}
+
+impl PipeWriter {
+    fn new(fd: RawFd) -> io::Result<Self> {
+        let dup_fd = unsafe { libc::dup(fd) };
+        if dup_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+        let (jobs_tx, jobs_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (replies_tx, replies_rx) = mpsc::channel::<io::Result<()>>();
+        let handle = thread::spawn(move || {
+            let raw = owned.as_raw_fd();
+            while let Ok(bytes) = jobs_rx.recv() {
+                let result = write_all_blocking(raw, &bytes);
+                let failed = result.is_err();
+                if replies_tx.send(result).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            jobs: Some(jobs_tx),
+            replies: replies_rx,
+            handle: Some(handle),
+            timed_out: false,
+        })
+    }
+
+    fn write_all_until(&mut self, bytes: Vec<u8>, deadline: Instant) -> io::Result<()> {
+        if self.timed_out {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let Some(jobs) = self.jobs.as_ref() else {
+            return Err(io::Error::other("stdout write stopped"));
+        };
+        if jobs.send(bytes).is_err() {
+            return Err(io::Error::other("stdout write stopped"));
+        }
+        match self
+            .replies
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                self.timed_out = true;
+                Err(io::ErrorKind::TimedOut.into())
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("stdout write stopped")),
+        }
+    }
+}
+
+impl Drop for PipeWriter {
+    fn drop(&mut self) {
+        self.jobs.take();
+        if !self.timed_out {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 struct FrameWriter<W> {
+    pipe: Option<PipeWriter>,
+    is_socket: bool,
     output: W,
 }
 
 impl<W: Output> FrameWriter<W> {
+    fn new(output: W) -> Self {
+        let is_socket = is_socket(output.as_raw_fd());
+        Self {
+            pipe: None,
+            is_socket,
+            output,
+        }
+    }
+
     fn send(&mut self, frame: &Frame) -> Outcome {
         let encoded = encode_frame(frame).map_err(protocol_failure)?;
-        write_all_until(
-            &self.output,
-            &encoded,
-            Instant::now() + OUTPUT_WRITE_DEADLINE,
-        )
-        .map_err(Failure::Output)
+        self.write_bytes_until(&encoded, Instant::now() + OUTPUT_WRITE_DEADLINE)
+            .map_err(Failure::Output)
     }
-}
 
-/// Stdin and stdout on an SSH exec channel with no pty are one open file. Setting
-/// `O_NONBLOCK` on stdout would make the next read return `EAGAIN` and end the helper.
-fn write_all_until(output: &impl Output, bytes: &[u8], deadline: Instant) -> io::Result<()> {
-    let fd = output.as_raw_fd();
-    if is_socket(fd) {
-        send_all_until(fd, bytes, deadline)
-    } else {
-        write_all_on_thread(fd, bytes, deadline)
+    fn write_bytes_until(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+        let fd = self.output.as_raw_fd();
+        if self.is_socket {
+            return send_all_until(fd, bytes, deadline);
+        }
+        if self.pipe.is_none() {
+            self.pipe = Some(PipeWriter::new(fd)?);
+        }
+        self.pipe
+            .as_mut()
+            .expect("pipe writer initialized")
+            .write_all_until(bytes.to_vec(), deadline)
     }
 }
 
@@ -206,20 +288,6 @@ fn send_all_until(fd: RawFd, mut bytes: &[u8], deadline: Instant) -> io::Result<
         return Err(error);
     }
     Ok(())
-}
-
-/// A timeout leaves that thread blocked; the caller must not write the fd again.
-fn write_all_on_thread(fd: RawFd, bytes: &[u8], deadline: Instant) -> io::Result<()> {
-    let bytes = bytes.to_vec();
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = sender.send(write_all_blocking(fd, &bytes));
-    });
-    match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(result) => result,
-        Err(RecvTimeoutError::Timeout) => Err(io::ErrorKind::TimedOut.into()),
-        Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("stdout write stopped")),
-    }
 }
 
 fn write_all_blocking(fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
@@ -699,6 +767,7 @@ struct Session {
     epoch: String,
     revision: u64,
     socket: Option<ServerIdentity>,
+    server_pid: Option<String>,
     workspaces: Vec<WorkspaceDescriptor>,
     /// The JSON of the last snapshot's workspaces, to emit a snapshot only on change.
     fingerprint: Option<String>,
@@ -712,6 +781,7 @@ impl Session {
             epoch: random_identifier()?,
             revision: revision_floor(0)?,
             socket: None,
+            server_pid: None,
             workspaces: Vec::new(),
             fingerprint: None,
             request_epoch: None,
@@ -854,6 +924,48 @@ impl Session {
         }))
     }
 
+    fn try_query_known_topology(
+        &self,
+        tmux: &Tmux,
+        known: &ServerIdentity,
+    ) -> Result<Option<Vec<WorkspaceDescriptor>>, Failure> {
+        if !socket_matches(known) {
+            return Ok(None);
+        }
+        let header = server_header_format();
+        let format = topology_format();
+        let listed = tmux.on_socket(
+            &known.path,
+            &[
+                "display-message",
+                "-p",
+                &header,
+                ";",
+                "list-panes",
+                "-a",
+                "-F",
+                &format,
+            ],
+            true,
+        )?;
+        let lines = output_lines(&listed.stdout);
+        let Some((first, rest)) = lines.split_first() else {
+            return Ok(None);
+        };
+        if !verify_server_header(first, known, self.server_pid.as_deref()) {
+            return Ok(None);
+        }
+        if !socket_matches(known) {
+            return Ok(None);
+        }
+        if !listed.success {
+            return Err(
+                HelperError::new("tmux_command_failed", "tmux rejected the command").into(),
+            );
+        }
+        Ok(Some(parse_topology(rest)?))
+    }
+
     /// The default server's topology, checking that the server did not change while it was
     /// read; a changed server rotates the epoch first.
     fn query_topology<W: Output>(
@@ -861,21 +973,20 @@ impl Session {
         tmux: &Tmux,
         out: &mut FrameWriter<W>,
     ) -> Result<Vec<WorkspaceDescriptor>, Failure> {
-        for _ in 0..TOPOLOGY_ATTEMPTS {
-            let Some(resolved) = resolve_default_server(tmux)? else {
-                self.replace_socket(out, None)?;
-                return Ok(Vec::new());
-            };
-            self.replace_socket(out, Some(resolved.clone()))?;
-            let format = topology_format();
-            let listed =
-                tmux.on_socket(&resolved.path, &["list-panes", "-a", "-F", &format], false)?;
-            let workspaces = parse_topology(&output_lines(&listed.stdout))?;
-            let rechecked = resolve_default_server(tmux)?;
-            if same_server(Some(&resolved), rechecked.as_ref()) {
+        if let Some(known) = self.socket.clone() {
+            if let Some(workspaces) = self.try_query_known_topology(tmux, &known)? {
                 return Ok(workspaces);
             }
-            self.replace_socket(out, rechecked)?;
+        }
+        for _ in 0..TOPOLOGY_ATTEMPTS {
+            let Some(resolved) = resolve_default_server(tmux)? else {
+                self.replace_socket(out, None, None)?;
+                return Ok(Vec::new());
+            };
+            self.replace_socket(out, Some(resolved.identity.clone()), resolved.pid.clone())?;
+            if let Some(workspaces) = self.try_query_known_topology(tmux, &resolved.identity)? {
+                return Ok(workspaces);
+            }
         }
         Err(HelperError::new(
             "server_changed",
@@ -890,8 +1001,9 @@ impl Session {
         &mut self,
         out: &mut FrameWriter<W>,
         next: Option<ServerIdentity>,
+        next_pid: Option<String>,
     ) -> Outcome {
-        if same_server(self.socket.as_ref(), next.as_ref()) {
+        if same_server(self.socket.as_ref(), next.as_ref()) && self.server_pid == next_pid {
             return Ok(());
         }
         if self.socket.is_some() {
@@ -913,6 +1025,7 @@ impl Session {
         };
         self.revision = revision_floor(self.revision)?;
         self.socket = next;
+        self.server_pid = next_pid;
         self.workspaces.clear();
         self.fingerprint = None;
         Ok(())
@@ -1045,9 +1158,16 @@ impl Session {
         let known = self.socket.clone().ok_or_else(|| {
             HelperError::new("server_not_found", "No default tmux server is running")
         })?;
+        if verify_known_server(tmux, &known, self.server_pid.as_deref())? {
+            return Ok(known);
+        }
         let resolved = resolve_default_server(tmux)?;
-        if !same_server(Some(&known), resolved.as_ref()) {
-            self.replace_socket(out, resolved)?;
+        let (next, next_pid) = match resolved {
+            Some(server) => (Some(server.identity), server.pid),
+            None => (None, None),
+        };
+        if !same_server(Some(&known), next.as_ref()) || next_pid != self.server_pid {
+            self.replace_socket(out, next, next_pid)?;
             return Err(server_changed().into());
         }
         Ok(known)
@@ -1115,13 +1235,11 @@ mod tests {
                 Err(error) => panic!("{error}"),
             }
         }
+        let mut frame_writer = FrameWriter::new(writer);
         let started = Instant::now();
-        let error = write_all_until(
-            &writer,
-            b"more",
-            Instant::now() + Duration::from_millis(200),
-        )
-        .expect_err("a full socket accepts no more bytes");
+        let error = frame_writer
+            .write_bytes_until(b"more", Instant::now() + Duration::from_millis(200))
+            .expect_err("a full socket accepts no more bytes");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(100), "{elapsed:?}");
@@ -1152,13 +1270,11 @@ mod tests {
             }
         }
         assert_eq!(unsafe { libc::fcntl(ends[1], libc::F_SETFL, flags) }, 0);
+        let mut frame_writer = FrameWriter::new(writer);
         let started = Instant::now();
-        let error = write_all_until(
-            &writer,
-            b"more",
-            Instant::now() + Duration::from_millis(200),
-        )
-        .expect_err("a full pipe accepts no more bytes");
+        let error = frame_writer
+            .write_bytes_until(b"more", Instant::now() + Duration::from_millis(200))
+            .expect_err("a full pipe accepts no more bytes");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(100), "{elapsed:?}");
@@ -1166,13 +1282,46 @@ mod tests {
         let left = unsafe { libc::fcntl(ends[1], libc::F_GETFL) };
         assert_eq!(left & libc::O_NONBLOCK, flags & libc::O_NONBLOCK);
         drop(reader);
-        drop(writer);
+        drop(frame_writer);
+    }
+
+    #[test]
+    fn a_pipe_frame_writer_reuses_one_persistent_thread_across_frames() {
+        let mut ends = [0; 2];
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        let mut reader = unsafe { std::fs::File::from_raw_fd(ends[0]) };
+        let writer = unsafe { std::fs::File::from_raw_fd(ends[1]) };
+        let mut frame_writer = FrameWriter::new(writer);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        frame_writer
+            .write_bytes_until(b"first\n", deadline)
+            .unwrap();
+        let first_id = frame_writer
+            .pipe
+            .as_ref()
+            .and_then(|pipe| pipe.handle.as_ref())
+            .map(|handle| handle.thread().id())
+            .expect("persistent writer thread");
+        frame_writer
+            .write_bytes_until(b"second\n", deadline)
+            .unwrap();
+        let second_id = frame_writer
+            .pipe
+            .as_ref()
+            .and_then(|pipe| pipe.handle.as_ref())
+            .map(|handle| handle.thread().id())
+            .expect("persistent writer thread");
+        assert_eq!(first_id, second_id);
+        drop(frame_writer);
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "first\nsecond\n");
     }
 
     #[test]
     fn fatal_request_error_stops_rpc_loop_without_processing_later_requests() {
         let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut out = FrameWriter { output: writer };
+        let mut out = FrameWriter::new(writer);
         let mut server = Server {
             options: Options {
                 tmux: Tmux::new(
@@ -1241,7 +1390,7 @@ mod tests {
         std::fs::set_permissions(&fake_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut out = FrameWriter { output: writer };
+        let mut out = FrameWriter::new(writer);
         let mut server = Server {
             options: Options {
                 tmux: Tmux::new(fake_tmux, Duration::from_secs(2)),
@@ -1254,6 +1403,7 @@ mod tests {
                 epoch: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
                 revision: MAX_REVISION,
                 socket: None,
+                server_pid: None,
                 workspaces: Vec::new(),
                 fingerprint: None,
                 request_epoch: None,

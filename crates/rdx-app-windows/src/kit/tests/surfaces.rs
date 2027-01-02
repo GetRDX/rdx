@@ -311,3 +311,47 @@ fn a_control_with_no_room_draws_nothing() {
     kit.add_text(group, text_spec("Held")).unwrap();
     assert!(matches!(kit.draw().as_slice(), [DrawOp::Text { text, .. }] if text == "Held"));
 }
+
+#[test]
+fn flush_short_circuits_when_clean_and_reuses_snapshot() {
+    let mut kit = kit();
+    let _ = button(&mut kit, "Go", 10.0);
+    let first = kit.flush();
+    assert!(first.repaint);
+    let second = kit.flush();
+    assert!(!second.repaint);
+    assert!(second.automation.is_empty());
+    assert!(std::sync::Arc::ptr_eq(&first.snapshot, &second.snapshot));
+}
+
+#[test]
+fn draw_subtree_includes_hint_only_for_the_subtree_holding_the_hinted_control() {
+    let mut kit = kit();
+    let near = kit.add_panel(kit.root(), panel_spec("Near", 10.0)).unwrap();
+    let far = kit.add_panel(kit.root(), panel_spec("Far", 200.0)).unwrap();
+    let locked = kit
+        .add_button(
+            near,
+            ButtonSpec::new(
+                "Locked",
+                Content::Text("Locked".into()),
+                Rect::new(14.0, 14.0, 60.0, 28.0),
+            ),
+        )
+        .unwrap();
+    kit.set_enabled(locked, false).unwrap();
+    kit.set_hint(locked, Some("Unavailable".into())).unwrap();
+    let over = centre(&mut kit, ElementRef::control(locked));
+    kit.pointer(PointerEvent::Move(over));
+
+    assert!(kit
+        .draw_subtree(near)
+        .iter()
+        .any(|op| matches!(op, DrawOp::Paragraph { text, .. } if text == "Unavailable")));
+    assert!(kit.subtree_hint_rect(near).is_some());
+    assert!(!kit
+        .draw_subtree(far)
+        .iter()
+        .any(|op| matches!(op, DrawOp::Paragraph { text, .. } if text == "Unavailable")));
+    assert!(kit.subtree_hint_rect(far).is_none());
+}

@@ -22,11 +22,12 @@ mod bindings;
 pub mod instance;
 pub mod interface_launch;
 pub mod look;
+#[cfg(feature = "media")]
 pub mod owner;
 pub mod prefs;
 pub mod services;
 pub mod settings;
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(test, feature = "media", any(target_os = "macos", target_os = "linux")))]
 mod test_support;
 
 #[cfg(feature = "bindings")]
@@ -34,8 +35,6 @@ uniffi::setup_scaffolding!();
 
 pub use services::{platform, PlatformError};
 
-/// Reinstalls the RDX app in-process for `app_pid` via `rdx-ops`, returning whether the repair
-/// succeeded.
 pub fn repair_app(app_pid: Option<u32>) -> bool {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
@@ -48,9 +47,7 @@ pub fn repair_app(app_pid: Option<u32>) -> bool {
     }
 }
 
-/// Handles the internal macOS clipboard worker mode before any AppKit startup.
-/// The shell must exit immediately when this returns true. A normal launch returns false.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "media"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn rdx_app_clipboard_worker() -> bool {
     let mut arguments = std::env::args_os().skip(1);
@@ -60,8 +57,6 @@ pub extern "C" fn rdx_app_clipboard_worker() -> bool {
         return false;
     }
     let _ = rdx_clipboard::run();
-    // The shell exits right after this returns, without Rust's own exit: what the worker
-    // wrote is flushed here, or its last answer could stay in the buffer.
     let _ = std::io::Write::flush(&mut std::io::stdout());
     true
 }

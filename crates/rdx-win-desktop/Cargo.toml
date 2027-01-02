@@ -8,21 +8,19 @@ repository.workspace = true
 publish = false
 
 [features]
-test-input = []
+default = ["capture"]
+capture = ["dep:flate2", "dep:rdx-input", "dep:windows-sys"]
+test-input = ["capture"]
 
 [dependencies]
-flate2 = "=1.1.10"
-rdx-input = { path = "../rdx-input" }
+flate2 = { version = "=1.1.10", optional = true }
+rdx-input = { path = "../rdx-input", optional = true }
 
 [build-dependencies]
 cc = "1"
 
-# The feature list for the Windows Direct host (step 5) is fixed here, in one place, so no later unit
-# edits it. windows-sys has functions, structs and constants but no COM interface calls, so the
-# loopback capture of unit 8a keeps its WASAPI calls in C++ and may use these for what its Rust
-# wrapper needs: the activation parameters, the format and buffer flags, event handles and the QPC.
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.61", optional = true, features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_KernelStreaming",
@@ -33,6 +31,14 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_System_Variant",
 ] }
+
+[[example]]
+name = "loopback-probe"
+required-features = ["capture"]
+
+[[example]]
+name = "windows-direct-encoder-probe"
+required-features = ["capture"]
 
 [[example]]
 name = "windows-desktop-smoke"

@@ -677,12 +677,23 @@ impl Kit {
     /// Publishes the new automation snapshot and says what changed. Called by the window
     /// after every call into the kit.
     pub fn flush(&mut self) -> Flush {
+        if !self.dirty && self.pending_events.is_empty() {
+            let now = self.window_active.then(|| {
+                self.snapshot
+                    .focus()
+                    .unwrap_or_else(|| self.snapshot.root())
+            });
+            if now == self.told_focus {
+                return Flush {
+                    automation: Vec::new(),
+                    repaint: false,
+                    snapshot: Arc::clone(&self.snapshot),
+                };
+            }
+        }
         let new = Arc::new(self.build_snapshot());
         let mut automation = diff(&self.snapshot, &new);
         automation.append(&mut self.pending_events);
-        // A window that holds the keyboard with no control focused is itself the focus.
-        // The window answers WM_GETOBJECT with this provider, so a screen reader ignores
-        // the system's focus events for it and waits to be told here.
         let now = self
             .window_active
             .then(|| new.focus().unwrap_or_else(|| new.root()));

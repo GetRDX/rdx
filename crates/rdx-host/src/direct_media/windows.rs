@@ -11,7 +11,7 @@
 use super::{
     DirectCapture, Encoder, Fault, MAX_EXPECTED_FPS, MAX_QP, START_BITRATE_BPS, START_EXPECTED_FPS,
 };
-use rdx_direct_media::host::{EncodedFrame, FrameSink};
+use rdx_direct_media::host::{EncodedFrameMeta, FrameSink};
 use rdx_direct_media::{CodecSet, VideoCodec};
 use rdx_host::media_primitives::sender_wait::SenderWake;
 use rdx_win_desktop::direct_encoder::{
@@ -368,20 +368,22 @@ fn new_encoder(
         },
         Box::new(move |output| {
             let encoded_bytes = output.data.len() as u64;
-            let is_accepted = output_sink.submit(EncodedFrame {
-                data: output.data.to_vec(),
-                codec: if output.is_hevc444 {
-                    VideoCodec::Hevc444
-                } else {
-                    wire_codec(output.codec)
+            let is_accepted = output_sink.submit_slice(
+                output.data,
+                EncodedFrameMeta {
+                    codec: if output.is_hevc444 {
+                        VideoCodec::Hevc444
+                    } else {
+                        wire_codec(output.codec)
+                    },
+                    key: output.key,
+                    recovery: output.recovery,
+                    capture_us: output.capture_us,
+                    encoded_us: output.encoded_us,
+                    width: output.width,
+                    height: output.height,
                 },
-                key: output.key,
-                recovery: output.recovery,
-                capture_us: output.capture_us,
-                encoded_us: output.encoded_us,
-                width: output.width,
-                height: output.height,
-            });
+            );
             if is_accepted {
                 output_capture.accepted(rdx_direct_media::now_us(), encoded_bytes);
                 if let Some(host) = host.upgrade() {

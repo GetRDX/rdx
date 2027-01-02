@@ -18,7 +18,7 @@ enum FullScreenAtOpen {
 ///
 /// Callbacks arrive on the core's threads, and also on the shell's own thread inside `key()`
 /// and `pointer()`: each only hands off to the main queue, and none waits for it.
-final class SessionEventsBridge: SessionEvents {
+final class SessionEventsBridge: SessionEvents, @unchecked Sendable {
     @MainActor weak var window: SessionWindow?
 
     func onState(state: SessionState) {
@@ -53,18 +53,23 @@ final class SessionEventsBridge: SessionEvents {
         DispatchQueue.main.async { [weak self] in self?.window?.received(notice: notice) }
     }
 
-    /// The window reads the core's state when it gets there, not the event's: an event queued
-    /// before a later change would put the older state back.
     func onAudio(state: AudioState) {
         DispatchQueue.main.async { [weak self] in self?.window?.audioChanged() }
     }
-}
 
-/// Where the session's microphone forwarding state reports. Hands off to the main queue.
-final class SessionMicEventsBridge: MicEvents, @unchecked Sendable {
-    @MainActor weak var window: SessionWindow?
+    func onDisplays(list: DisplayList) {
+        DispatchQueue.main.async { [weak self] in self?.window?.displaysChanged() }
+    }
 
-    func onMicState(state: MicUiState) {
+    func onDisplaySwitched(switch displaySwitch: DisplaySwitch) {
+        DispatchQueue.main.async { [weak self] in self?.window?.displaySwitched() }
+    }
+
+    func onAppWindow(window appWindow: AppWindow) {
+        DispatchQueue.main.async { [weak self] in self?.window?.appWindowChanged() }
+    }
+
+    func onMic(state: MicUiState) {
         DispatchQueue.main.async { [weak self] in self?.window?.micStateChanged(eventState: state) }
     }
 }
@@ -134,25 +139,24 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
     private let pillMachine: Toolbar
     private let cursors = CursorShapes()
     private var bridge: SessionEventsBridge?
-    private var micBridge: SessionMicEventsBridge?
     private var inputMonitor: AudioInputMonitor?
     private var micRequestGeneration: UInt64 = 0
+    private var deviceRefreshGeneration: UInt64 = 0
+    private var soundGeneration: UInt64 = 0
     private var awaitingMicStart = false
     private var pendingVoiceCommand = false
     private var isHoldingMicChord = false
     private var services: PlatformServices?
     private var settings: Settings?
-    /// Saves a choice made in the session, reading the file again right before it writes.
     private var writer: SettingsWriter?
     private var session: ViewerSession?
     private var sink: OpaquePointer?
     private var handle: OpaquePointer?
-    /// The session's sound output, from the moment the host settled `audio` until the
-    /// session ends or the window lets go of it.
     private var sound: SoundOutput?
-    /// A session's output is started once: one that could not start is not tried again.
     private var hasStartedSound = false
     private var picture: NSSize?
+    private var lastPresenterLayout: NSRect?
+    private var lastViewport: (width: UInt16, height: UInt16)?
     private var state: SessionState = .connecting
     private var stateSince = Monotonic.nowMs()
     private var cardRefreshAt: UInt64?
@@ -160,13 +164,8 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
     private var latch = LatchedKeys()
     private var toastRules = ToastRules()
     private var toastContent: ToastContent?
-    /// The notice the toast shows, so that its close button can silence it.
     private var shownNotice: QualityNotice?
-    /// The display sentence the toast last showed: the core keeps a sentence until the next
-    /// picture, and it is shown once.
     private var toldDisplaySentence: String?
-    /// While a display switch is in flight, poll displays briefly until settled (nil when idle).
-    private var displaySwitchUntil: UInt64?
     /// What the next session of this window starts with: the flags first, then, once a person
     /// changed a setting here, what they chose, so that Try Again keeps it.
     private var startQuality: QualityFlags
@@ -231,16 +230,8 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
     /// A press that began in the remote title bar and goes to the video, also where the window's
     /// own hidden title bar would take it.
     private var isRoutingPress = false
-    /// How long closing waits for the core to report the session's end.
     private static let closeBound: TimeInterval = 5
-    /// How long a state stands before the card adds the reason's sentence to "Reconnecting…".
     private static let reasonDelayMs: UInt64 = 2000
-    /// How often the window asks the core for the host's displays and an application's window.
-    /// The core gives no event for them under the bindings, so they are read here; a quarter
-    /// second shows a switch's end within a few frames and costs a lock and a short list.
-    private static let displayPollMs: UInt64 = 250
-    /// How often the window samples the lock-free `micLevel()` atomic while the Microphone
-    /// popover is open and the mic is active/starting (0 Hz when closed or idle).
     private static let micMeterPollMs: UInt64 = 60
 
     init(command: SessionCommand, admitted: (window: UInt64, sessions: AdmittedSessions)? = nil) {
@@ -275,6 +266,13 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         model.onToastHoverChanged = { [weak self] in self?.updateToastAndSchedule() }
         presenterEvents.window = self
         center()
+        updateScreenVisibleHeight()
+    }
+
+    private func updateScreenVisibleHeight() {
+        if let height = (screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height {
+            model.screenVisibleHeight = Double(height)
+        }
     }
 
     required init?(coder: NSCoder) { return nil }
@@ -355,6 +353,7 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         layoutOverlays()
         if startPresenter() { startSession() }
         if !isShownFirst, !isAppStream, !closing, !finished { makeKeyAndOrderFront(nil) }
+        updateScreenVisibleHeight()
         refreshCard()
         scheduleClock()
     }
@@ -379,7 +378,6 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
             return false
         }
         rdx_presenter_keep_last_frame(presenter)
-        // A ProMotion display is asked for no more than the stream's saved cap.
         rdx_presenter_set_frame_rate_cap(presenter, UInt32(settings?.get().frameRateCap ?? 0))
         #if RDX_APP_DEVELOPMENT
         for case .decodeError(let delay) in command.faults {
@@ -399,7 +397,6 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         bridge = events
         wasInside = command.insideTailscale || model.isMediaInsideTailscale
         do {
-            // A saved codec this Mac no longer decodes asks for Automatic.
             let codec = decodableCodec(codec: settings?.get().codec, decodable: rdx_presenter_hardware_codecs())
             let options = StartOptions(mediaInsideTailscale: wasInside, quality: startQuality.quality,
                                        forgetQuality: startQuality.forgetQuality, audio: true,
@@ -407,7 +404,6 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
             let started: ViewerSession
             if let admitted {
                 guard let attached = admitted.sessions.attach(window: admitted.window, options: options, events: events) else {
-                    // No session waits for this window any more: its attempt ended meanwhile.
                     requestClose()
                     return
                 }
@@ -417,10 +413,8 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
                                                   services: services, events: events)
             }
             session = started
-            let micEvents = SessionMicEventsBridge()
-            micEvents.window = self
-            micBridge = micEvents
-            started.watchMic(events: micEvents)
+            lastPresenterLayout = nil
+            lastViewport = nil
             let streamsApp = AppStream.isStreaming(started)
             if streamsApp {
                 isAppStream = true
@@ -446,11 +440,10 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
                 return
             }
             layoutPresenter()
-            // The window became key before there was a session to tell.
             if firstResponder === video { focus(true) }
             offerToAgent()
             if isAppStream {
-                pollAppWindow()
+                syncAppWindow()
                 if isKeyWindow { started.appWindowFocusChanged(isFocused: true) }
             }
         } catch let error as StartError {
@@ -468,23 +461,19 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         return rdx_viewer_session_attach_frame_sink(handle, &frameSink) == 0
     }
 
-    /// A session that could not be set up says one line, with a fixed word for the step
-    /// and nothing of the target, and the app exits with a failure status.
     private func failSetup(_ reason: String) {
         exitStatus = 1
         AppOutput.error("RDX: session setup failed (" + reason + ").")
         requestClose()
     }
 
-    /// Ends the session that ran and starts the target again, in this window and with its
-    /// presenter.
     private func restart() {
         guard !closing, !finished else { return }
         bridge?.window = nil
         bridge = nil
-        micBridge?.window = nil
-        micBridge = nil
         micRequestGeneration &+= 1
+        deviceRefreshGeneration &+= 1
+        soundGeneration &+= 1
         awaitingMicStart = false
         pendingVoiceCommand = false
         isHoldingMicChord = false
@@ -524,6 +513,8 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         model.isSwapOffered = false
         sentCursorMode = .remote
         picture = nil
+        lastPresenterLayout = nil
+        lastViewport = nil
         appHost = nil
         appSizing = AppWindowSizing()
         updateCursor()
@@ -541,11 +532,11 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         if case .recovering = state { cardRefreshAt = stateSince + Self.reasonDelayMs }
         switch state {
         case .failed, .ended:
-            // Nothing is sent any more, and the cursor over a card is the arrow. An ended
-            // session plays nothing, whatever its sound last said.
             model.clipboard.sessionEnded()
             model.input = nil
             micRequestGeneration &+= 1
+            deviceRefreshGeneration &+= 1
+            soundGeneration &+= 1
             awaitingMicStart = false
             pendingVoiceCommand = false
             isHoldingMicChord = false
@@ -567,21 +558,19 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
             updateMicIndicator(isLive: false)
         case .connecting, .presenting: break
         }
-        // An application's window that ended, or never came, leaves an RDX window that says why.
         if isAppStream, !closing, !state.isRunning, !Self.isClosedByPerson(state) { leaveAppStream() }
         if case .presenting = state { pillMachine.presenting(isPresenting: true, nowMs: stateSince) }
         else { pillMachine.presenting(isPresenting: false, nowMs: stateSince) }
         anchorView.setShown(pillMachine.isAnchorShown() && !isAppStream)
         model.state = state
         updateSystemKeys()
-        pollDisplays()
-        pollAppWindow()
+        syncDisplays()
+        syncAppWindow()
         refreshCard()
         scheduleClock()
         isRunningChanged?(state.isRunning)
         if case .presenting = state, !hasPresentedDesktop {
             hasPresentedDesktop = true
-            // Only once the window is shown and the session presents, or the system refuses it.
             let opensAs = settings?.get().sessionWindow ?? .window
             if isVisible, FullScreenAtOpen.entersFullScreen(
                 setting: opensAs, isAppStream: isAppStream, isFullScreen: styleMask.contains(.fullScreen)) {
@@ -603,8 +592,6 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
     func received(_ stats: SessionStats) {
         model.stats = stats
         if command.printsStats { AppOutput.error(StatsLine.text(stats, displays: model.displayList)) }
-        pollDisplays()
-        pollAppWindow()
         if model.isShowingStatistics || statsHost.wantsShown {
             refreshChrome()
         }
@@ -628,34 +615,40 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
     func received(input state: InputState) {
         model.input = state
         updateSystemKeys()
-        // The host has answered: what it offers is known.
         guard let session else { return }
         model.features = session.features()
         model.hostPlatform = session.hostPlatform()
         model.isThisDevice = session.isThisDevice()
         model.isSwapOffered = session.isModifierSwapOffered()
-        // The host draws its cursor into the video until a shell that shows shapes says
-        // otherwise. This one does, from here on: the cursor controller is already listening.
         if model.hasCursor { sendCursorMode(model.pointerMode) }
         startSoundIfSettled()
         micStateChanged()
-        pollDisplays()
-        pollAppWindow()
+        syncDisplays()
+        syncAppWindow()
         updateCursor()
         refreshChrome()
     }
 
-    /// The core said quality changed. It shows the core's status at this moment, not the event's: an event queued before a local
-    /// change would put the older status back over the newer one.
     func qualityChanged() {
         guard let session else { return }
         model.quality = session.quality()
     }
 
-    /// Reads the host's displays and what the core has to say of a switch. A sentence is told
-    /// while the session presents (a state's own sentence is the card's) and shown as a toast
-    /// once, whatever it is: the core's words, not the shell's.
-    private func pollDisplays() {
+    func displaysChanged() {
+        syncDisplays()
+    }
+
+    func displaySwitched() {
+        syncDisplays()
+        scheduleClock()
+    }
+
+    func appWindowChanged() {
+        syncAppWindow()
+        scheduleClock()
+    }
+
+    private func syncDisplays() {
         guard let session, state.isRunning else { return }
         let list = session.displays()
         if list != model.displayList {
@@ -674,7 +667,6 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         showToast(message: sentence, actions: [])
     }
 
-    /// The core raised a notice, or took the one shown back.
     func received(notice: QualityNotice?) {
         guard let notice, let toast = model.noticeToast(for: notice) else {
             shownNotice = nil
@@ -685,7 +677,6 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         showToast(message: toast.message, actions: toast.actions)
     }
 
-    /// The core said the session's sound changed: it shows the core's state at this moment.
     func audioChanged() {
         guard let session, state.isRunning else { return }
         model.audio = session.audioState()
@@ -700,9 +691,8 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         guard width > 0, height > 0 else { return }
         picture = NSSize(width: Double(width), height: Double(height))
         layoutPresenter()
-        pollDisplays()
-        // The first picture of an application's window may be what it waits for to show.
-        if isAppStream { pollAppWindow() }
+        syncDisplays()
+        if isAppStream { syncAppWindow() }
         scheduleClock()
     }
 
@@ -816,9 +806,6 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         session?.toolbarShown(shown: isShown)
     }
 
-    /// Schedules a single one-shot timer for the earliest pending UI deadline (pill show/hide,
-    /// toast expiry, card reason delay, active display switch, or initial app-window wait).
-    /// Cancels the timer when idle so the window wakes at 0 Hz with no background polling.
     private func scheduleClock() {
         guard !finished else {
             clock?.cancel()
@@ -839,16 +826,6 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
             consider(toastAt)
         }
         if let cardAt = cardRefreshAt { consider(cardAt) }
-        if let switchUntil = displaySwitchUntil {
-            if now < switchUntil {
-                consider(now + Self.displayPollMs)
-            } else {
-                displaySwitchUntil = nil
-            }
-        }
-        if isAppStream, !hasShownAppWindow, state.isRunning {
-            consider(now + Self.displayPollMs)
-        }
         if model.openPopover == .microphone,
            (model.mic == .active || model.mic == .starting),
            state.isRunning {
@@ -874,8 +851,6 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         }
     }
 
-    /// Fires due one-shot UI deadlines (pill, toast, card, in-flight display switch, or initial
-    /// app-window appearance) and schedules the next deadline, or goes idle at 0 Hz.
     private func tick() {
         scheduledDeadlineMs = nil
         let now = Monotonic.nowMs()
@@ -883,13 +858,6 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         updateSystemKeys()
         toastRules.update(now: now, pointerOver: model.isPointerOverToast, buttonHeld: NSEvent.pressedMouseButtons != 0)
         applyToast()
-        if let switchUntil = displaySwitchUntil {
-            pollDisplays()
-            if now >= switchUntil { displaySwitchUntil = nil }
-        }
-        if isAppStream, !hasShownAppWindow {
-            pollAppWindow()
-        }
         if let due = cardRefreshAt, now >= due {
             cardRefreshAt = nil
             refreshCard()
@@ -1301,7 +1269,9 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
 
     func popoverChanged(_ popover: PillPopover?) {
         pillMachine.interactionOpen(isOpen: popover != nil, nowMs: Monotonic.nowMs())
-        // The core shows no notice while the quality panel is open, and withdraws one shown.
+        if popover != nil {
+            updateScreenVisibleHeight()
+        }
         session?.qualityPanel(open: popover == .quality)
         if popover == .microphone {
             refreshMicDevices()
@@ -1310,22 +1280,16 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         scheduleClock()
     }
 
-    /// Asks the core for `settings` and shows the status it holds right after, so that a
-    /// slider under the pointer follows the pointer. A refusal (the session is over) leaves
-    /// the controls showing what the core has.
     func setQuality(_ settings: QualitySettings) {
         guard let session else { return }
         do {
             try session.setQuality(settings: settings)
             hasChosenQuality = true
         } catch {
-            // The ranges are the controls' own, so a refusal is a session that ended meanwhile.
         }
         model.quality = session.quality()
     }
 
-    /// The agent's control in the pill: Resume once the owner's own input paused the agent,
-    /// Stop while it acts, which lets the agent go of the window.
     func agentControl() {
         #if RDX_APP_AGENT
         guard let admitted, let agents = agentSessions else { return }
@@ -1337,9 +1301,6 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         #endif
     }
 
-    /// Asks the core to show display `id`. A refusal means the list changed under the choice
-    /// or the session is over; it is shown as the core's sentence, and the poll right after
-    /// shows the list the core holds.
     func selectDisplay(id: UInt8) {
         guard let session else { return }
         performDisplaySelection(
@@ -1347,7 +1308,7 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
             displays: { session.displays() },
             select: { try session.selectDisplay(id: $0) }
         )
-        pollDisplays()
+        syncDisplays()
         refreshChrome()
         scheduleClock()
     }
@@ -1367,17 +1328,10 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
             shownNotice = nil
             showToast(message: Words.display.unsupported, actions: [])
         } catch {
-            // Not presenting: the card says so. A display the host lists no more or will not
-            // show leaves the core's sentence, which the next lines read.
             toldDisplaySentence = nil
         }
         if didSwitch {
-            // Core synchronously clears `mic.wanted = false` when a switch starts (`Ok(true)`);
-            // disarm local VPIO and cancel any in-flight start/TCC request so UI never wedges.
-            // Targeting the already-current display returns `Ok(false)` without changing core
-            // mic state, so local VPIO and UI must stay intact.
             disarmLocalMic(updateUiToOff: true)
-            displaySwitchUntil = Monotonic.nowMs() + 2500
         }
     }
 
@@ -1403,7 +1357,6 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         micRequestGeneration &+= 1
         guard let session, model.hasMicrophone, state.isPresenting, !closing, !finished else { return }
         let generation = micRequestGeneration
-        // Request microphone TCC permission ONLY when the user explicitly activates the mic.
         MicPermission.requestIfNeeded { [weak self] granted in
             guard let self,
                   self.micRequestGeneration == generation,
@@ -1414,25 +1367,37 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
                 return
             }
             let requestedUID = self.model.selectedMicDeviceID
-            self.refreshMicDevices()
-            guard let deviceID = AudioInputDevices.resolve(uid: requestedUID, in: self.model.micDevices) else {
-                self.model.selectedMicDeviceID = nil
-                self.failLocalMic(session, error: .noInputDevice)
-                return
+            AudioInputDevices.availableAsync { [weak self] available in
+                guard let self,
+                      self.micRequestGeneration == generation,
+                      self.session === session,
+                      self.state.isPresenting, !self.closing, !self.finished else { return }
+                self.model.micDevices = available
+                guard let deviceID = AudioInputDevices.resolve(uid: requestedUID, in: available) else {
+                    self.model.selectedMicDeviceID = nil
+                    self.failLocalMic(session, error: .noInputDevice)
+                    return
+                }
+                self.startMicCapture(for: session, deviceID: deviceID) { [weak self] started in
+                    guard let self,
+                          self.micRequestGeneration == generation,
+                          self.session === session,
+                          self.state.isPresenting, !self.closing, !self.finished else { return }
+                    guard started else {
+                        self.failLocalMic(session, error: .noInputDevice)
+                        return
+                    }
+                    self.awaitingMicStart = true
+                    session.setMicSoftwareAec(enabled: false)
+                    session.setMicAecActive(active: true)
+                    session.setMicEnabled(enabled: true)
+                    if self.model.mic != .active {
+                        self.model.mic = .starting
+                    }
+                    self.refreshChrome()
+                    self.scheduleClock()
+                }
             }
-            guard self.startMicCapture(for: session, deviceID: deviceID) else {
-                self.failLocalMic(session, error: .noInputDevice)
-                return
-            }
-            self.awaitingMicStart = true
-            session.setMicSoftwareAec(enabled: false)
-            session.setMicAecActive(active: true)
-            session.setMicEnabled(enabled: true)
-            if self.model.mic != .active {
-                self.model.mic = .starting
-            }
-            self.refreshChrome()
-            self.scheduleClock()
         }
     }
 
@@ -1445,12 +1410,30 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
     func selectMicDevice(_ uid: String?) {
         guard model.selectedMicDeviceID != uid else { return }
         model.selectedMicDeviceID = uid
-        guard let session, sound?.isDuplexActive == true else { return }
-        guard let deviceID = AudioInputDevices.resolve(uid: uid),
-              startMicCapture(for: session, deviceID: deviceID) else {
-            stopMicCapture()
-            failLocalMic(session, error: .noInputDevice)
-            return
+        guard let session, sound?.isDuplexActive == true || awaitingMicStart else { return }
+        micRequestGeneration &+= 1
+        let generation = micRequestGeneration
+        AudioInputDevices.availableAsync { [weak self] available in
+            guard let self,
+                  self.micRequestGeneration == generation,
+                  self.session === session,
+                  self.sound?.isDuplexActive == true || self.awaitingMicStart,
+                  self.state.isPresenting, !self.closing, !self.finished else { return }
+            self.model.micDevices = available
+            guard let deviceID = AudioInputDevices.resolve(uid: uid, in: available) else {
+                self.stopMicCapture()
+                self.failLocalMic(session, error: .noInputDevice)
+                return
+            }
+            self.startMicCapture(for: session, deviceID: deviceID) { [weak self] started in
+                guard let self,
+                      self.micRequestGeneration == generation,
+                      self.session === session else { return }
+                if !started {
+                    self.stopMicCapture()
+                    self.failLocalMic(session, error: .noInputDevice)
+                }
+            }
         }
     }
 
@@ -1478,48 +1461,60 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         withdrawToast()
     }
 
-    /// Settings are saved off the thread that draws, one change after another, each read
-    /// fresh from the file by the writer: a choice saved since the window opened, such as the
-    /// clipboard keys' prompt, is never written back as the window loaded it.
     private func persist(_ change: SettingsChange) {
         writer?.save(change) { [weak self] saved in
             DispatchQueue.main.async { self?.model.isSettingsUnsaved = saved == nil }
         }
     }
 
-    // MARK: Sound
-
-    /// Opens the session's output once the host settled `audio`, and tells the core where it
-    /// stands: started, or failed when there is no port or the unit could not start.
     private func startSoundIfSettled() {
         guard let session, model.hasSound, !hasStartedSound, !closing, !finished else { return }
         hasStartedSound = true
         let wasMicOnly = sound != nil && !(sound?.hasPlaybackPort ?? false)
-        if wasMicOnly {
-            sound?.stop()
-            sound = nil
-        }
         let port = session.audioPort()
-        let output = port == 0 ? nil : SoundOutput(port: port) { [weak self] hasOutput in
-            self?.soundDeviceChanged(hasOutput: hasOutput)
+        guard port != 0 else {
+            if wasMicOnly {
+                sound?.stop()
+                sound = nil
+            }
+            session.audioOutput(state: .failed)
+            audioChanged()
+            return
         }
-        sound = output
-        session.audioOutput(state: output == nil ? .failed : .started)
-        audioChanged()
-        if wasMicOnly, model.mic == .active || model.mic == .starting || awaitingMicStart {
-            reattachMicCapture(for: session)
-        }
+        soundGeneration &+= 1
+        let gen = soundGeneration
+        let soundOutput = sound ?? SoundOutput()
+        sound = soundOutput
+        soundOutput.startPlayback(
+            port: port,
+            deviceChanged: { [weak self] hasOutput in
+                guard let self, self.soundGeneration == gen else { return }
+                self.soundDeviceChanged(hasOutput: hasOutput)
+            },
+            completion: { [weak self] started, _ in
+                guard let self,
+                      self.soundGeneration == gen,
+                      self.session === session,
+                      self.sound === soundOutput,
+                      !self.closing, !self.finished else { return }
+                if !started {
+                    self.sound = nil
+                    session.audioOutput(state: .failed)
+                } else {
+                    session.audioOutput(state: .started)
+                }
+                self.audioChanged()
+                if wasMicOnly && started,
+                   self.model.mic == .active || self.model.mic == .starting || self.awaitingMicStart {
+                    self.reattachMicCapture(for: session)
+                }
+            })
     }
 
-    /// The default output device changed. The unit follows it by itself; the core is told
-    /// that its output stopped and, where there is a new device, started again, so that it
-    /// starts its buffer over for the new device.
     private func soundDeviceChanged(hasOutput: Bool) {
         guard let session, sound != nil else { return }
         session.audioOutput(state: .stopped)
         if hasOutput {
-            // Re-bind Bus 0 to the new system default output when duplex VPIO holds an explicit
-            // input device (e.g. user switched headphones while capturing from a USB mic).
             if sound?.isDuplexActive == true, model.selectedMicDeviceID != nil {
                 reattachMicCapture(for: session)
             }
@@ -1544,16 +1539,13 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         audioChanged()
     }
 
-    /// Stops and disposes of the output unit, then gives its port back, while the window still
-    /// holds the session (`SoundOutput`), and tells the core.
     private func stopSound() {
+        soundGeneration &+= 1
         guard let output = sound else { return }
         sound = nil
         output.stop()
         session?.audioOutput(state: .stopped)
     }
-
-    // MARK: Microphone
 
     func micStateChanged(eventState: MicUiState? = nil) {
         guard let session, state.isRunning else { return }
@@ -1564,8 +1556,6 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
             if MicPopover.settlesStart(current: next, eventState: eventState) {
                 awaitingMicStart = false
             } else {
-                // The Rust session thread has not yet published `.starting` after `setMicEnabled(true)`.
-                // Keep duplex capture running instead of reacting to the pre-enable idle state.
                 refreshChrome()
                 scheduleClock()
                 return
@@ -1628,14 +1618,28 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
     }
 
     private func reattachMicCapture(for session: ViewerSession) {
-        guard let deviceID = AudioInputDevices.resolve(uid: model.selectedMicDeviceID) else {
-            // Never fall back to built-in Mac mic (deviceID 0) when an explicit mic disappeared.
-            interruptSelectedMicLost(session)
-            return
-        }
-        if !startMicCapture(for: session, deviceID: deviceID) {
-            stopMicCapture()
-            failLocalMic(session, error: .noInputDevice)
+        micRequestGeneration &+= 1
+        let generation = micRequestGeneration
+        let requestedUID = model.selectedMicDeviceID
+        AudioInputDevices.availableAsync { [weak self] available in
+            guard let self,
+                  self.micRequestGeneration == generation,
+                  self.session === session,
+                  self.state.isPresenting, !self.closing, !self.finished else { return }
+            self.model.micDevices = available
+            guard let deviceID = AudioInputDevices.resolve(uid: requestedUID, in: available) else {
+                self.interruptSelectedMicLost(session)
+                return
+            }
+            self.startMicCapture(for: session, deviceID: deviceID) { [weak self] started in
+                guard let self,
+                      self.micRequestGeneration == generation,
+                      self.session === session else { return }
+                if !started {
+                    self.stopMicCapture()
+                    self.failLocalMic(session, error: .noInputDevice)
+                }
+            }
         }
     }
 
@@ -1647,31 +1651,57 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         appTab?.tabView.isMicActive = indicator
     }
 
-    private func startMicCapture(for session: ViewerSession, deviceID: UInt32) -> Bool {
+    private func startMicCapture(
+        for session: ViewerSession,
+        deviceID: UInt32,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
         let micPort = session.micPortHandle()
-        guard micPort != 0 else { return false }
+        guard micPort != 0 else {
+            completion(false)
+            return
+        }
         let onInputChange: @MainActor (MicHardwareChange) -> Void = { [weak self] change in
             self?.handleMicHardwareChange(change)
         }
-        if let sound {
-            let started = sound.enableMicrophone(micPort: micPort, inputDeviceID: deviceID, inputChanged: onInputChange)
-            if !started {
-                handlePlaybackRestartFailure(for: session)
-            }
-            return started
-        }
-        guard let created = SoundOutput(micPort: micPort, inputDeviceID: deviceID, inputChanged: onInputChange) else {
-            return false
-        }
-        sound = created
-        return true
+        let gen = soundGeneration
+        let soundOutput = sound ?? SoundOutput()
+        sound = soundOutput
+        soundOutput.enableMicrophone(
+            micPort: micPort,
+            inputDeviceID: deviceID,
+            inputChanged: onInputChange,
+            completion: { [weak self] started, snap in
+                guard let self,
+                      self.soundGeneration == gen,
+                      self.session === session,
+                      self.sound === soundOutput else {
+                    completion(false)
+                    return
+                }
+                if !started {
+                    if snap.hasPlaybackPort {
+                        self.handlePlaybackRestartFailure(for: session)
+                    } else {
+                        self.sound = nil
+                        soundOutput.stop()
+                    }
+                }
+                completion(started)
+            })
     }
 
     private func stopMicCapture() {
         guard let output = sound else { return }
         if output.hasPlaybackPort {
-            if !output.disableMicrophone(), let session {
-                handlePlaybackRestartFailure(for: session)
+            let gen = soundGeneration
+            output.disableMicrophone { [weak self] restored, _ in
+                guard let self,
+                      self.soundGeneration == gen,
+                      self.sound === output,
+                      !restored,
+                      let session = self.session else { return }
+                self.handlePlaybackRestartFailure(for: session)
             }
         } else {
             sound = nil
@@ -1692,9 +1722,16 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
             return
         }
         if change.defaultChanged, model.selectedMicDeviceID == nil {
-            if !startMicCapture(for: session, deviceID: 0) {
-                stopMicCapture()
-                failLocalMic(session, error: .noInputDevice)
+            micRequestGeneration &+= 1
+            let generation = micRequestGeneration
+            startMicCapture(for: session, deviceID: 0) { [weak self] started in
+                guard let self,
+                      self.micRequestGeneration == generation,
+                      self.session === session else { return }
+                if !started {
+                    self.stopMicCapture()
+                    self.failLocalMic(session, error: .noInputDevice)
+                }
             }
         }
     }
@@ -1702,8 +1739,8 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
     private func ensureInputMonitor() {
         guard inputMonitor == nil else { return }
         refreshMicDevices()
-        inputMonitor = AudioInputMonitor { [weak self] in
-            self?.refreshMicDevices()
+        inputMonitor = AudioInputMonitor { [weak self] available in
+            self?.applyMicDevices(available)
         }
     }
 
@@ -1713,7 +1750,15 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
     }
 
     private func refreshMicDevices() {
-        let available = AudioInputDevices.available()
+        deviceRefreshGeneration &+= 1
+        let generation = deviceRefreshGeneration
+        AudioInputDevices.availableAsync { [weak self] available in
+            guard let self, self.deviceRefreshGeneration == generation else { return }
+            self.applyMicDevices(available)
+        }
+    }
+
+    private func applyMicDevices(_ available: [MicInputDevice]) {
         model.micDevices = available
         if let selected = model.selectedMicDeviceID, !available.contains(where: { $0.id == selected }) {
             if let session, sound?.isDuplexActive == true || awaitingMicStart {
@@ -1785,6 +1830,8 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         guard let presenter = rdx_presenter_sink_presenter(sink) else { return }
         let rect = pictureRect
         guard rect.width > 0, rect.height > 0 else { return }
+        if lastPresenterLayout == rect { return }
+        lastPresenterLayout = rect
         var layout = rdx_presenter_layout()
         layout.struct_size = UInt32(MemoryLayout<rdx_presenter_layout>.size)
         layout.visible = 1
@@ -1801,8 +1848,11 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         let scale = backingScaleFactor
         let width = (video.bounds.width * scale).rounded()
         let height = (video.bounds.height * scale).rounded()
-        guard (1...16384).contains(width), (1...16384).contains(height) else { return }
-        session?.viewport(width: UInt16(width), height: UInt16(height))
+        guard let session, (1...16384).contains(width), (1...16384).contains(height) else { return }
+        let next = (width: UInt16(width), height: UInt16(height))
+        guard lastViewport?.width != next.width || lastViewport?.height != next.height else { return }
+        lastViewport = next
+        session.viewport(width: next.width, height: next.height)
     }
 
     /// Window > Fit to Remote Screen: the content shows the picture pixel for pixel, as far as
@@ -1921,9 +1971,7 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         return reason == .closed
     }
 
-    /// Reads the application's window and follows it: its title, its size, and its first
-    /// showing once the host shows it and a picture of it is here.
-    private func pollAppWindow() {
+    private func syncAppWindow() {
         guard isAppStream, let session, state.isRunning, let window = session.appWindow(),
               case .shown = window.phase else { return }
         let host = AppPoints(width: window.widthPt, height: window.heightPt)
@@ -2125,9 +2173,9 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         scheduledDeadlineMs = nil
         removeAppTab()
         bridge?.window = nil
-        micBridge?.window = nil
-        micBridge = nil
         micRequestGeneration &+= 1
+        deviceRefreshGeneration &+= 1
+        soundGeneration &+= 1
         awaitingMicStart = false
         pendingVoiceCommand = false
         isHoldingMicChord = false
@@ -2148,25 +2196,31 @@ final class SessionWindow: NSWindow, NSWindowDelegate, SessionActions {
         resized()
         askForAppSize()
         followAppTab()
+        updateScreenVisibleHeight()
     }
     func windowDidEndLiveResize(_ notification: Notification) {
-        if isAppStream { pollAppWindow() }
+        if isAppStream { syncAppWindow() }
     }
-    func windowDidMove(_ notification: Notification) { followAppTab() }
+    func windowDidMove(_ notification: Notification) {
+        followAppTab()
+        updateScreenVisibleHeight()
+    }
+    func windowDidChangeScreen(_ notification: Notification) {
+        updateScreenVisibleHeight()
+    }
     func windowDidChangeBackingProperties(_ notification: Notification) { resized() }
     private func fullscreenChanged() {
         let fullScreen = styleMask.contains(.fullScreen)
         model.isFullscreen = fullScreen
         isInFullScreen = fullScreen
-        // Entering takes input for the video, from the pill too and after the release chord.
         var isPresenting = false
         if case .presenting = state { isPresenting = true }
         let takesInput = KeyRules.fullScreenTakesInput(
             isEntering: fullScreen, isPresenting: isPresenting, isKeyWindow: isKeyWindow)
-        // The transition may have moved the keyboard: the video takes it back unless the pill has it.
         if takesInput || !isKeyboardInPill { leavePill() }
         if takesInput { focus(true) }
         updateSystemKeys()
+        updateScreenVisibleHeight()
         resized()
         layoutOverlays()
         menuCommandRan()

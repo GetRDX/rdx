@@ -25,7 +25,10 @@ use socket2::{SockAddr, Socket};
 use super::attempt::{Arrival, PendingShard, VideoBatchStep};
 use super::engine::{ControlOutcome, EngineConfig, EngineOutput, HostEngine, Outgoing, Queued};
 use super::mic::MicReceiver;
-use super::{AdmitFrame, AudioSendError, EncodedFrame, HostAction, HostConfig, HostStats, Wake};
+use super::{
+    AdmitFrame, AudioSendError, EncodedFrame, EncodedFrameMeta, HostAction, HostBufPool,
+    HostConfig, HostStats, PooledBuf, Wake,
+};
 use crate::addr::Interfaces;
 use crate::consts::*;
 use crate::fec::RsEncoder;
@@ -490,6 +493,7 @@ pub(crate) struct Shared {
     engine: Mutex<HostEngine>,
     /// Reusable Reed-Solomon encoder for frame parity; never locked while holding `engine`.
     rs_encoder: Mutex<RsEncoder>,
+    buf_pool: Arc<Mutex<HostBufPool>>,
     /// Which addresses are assigned to an interface that is up: asked when an offer is accepted, before a
     /// version 2 source is validated, and when a newer list adds listeners.
     interfaces: Box<dyn Interfaces>,
@@ -675,27 +679,36 @@ impl Shared {
     }
 
     pub(crate) fn submit(&self, frame: EncodedFrame) -> bool {
+        let meta = frame.meta();
+        self.submit_slice(&frame.data, meta)
+    }
+
+    pub(crate) fn submit_slice(&self, data: &[u8], meta: EncodedFrameMeta) -> bool {
         let Some((serial, shard_size, preview_layout)) =
-            self.lock().shard_size_and_layout(frame.width, frame.height)
+            self.lock().shard_size_and_layout(meta.width, meta.height)
         else {
             return false;
         };
-        let admit = AdmitFrame::build(&frame, shard_size, preview_layout);
+        let admit = AdmitFrame::build_slice(
+            &meta,
+            data,
+            shard_size,
+            preview_layout,
+            Some(&self.buf_pool),
+        );
         let k = admit.k;
         let Some((id, m, blob)) =
             self.run(|engine| engine.admit_with_layout(now_us(), serial, admit))
         else {
             return false;
         };
-        let parity = if m == 0 {
-            Vec::new()
-        } else {
-            self.rs_encoder
+        if m > 0 {
+            let parity_vec = self
+                .rs_encoder
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .encode_parity(&blob, k, m, shard_size)
-        };
-        if m > 0 {
+                .encode_parity(&blob, k, m, shard_size);
+            let parity = PooledBuf::from_vec(parity_vec, Some(Arc::clone(&self.buf_pool)));
             self.run(|engine| engine.attach_parity(serial, id, parity));
         }
         true
@@ -738,6 +751,7 @@ impl Runtime {
         let shared = Arc::new(Shared {
             engine: Mutex::new(engine),
             rs_encoder: Mutex::new(RsEncoder::new()),
+            buf_pool: Arc::new(Mutex::new(HostBufPool::default())),
             interfaces,
             ready: AtomicBool::new(false),
             send_failing: AtomicBool::new(false),

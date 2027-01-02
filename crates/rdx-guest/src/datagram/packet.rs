@@ -2,9 +2,13 @@
 //! checks in §5.3's order, the forgery bound, and the bodies that are the guest's own (PING's frame id, PONG's
 //! layout, the frame blob's prefix).
 
+#[cfg(not(target_arch = "wasm32"))]
+use rdx_datagram::aead::Ring as DatagramAead;
+#[cfg(target_arch = "wasm32")]
+use rdx_datagram::aead::RustCrypto as DatagramAead;
 use rdx_datagram::{
-    aead::RustCrypto, open_unrecorded, precheck, Header, PacketTable, PnCounter, ReplayWindow,
-    FEEDBACK_BODY, MAX_SHARDS, OVERHEAD, RECOVER_BODY,
+    precheck, Header, PacketTable, PnCounter, ReplayWindow, FEEDBACK_BODY, HEADER_LEN, MAX_SHARDS,
+    OVERHEAD, RECOVER_BODY,
 };
 
 use super::input::{INPUT_ACK_BODY, INPUT_MIN_BODY};
@@ -110,7 +114,7 @@ const AUDIO_LEAST_BODY: usize = 18;
 const MIC_AUDIO_LEAST_BODY: usize = 18;
 
 /// The ChaCha20-Poly1305 key of one direction of one attempt, on RustCrypto, always under [`GUEST_VFLAGS`].
-pub(crate) type PacketKey = rdx_datagram::PacketKey<RustCrypto>;
+pub(crate) type PacketKey = rdx_datagram::PacketKey<DatagramAead>;
 
 /// A VIDEO shard's bytes in an attempt of datagram `size` (§5.4).
 pub fn shard_size(size: u16) -> usize {
@@ -202,24 +206,21 @@ impl<T: PacketTable> Receiver<T> {
 
     /// §5.3's checks in order. Nothing in steps 1-7 is answered or logged.
     pub(crate) fn open<'a>(&mut self, bytes: &'a mut [u8]) -> Received<'a> {
-        let Some(header) = precheck(bytes, GUEST_VFLAGS, &self.table, self.channel, self.size)
-        else {
+        let Some(header) = precheck(
+            bytes,
+            self.key.vflags(),
+            &self.table,
+            self.channel,
+            self.size,
+        ) else {
             return Received::Dropped;
         };
         if !self.replay.check(header.pn) {
             return Received::Dropped;
         }
-        let replay = &self.replay;
-        let opened = open_unrecorded(
-            bytes,
-            &self.table,
-            self.channel,
-            self.size,
-            &self.key,
-            |pn| replay.check(pn),
-        );
-        match opened {
-            Some((header, plain)) => {
+        let (clear, sealed) = bytes.split_at_mut(HEADER_LEN);
+        match self.key.open(header.pn, clear, sealed) {
+            Some(plain) => {
                 self.replay.update(header.pn);
                 Received::Opened(header, plain)
             }
@@ -271,6 +272,51 @@ impl Sender {
         };
         let mut out = Vec::with_capacity(OVERHEAD + body_len);
         rdx_datagram::seal(&self.key, header, body, body_len, &mut out);
+        Some(out)
+    }
+
+    pub(crate) fn seal_into(
+        &self,
+        packet_type: u8,
+        body_len: usize,
+        out: &mut Vec<u8>,
+        write_body: impl FnOnce(&mut Vec<u8>),
+    ) -> Option<()> {
+        let pn = self.numbers.next()?;
+        let header = Header {
+            packet_type,
+            conn_id: self.channel,
+            pn,
+        };
+        out.clear();
+        let total_len = OVERHEAD + body_len;
+        if out.capacity() < total_len {
+            out.reserve(total_len);
+        }
+        out.extend_from_slice(&header.encode(self.key.vflags()));
+        write_body(out);
+        debug_assert!(out.len() <= HEADER_LEN + body_len);
+        out.resize(HEADER_LEN + body_len, 0);
+        let tag = {
+            let (clear, plain) = out.split_at_mut(HEADER_LEN);
+            self.key.seal(pn, clear, plain)
+        };
+        out.extend_from_slice(&tag);
+        Some(())
+    }
+
+    pub(crate) fn seal_parts(
+        &self,
+        packet_type: u8,
+        part1: &[u8],
+        part2: &[u8],
+    ) -> Option<Vec<u8>> {
+        let body_len = part1.len() + part2.len();
+        let mut out = Vec::with_capacity(OVERHEAD + body_len);
+        self.seal_into(packet_type, body_len, &mut out, |buf| {
+            buf.extend_from_slice(part1);
+            buf.extend_from_slice(part2);
+        })?;
         Some(out)
     }
 }

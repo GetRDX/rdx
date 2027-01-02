@@ -18,6 +18,7 @@ const MAX_LEAD = 0.12;
 /// must not grow with the host's sound meanwhile.
 const MAX_QUEUED = 4;
 const MAX_PENDING_WORKLET = 5;
+const MAX_PCM_POOL = 16;
 const WORKLET_NAME = "rdx-sound-playout";
 const AEC_LOOPBACK_TIMEOUT_MS = 2000;
 
@@ -99,6 +100,8 @@ export function createSound({
   // packet's timestamp, so the flag is taken in order, not looked up.
   const pauses = [];
   const pending = [];
+  const pcmPool = [];
+  let interleavedScratch = null;
   let context = null;
   let decoder = null;
   let gainNode = null;
@@ -107,12 +110,42 @@ export function createSound({
   let wantsAecLoopback = false;
   let loopbackGen = 0;
   let loopbackPromise = null;
-  // "none" before turnOn, "loading" while addModule runs, "ready" once connected, "fallback" for AudioBufferSourceNode.
   let workletState = "none";
   let isOn = false;
   let isMuted = false;
   let hasFailed = false;
   let count = 0;
+
+  function acquirePcmPair(frames) {
+    for (let i = pcmPool.length - 1; i >= 0; i -= 1) {
+      const entry = pcmPool[i];
+      if (
+        entry.left.length === frames &&
+        entry.right.length === frames &&
+        entry.left.buffer.byteLength >= frames * 4 &&
+        entry.right.buffer.byteLength >= frames * 4
+      ) {
+        pcmPool.splice(i, 1);
+        return entry;
+      }
+    }
+    return { left: new Float32Array(frames), right: new Float32Array(frames) };
+  }
+
+  function recyclePcmPair(left, right) {
+    if (
+      pcmPool.length < MAX_PCM_POOL &&
+      left instanceof Float32Array &&
+      right instanceof Float32Array &&
+      left.length > 0 &&
+      left.length === right.length &&
+      left.buffer !== right.buffer &&
+      left.buffer.byteLength >= left.length * 4 &&
+      right.buffer.byteLength >= right.length * 4
+    ) {
+      pcmPool.push({ left, right });
+    }
+  }
 
   function destination() {
     return gainNode ?? context.destination;
@@ -296,18 +329,19 @@ export function createSound({
     teardownAecLoopback({ restoreDestination: false });
     pauses.length = 0;
     pending.length = 0;
+    pcmPool.length = 0;
+    interleavedScratch = null;
     workletState = "none";
     try {
+      if (workletNode?.port) workletNode.port.onmessage = null;
       workletNode?.port?.postMessage({ type: "reset" });
       workletNode?.disconnect();
     } catch (_error) {
-      // A node that will not disconnect is dropped with its context.
     }
     workletNode = null;
     try {
       gainNode?.disconnect?.();
     } catch (_error) {
-      // A node that will not disconnect is dropped with its context.
     }
     gainNode = null;
     for (const closing of [decoder, context]) {
@@ -316,7 +350,6 @@ export function createSound({
           closing.close();
         }
       } catch (_error) {
-        // A decoder or a context that will not close is dropped all the same.
       }
     }
     decoder = null;
@@ -340,6 +373,11 @@ export function createSound({
             numberOfOutputs: 1,
             outputChannelCount: [CHANNELS],
           });
+          node.port.onmessage = ({ data }) => {
+            if (!hasFailed && workletNode === node && data?.type === "recycle") {
+              recyclePcmPair(data.left, data.right);
+            }
+          };
           node.connect(destination());
           if (isMuted) node.port.postMessage({ type: "mute", muted: true });
           for (const chunk of pending.splice(0)) {
@@ -352,9 +390,9 @@ export function createSound({
           workletState = "ready";
         } catch (_error) {
           try {
+            if (node?.port) node.port.onmessage = null;
             node?.disconnect();
           } catch (_disconnectError) {
-            // A node that will not disconnect is dropped with its context.
           }
           workletNode = null;
           workletState = "fallback";
@@ -384,7 +422,11 @@ export function createSound({
       return;
     }
     const stride = data.numberOfChannels;
-    const interleaved = new Float32Array(frames * stride);
+    const needed = frames * stride;
+    if (!interleavedScratch || interleavedScratch.length < needed) {
+      interleavedScratch = new Float32Array(needed);
+    }
+    const interleaved = interleavedScratch.length === needed ? interleavedScratch : interleavedScratch.subarray(0, needed);
     data.copyTo(interleaved, { planeIndex: 0, format: "f32" });
     for (let i = 0; i < frames; i += 1) {
       left[i] = interleaved[i * stride];
@@ -396,15 +438,15 @@ export function createSound({
     const isLast = pauses.shift() === true;
     if (workletState === "ready" || workletState === "loading") {
       if (data.sampleRate === SAMPLE_RATE) {
-        const left = new Float32Array(data.numberOfFrames);
-        const right = new Float32Array(data.numberOfFrames);
-        // A mono packet is heard in both ears, using distinct buffers for transfer; interleaved
-        // formats de-interleave safely from plane 0.
+        const { left, right } = acquirePcmPair(data.numberOfFrames);
         copyAudioData(data, left, right);
         if (workletState === "ready") {
           workletNode.port.postMessage({ type: "pcm", left, right, pause: isLast }, [left.buffer, right.buffer]);
         } else {
-          while (pending.length >= MAX_PENDING_WORKLET) pending.shift();
+          while (pending.length >= MAX_PENDING_WORKLET) {
+            const dropped = pending.shift();
+            if (dropped) recyclePcmPair(dropped.left, dropped.right);
+          }
           pending.push({ left, right, pause: isLast });
         }
       }
@@ -417,11 +459,11 @@ export function createSound({
       if (typeof buffer.getChannelData === "function") {
         copyAudioData(data, buffer.getChannelData(0), buffer.getChannelData(1));
       } else {
-        const left = new Float32Array(data.numberOfFrames);
-        const right = new Float32Array(data.numberOfFrames);
+        const { left, right } = acquirePcmPair(data.numberOfFrames);
         copyAudioData(data, left, right);
         buffer.copyToChannel(left, 0);
         buffer.copyToChannel(right, 1);
+        recyclePcmPair(left, right);
       }
       const source = context.createBufferSource();
       source.buffer = buffer;
@@ -519,7 +561,9 @@ export function createSound({
           decoder.reset();
           decoder.configure(OPUS);
           pauses.length = 0;
-          pending.length = 0;
+          for (const chunk of pending.splice(0)) {
+            recyclePcmPair(chunk.left, chunk.right);
+          }
           workletNode?.port.postMessage({ type: "reset" });
         }
         if (decoder.decodeQueueSize > MAX_QUEUED) {

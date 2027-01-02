@@ -1465,7 +1465,7 @@ impl HostEngine {
         true
     }
 
-    pub fn attach_parity(&mut self, serial: u64, id: u32, parity: Vec<u8>) {
+    pub fn attach_parity(&mut self, serial: u64, id: u32, parity: impl Into<super::PooledBuf>) {
         if let Some(attempt) = self
             .attempt
             .as_mut()

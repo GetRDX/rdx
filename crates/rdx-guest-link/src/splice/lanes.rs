@@ -17,7 +17,7 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
     },
 };
 
@@ -81,13 +81,18 @@ impl SeatLane {
     }
 }
 
+#[derive(Default)]
+struct RoutePeers {
+    carrier: Option<(SeatId, CarrierLink)>,
+    lane: Option<(SeatId, LaneTransport)>,
+}
+
 /// Per-pipe datagram forwarding handle shared by the pipe's carrier and host lane tasks so
 /// datagrams never contend on the global `hub.slots` mutex.
 pub(super) struct DatagramRoute {
     pub(super) counts: Arc<PipeCounts>,
     stopped: AtomicBool,
-    carrier: Mutex<Option<(SeatId, CarrierLink)>>,
-    lane: Mutex<Option<(SeatId, LaneTransport)>>,
+    peers: RwLock<RoutePeers>,
 }
 
 impl DatagramRoute {
@@ -95,39 +100,39 @@ impl DatagramRoute {
         Self {
             counts,
             stopped: AtomicBool::new(false),
-            carrier: Mutex::new(None),
-            lane: Mutex::new(None),
+            peers: RwLock::new(RoutePeers::default()),
         }
     }
 
     #[cfg(feature = "webtransport")]
     pub(super) fn set_carrier(&self, id: SeatId, link: CarrierLink) {
-        *self.carrier.lock().expect("datagram route carrier") = Some((id, link));
+        self.peers.write().expect("datagram route").carrier = Some((id, link));
     }
 
     #[cfg(feature = "webtransport")]
     pub(super) fn clear_carrier(&self, id: SeatId) {
-        let mut slot = self.carrier.lock().expect("datagram route carrier");
-        if slot.as_ref().is_some_and(|(own, _)| *own == id) {
-            *slot = None;
+        let mut peers = self.peers.write().expect("datagram route");
+        if peers.carrier.as_ref().is_some_and(|(own, _)| *own == id) {
+            peers.carrier = None;
         }
     }
 
     pub(super) fn set_lane(&self, id: SeatId, transport: LaneTransport) {
-        *self.lane.lock().expect("datagram route lane") = Some((id, transport));
+        self.peers.write().expect("datagram route").lane = Some((id, transport));
     }
 
     pub(super) fn clear_lane(&self, id: SeatId) {
-        let mut slot = self.lane.lock().expect("datagram route lane");
-        if slot.as_ref().is_some_and(|(own, _)| *own == id) {
-            *slot = None;
+        let mut peers = self.peers.write().expect("datagram route");
+        if peers.lane.as_ref().is_some_and(|(own, _)| *own == id) {
+            peers.lane = None;
         }
     }
 
     pub(super) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        *self.carrier.lock().expect("datagram route carrier") = None;
-        *self.lane.lock().expect("datagram route lane") = None;
+        let mut peers = self.peers.write().expect("datagram route");
+        peers.carrier = None;
+        peers.lane = None;
     }
 
     pub(super) fn active_carrier(
@@ -138,21 +143,13 @@ impl DatagramRoute {
         if self.stopped.load(Ordering::Acquire) {
             return None;
         }
-        let lane_matches = self
-            .lane
-            .lock()
-            .expect("datagram route lane")
-            .as_ref()
-            .is_some_and(|(own, _)| *own == lane_id);
-        if !lane_matches {
-            return None;
-        }
-        let link = self
-            .carrier
-            .lock()
-            .expect("datagram route carrier")
-            .as_ref()
-            .map(|(_, link)| link.clone())?;
+        let link = {
+            let peers = self.peers.read().expect("datagram route");
+            if !peers.lane.as_ref().is_some_and(|(own, _)| *own == lane_id) {
+                return None;
+            }
+            peers.carrier.as_ref().map(|(_, link)| link.clone())?
+        };
         let handing = Handing::try_start(&self.counts, meter)?;
         Some((link, handing))
     }
@@ -166,21 +163,20 @@ impl DatagramRoute {
         if self.stopped.load(Ordering::Acquire) {
             return None;
         }
-        let carrier_matches = self
-            .carrier
-            .lock()
-            .expect("datagram route carrier")
-            .as_ref()
-            .is_some_and(|(own, _)| *own == carrier_id);
-        if !carrier_matches {
-            return None;
-        }
-        let transport = self
-            .lane
-            .lock()
-            .expect("datagram route lane")
-            .as_ref()
-            .map(|(_, transport)| transport.clone())?;
+        let transport = {
+            let peers = self.peers.read().expect("datagram route");
+            if !peers
+                .carrier
+                .as_ref()
+                .is_some_and(|(own, _)| *own == carrier_id)
+            {
+                return None;
+            }
+            peers
+                .lane
+                .as_ref()
+                .map(|(_, transport)| transport.clone())?
+        };
         let handing = Handing::try_start(&self.counts, meter)?;
         Some((transport, handing))
     }

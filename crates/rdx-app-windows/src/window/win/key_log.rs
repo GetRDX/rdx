@@ -6,56 +6,41 @@
 //! would be a keylogger.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::input::hook::{HookInputs, HookStep};
 use crate::input::win::hook_stats;
 
-/// The file restarts empty when it would grow past this.
 const MAX_BYTES: u64 = 1024 * 1024;
-/// How often a changed set of counts is written.
 const COUNTERS_EVERY: Duration = Duration::from_secs(5);
-/// Where the log is, under the channel's directory.
 const FILE_NAME: &str = "app-keys.log";
+const QUEUE_CAPACITY: usize = 256;
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The counts the log keeps, each a number of keys and nothing about which.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
-    /// Keyboard records raw input delivered.
     pub raw_events: u64,
-    /// Raw records that arrived while the hook was held, when raw input is off: records
-    /// queued before it went off, or a registration that came back.
     pub raw_while_hooked: u64,
-    /// Keys handed to the core.
     pub forwarded: u64,
-    /// Keys the key tracker kept for the shell.
     pub swallowed: u64,
-    /// Keys the hook posted to the window.
     pub hook_messages: u64,
-    /// Keys that arrived while there was no session.
     pub without_session: u64,
-    /// Calls of the low-level hook procedure.
     pub hook_calls: u64,
-    /// Calls for a key the hook forwards.
     pub hook_matched: u64,
-    /// Forwarded keys the procedure posted to the window.
     pub hook_posted: u64,
-    /// Forwarded keys the post refused.
     pub hook_post_failed: u64,
-    /// The longest the window spent on one message since the last line, in milliseconds.
     pub max_handle_ms: u64,
-    /// The longest one pass of the thread's message loop took since the last line, in
-    /// milliseconds ([`dispatched`]).
     pub max_dispatch_ms: u64,
 }
 
 impl Counters {
-    /// Whether a line is due: any count changed. The longest handling and dispatch are left
-    /// out, as they start over after each line and would otherwise ask for one every time.
     fn differs_from(&self, other: &Counters) -> bool {
         let without_latency = |counters: &Counters| Counters {
             max_handle_ms: 0,
@@ -66,7 +51,6 @@ impl Counters {
     }
 }
 
-/// The line of counts.
 pub fn counters_line(at_ms: u64, counters: &Counters) -> String {
     format!(
         "{at_ms} counters raw={} raw_while_hooked={} forwarded={} swallowed={} hook_msgs={} \
@@ -87,21 +71,13 @@ pub fn counters_line(at_ms: u64, counters: &Counters) -> String {
     )
 }
 
-/// The longest pass of the message loop since a counters line last took it, in milliseconds.
-/// One loop serves every window of the thread, so it is the thread's, not a window's.
 static MAX_DISPATCH_MS: AtomicU64 = AtomicU64::new(0);
 
-/// How long one pass of the thread's message loop took, from GetMessageW returning to its next
-/// call: the whole dispatch of a message, the chrome's wake-up after it and any other window's
-/// message included. It is the time the thread pumped nothing. A pass that runs a modal loop
-/// of the system (a window being dragged, a menu) counts as long although that loop pumps.
 pub fn dispatched(took: Duration) {
     let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
     MAX_DISPATCH_MS.fetch_max(ms, Ordering::Relaxed);
 }
 
-/// The line for a pass of `settle_hook` whose inputs changed: each input, the step decided,
-/// and for an install how it ended (`Err` holds the system's error code).
 pub fn inputs_line(
     at_ms: u64,
     inputs: &HookInputs,
@@ -132,12 +108,10 @@ pub fn inputs_line(
     line
 }
 
-/// A line for one change of state: a name and a word or number for it.
 pub fn event_line(at_ms: u64, name: &str, value: &str) -> String {
     format!("{at_ms} {name} {value}")
 }
 
-/// What a count is of.
 #[derive(Clone, Copy, Debug)]
 pub enum Count {
     RawEvent,
@@ -148,10 +122,154 @@ pub enum Count {
     WithoutSession,
 }
 
-struct Inner {
-    file: Option<BufWriter<File>>,
+struct QueueState {
+    lines: VecDeque<String>,
+    flush_requested: u64,
+    flush_completed: u64,
+    closed: bool,
+}
+
+struct Writer {
+    shared: Arc<(Mutex<QueueState>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Writer {
+    fn spawn(path: PathBuf, file: File, written: u64) -> Option<Self> {
+        let shared = Arc::new((
+            Mutex::new(QueueState {
+                lines: VecDeque::with_capacity(QUEUE_CAPACITY),
+                flush_requested: 0,
+                flush_completed: 0,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let thread = thread::Builder::new()
+            .name("rdx-key-log".into())
+            .spawn(move || writer_loop(path, BufWriter::new(file), written, worker_shared))
+            .ok()?;
+        Some(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    fn push(&self, line: String) {
+        let (lock, cv) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return;
+        }
+        while state.lines.len() >= QUEUE_CAPACITY {
+            state.lines.pop_front();
+        }
+        state.lines.push_back(line);
+        cv.notify_one();
+    }
+
+    fn flush(&self) {
+        let (lock, cv) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return;
+        }
+        state.flush_requested = state.flush_requested.saturating_add(1);
+        let target = state.flush_requested;
+        cv.notify_all();
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        while state.flush_completed < target && !state.closed {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, timed_out) = cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next;
+            if timed_out.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        {
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn writer_loop(
     path: PathBuf,
-    written: u64,
+    mut file: BufWriter<File>,
+    mut written: u64,
+    shared: Arc<(Mutex<QueueState>, Condvar)>,
+) {
+    let (lock, cv) = &*shared;
+    let mut batch = Vec::new();
+    loop {
+        let (target_flush, is_closed) = {
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while state.lines.is_empty()
+                && state.flush_completed >= state.flush_requested
+                && !state.closed
+            {
+                state = cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+            batch.extend(state.lines.drain(..));
+            (state.flush_requested, state.closed)
+        };
+        let mut failed = false;
+        for line in batch.drain(..) {
+            if written >= MAX_BYTES {
+                match File::create(&path) {
+                    Ok(fresh) => {
+                        file = BufWriter::new(fresh);
+                        written = 0;
+                    }
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if writeln!(file, "{line}").is_err() {
+                failed = true;
+                break;
+            }
+            written += line.len() as u64 + 1;
+        }
+        if !failed && file.flush().is_err() {
+            failed = true;
+        }
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if failed {
+            state.closed = true;
+            state.lines.clear();
+            cv.notify_all();
+            break;
+        }
+        if target_flush > state.flush_completed {
+            state.flush_completed = target_flush;
+            cv.notify_all();
+        }
+        if is_closed && state.lines.is_empty() {
+            break;
+        }
+    }
+}
+
+struct Inner {
+    writer: Option<Writer>,
     started: Instant,
     counters: Counters,
     last_written: Counters,
@@ -164,21 +282,9 @@ impl Inner {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// Adds a line, restarting the file when it is full. A file that cannot be written is
-    /// given up: the log is a courtesy and never costs the window anything.
-    fn append(&mut self, line: &str, is_flushed: bool) {
-        if self.written >= MAX_BYTES {
-            self.file = File::create(&self.path).ok().map(BufWriter::new);
-            self.written = 0;
-        }
-        let Some(file) = self.file.as_mut() else {
-            return;
-        };
-        let wrote =
-            writeln!(file, "{line}").and_then(|()| if is_flushed { file.flush() } else { Ok(()) });
-        match wrote {
-            Ok(()) => self.written += line.len() as u64 + 1,
-            Err(_) => self.file = None,
+    fn append(&mut self, line: String) {
+        if let Some(writer) = self.writer.as_ref() {
+            writer.push(line);
         }
     }
 
@@ -193,43 +299,35 @@ impl Inner {
         }
         self.counters.max_dispatch_ms = MAX_DISPATCH_MS.swap(0, Ordering::Relaxed);
         let line = counters_line(self.at_ms(), &self.counters);
-        self.append(&line, true);
+        self.append(line);
         self.last_written = self.counters;
         self.counters.max_handle_ms = 0;
         self.last_counters_at = Instant::now();
     }
 }
 
-/// The window's key log. Every method takes `&self`: the window keeps it in a field.
 pub struct KeyLog(RefCell<Inner>);
 
 impl KeyLog {
-    /// Opens the log beside the settings, in `<root>/logs`. A window with no settings root
-    /// (a run with its own state directory) keeps no log.
     pub fn open(settings_root: Option<&str>) -> KeyLog {
         let path = settings_root.map(|root| PathBuf::from(root).join("logs").join(FILE_NAME));
-        let opened = path.as_ref().and_then(|path| {
+        let opened = path.and_then(|path| {
             fs::create_dir_all(path.parent()?).ok()?;
-            let size = fs::metadata(path).map_or(0, |meta| meta.len());
+            let size = fs::metadata(&path).map_or(0, |meta| meta.len());
             if size > MAX_BYTES {
-                return File::create(path).ok().map(|file| (file, 0));
+                return File::create(&path).ok().map(|file| (path, file, 0));
             }
             let file = OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(path)
+                .open(&path)
                 .ok()?;
-            Some((file, size))
+            Some((path, file, size))
         });
         let now = Instant::now();
-        let (file, written) = match opened {
-            Some((file, size)) => (Some(BufWriter::new(file)), size),
-            None => (None, 0),
-        };
+        let writer = opened.and_then(|(path, file, size)| Writer::spawn(path, file, size));
         let log = KeyLog(RefCell::new(Inner {
-            file,
-            path: path.unwrap_or_default(),
-            written,
+            writer,
             started: now,
             counters: Counters::default(),
             last_written: Counters::default(),
@@ -243,15 +341,13 @@ impl KeyLog {
     pub fn event(&self, name: &str, value: &str) {
         let mut inner = self.0.borrow_mut();
         let line = event_line(inner.at_ms(), name, value);
-        inner.append(&line, true);
+        inner.append(line);
     }
 
-    /// How registering for raw keyboard records ended; `Err` holds the system's error code.
     pub fn raw_registration(&self, outcome: Result<(), i32>) {
         self.outcome("raw_keyboard_registration", outcome);
     }
 
-    /// How ending the raw keyboard records for the hook's time ended.
     pub fn raw_removal(&self, outcome: Result<(), i32>) {
         self.outcome("raw_keyboard_removal", outcome);
     }
@@ -263,8 +359,6 @@ impl KeyLog {
         }
     }
 
-    /// A pass of `settle_hook`. Written only when an input changed since the last one
-    /// written, or when the pass did something.
     pub fn settle(
         &self,
         inputs: HookInputs,
@@ -277,10 +371,9 @@ impl KeyLog {
         }
         inner.last_inputs = Some(inputs);
         let line = inputs_line(inner.at_ms(), &inputs, step, install);
-        inner.append(&line, true);
+        inner.append(line);
     }
 
-    /// How long the window spent on one message; the longest is kept for the next line.
     pub fn handled(&self, took: Duration) {
         let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
         let counters = &mut self.0.borrow_mut().counters;
@@ -300,8 +393,6 @@ impl KeyLog {
         *slot += 1;
     }
 
-    /// Writes the counts when they changed and it has been a while. Cheap enough for every
-    /// message of the window.
     pub fn tick(&self) {
         let mut inner = self.0.borrow_mut();
         if inner.last_counters_at.elapsed() >= COUNTERS_EVERY {
@@ -310,12 +401,14 @@ impl KeyLog {
         }
     }
 
-    /// The window closed: the last counts, and everything written out.
     pub fn close(&self) {
         let mut inner = self.0.borrow_mut();
         inner.write_counters();
         let line = event_line(inner.at_ms(), "window", "closed");
-        inner.append(&line, true);
+        inner.append(line);
+        if let Some(writer) = inner.writer.as_ref() {
+            writer.flush();
+        }
     }
 }
 

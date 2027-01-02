@@ -353,3 +353,97 @@ test("M29: createSound does not latch hasFailed when gestureless context.resume 
   assert.equal(resumeAttempts, 2);
   sound.stop();
 });
+
+test("sound.js and sound-worklet.js pool and recycle transferred stereo PCM buffers across packets", async () => {
+  const toWorklet = [];
+  let workletPort = null;
+  let ProcessorClass = null;
+  const prevBase = globalThis.AudioWorkletProcessor;
+  const prevRegister = globalThis.registerProcessor;
+  try {
+    globalThis.AudioWorkletProcessor = class AudioWorkletProcessor {
+      constructor() {
+        this.port = {
+          onmessage: null,
+          postMessage: (msg, transfer) => {
+            workletPort?.onmessage?.({ data: msg });
+            toWorklet.push({ dir: "recycle", msg, transfer });
+          },
+        };
+      }
+    };
+    globalThis.registerProcessor = (_name, ctor) => {
+      ProcessorClass = ctor;
+    };
+    await import(`../../page/sound-worklet.js?recycle-test=${Date.now()}`);
+    const proc = new ProcessorClass();
+
+    class Decoder {
+      constructor({ output, error }) {
+        Object.assign(this, { output, error, decodeQueueSize: 0, state: "unconfigured" });
+      }
+      configure() { this.state = "configured"; }
+      reset() { this.state = "unconfigured"; }
+      close() { this.state = "closed"; }
+      decode() {
+        this.output({
+          format: "f32-planar",
+          sampleRate: 48000,
+          numberOfFrames: 480,
+          numberOfChannels: 2,
+          copyTo(dest) { dest.fill(0.25); },
+          close() {},
+        });
+      }
+    }
+    class Chunk { constructor(init) { Object.assign(this, init); } }
+    class Context {
+      constructor() {
+        this.currentTime = 0;
+        this.state = "running";
+        this.destination = {};
+        this.audioWorklet = { addModule: async () => {} };
+      }
+      resume() { return Promise.resolve(); }
+      close() { this.state = "closed"; }
+      createGain() {
+        return { gain: { value: 1 }, connect() {}, disconnect() {} };
+      }
+    }
+    class WorkletNode {
+      constructor() {
+        this.port = {
+          onmessage: null,
+          postMessage: (msg, transfer) => {
+            toWorklet.push({ dir: "pcm", msg, transfer });
+            proc.port.onmessage({ data: msg });
+          },
+        };
+        workletPort = this.port;
+      }
+      connect() {}
+      disconnect() {}
+    }
+
+    const sound = createSound({ Decoder, Chunk, Context, WorkletNode, listen: () => {} });
+    sound.turnOn();
+    await flush();
+
+    sound.push({ bytes: new Uint8Array([1]), reset: false, pause: false });
+    sound.push({ bytes: new Uint8Array([2]), reset: false, pause: false });
+    sound.push({ bytes: new Uint8Array([3]), reset: false, pause: false });
+
+    const pcmMsgs = toWorklet.filter((entry) => entry.dir === "pcm" && entry.msg.type === "pcm");
+    const recycleMsgs = toWorklet.filter((entry) => entry.dir === "recycle" && entry.msg.type === "recycle");
+    assert.equal(pcmMsgs.length, 3);
+    assert.equal(recycleMsgs.length, 3);
+    assert.equal(pcmMsgs[1].msg.left.buffer, pcmMsgs[0].msg.left.buffer, "second packet reuses recycled left buffer");
+    assert.equal(pcmMsgs[1].msg.right.buffer, pcmMsgs[0].msg.right.buffer, "second packet reuses recycled right buffer");
+    assert.equal(pcmMsgs[2].msg.left.buffer, pcmMsgs[0].msg.left.buffer, "third packet reuses recycled left buffer");
+    sound.stop();
+  } finally {
+    globalThis.AudioWorkletProcessor = prevBase;
+    globalThis.registerProcessor = prevRegister;
+  }
+});
+

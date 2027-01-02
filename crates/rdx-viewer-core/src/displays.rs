@@ -11,7 +11,15 @@ use crate::facade::{
     DisplayAvailability, DisplayError, DisplayList, DisplayReason, DisplayRect, DisplayRefusal,
     HostDisplay,
 };
+#[cfg(feature = "media")]
 use crate::quality::sender::next_serial;
+#[cfg(not(feature = "media"))]
+fn next_serial(serial: u16) -> u16 {
+    match serial.wrapping_add(1) {
+        0 => 1,
+        next => next,
+    }
+}
 use rdx_input::displays::{
     is_at_or_after, Entry, PictureReason, Select, SelectResult, Spacing, State, SEND_INTERVAL,
 };

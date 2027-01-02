@@ -3,7 +3,15 @@
 //! selection or this process ends.
 
 use std::{
-    io,
+    ffi::OsStr,
+    fs, io,
+    io::{Read, Write},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        io::{AsRawFd, RawFd},
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command as ProcessCommand, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
@@ -41,12 +49,42 @@ const ABANDON_GRACE_NS: u64 = 250_000_000;
 const PUMP: Duration = Duration::from_millis(10);
 /// How long a connect to the X server may take, the bound the host's capture keeps.
 const CONNECT_WITHIN: Duration = Duration::from_secs(2);
+const WAYLAND_TOOL_DIRS: [&str; 4] = [
+    "/usr/bin",
+    "/usr/local/bin",
+    "/bin",
+    "/run/current-system/sw/bin",
+];
+const MAX_TYPES_BYTES: usize = 64 * 1024;
+const TEXT_MIME: &str = "text/plain;charset=utf-8";
+const PNG_MIME: &str = "image/png";
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+const TEXT_MIMES: [&str; 4] = [TEXT_MIME, "UTF8_STRING", "text/plain", "STRING"];
 
 /// X11 keeps no count of the `CLIPBOARD` selection's changes that a process could read
 /// without watching for them, so a Linux host or viewer cannot tell: None. Watching for the
 /// selection's owner (XFixes) is the way to add one.
 pub fn change_mark() -> Option<u64> {
     None
+}
+
+pub fn is_available() -> bool {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY");
+    let x11 = std::env::var_os("DISPLAY");
+    availability_for(wayland.as_deref(), x11.as_deref(), || {
+        WaylandTools::discover().is_some()
+    })
+}
+
+fn availability_for(
+    wayland_display: Option<&OsStr>,
+    x11_display: Option<&OsStr>,
+    has_wayland_tools: impl FnOnce() -> bool,
+) -> bool {
+    if wayland_display.is_some_and(|value| !value.is_empty()) {
+        return has_wayland_tools();
+    }
+    x11_display.is_some_and(|value| !value.is_empty())
 }
 
 #[derive(Clone, Copy)]
@@ -129,10 +167,12 @@ pub struct ClipboardWorker {
 
 impl ClipboardWorker {
     pub fn start(operation: Operation, deadline: Deadline) -> io::Result<Self> {
-        if matches!(&operation, Operation::Write(text) if text.len() > MAX_TEXT) {
+        if matches!(&operation, Operation::Write(text) if text.len() > MAX_TEXT)
+            || matches!(&operation, Operation::WritePng(png) if png.len() > MAX_PNG)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "clipboard text too large",
+                "clipboard contents too large",
             ));
         }
         Self::spawn(deadline, move |cancel| execute(operation, deadline, cancel))
@@ -226,12 +266,472 @@ fn execute(operation: Operation, deadline: Deadline, cancel: Arc<AtomicBool>) ->
     if deadline.expired() {
         return Outcome::Expired {};
     }
+    if matches!(operation, Operation::RequestSetup) {
+        return Outcome::AccessAllowed {};
+    }
+    if wayland_session() {
+        let Some(tools) = WaylandTools::discover() else {
+            return Outcome::Failed {};
+        };
+        return execute_wayland(&tools, operation, deadline, &cancel);
+    }
     match operation {
         Operation::RequestSetup => Outcome::AccessAllowed {},
         Operation::Read | Operation::ReadAny => read_selection(deadline, &cancel),
         Operation::Write(text) => publish_owned(text, deadline, cancel),
         Operation::WritePng(_) => Outcome::Failed {},
     }
+}
+
+fn wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WaylandTools {
+    wl_copy: PathBuf,
+    wl_paste: PathBuf,
+}
+
+impl WaylandTools {
+    fn discover() -> Option<Self> {
+        Self::discover_in(&WAYLAND_TOOL_DIRS, effective_uid())
+    }
+
+    fn discover_in<P: AsRef<Path>>(dirs: &[P], allowed_uid: u32) -> Option<Self> {
+        let wl_copy = find_safe_tool(dirs, "wl-copy", allowed_uid)?;
+        let wl_paste = find_safe_tool(dirs, "wl-paste", allowed_uid)?;
+        Some(Self { wl_copy, wl_paste })
+    }
+}
+
+fn effective_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+fn find_safe_tool<P: AsRef<Path>>(dirs: &[P], name: &str, allowed_uid: u32) -> Option<PathBuf> {
+    for dir in dirs {
+        let candidate = dir.as_ref().join(name);
+        if is_safe_executable(&candidate, allowed_uid) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_safe_dir(path: &Path, allowed_uid: u32) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    meta.is_dir()
+        && (meta.uid() == 0 || meta.uid() == allowed_uid)
+        && (meta.permissions().mode() & 0o022 == 0)
+}
+
+fn is_safe_executable(path: &Path, allowed_uid: u32) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if !is_safe_dir(parent, allowed_uid) {
+        return false;
+    }
+    let Ok(link_meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if link_meta.uid() != 0 && link_meta.uid() != allowed_uid {
+        return false;
+    }
+    let target = if link_meta.file_type().is_symlink() {
+        let Ok(resolved) = fs::canonicalize(path) else {
+            return false;
+        };
+        let Some(resolved_parent) = resolved.parent() else {
+            return false;
+        };
+        if !is_safe_dir(resolved_parent, allowed_uid) {
+            return false;
+        }
+        resolved
+    } else {
+        path.to_path_buf()
+    };
+    let Ok(meta) = fs::symlink_metadata(&target) else {
+        return false;
+    };
+    let mode = meta.permissions().mode();
+    meta.is_file()
+        && (mode & 0o111 != 0)
+        && (meta.uid() == 0 || meta.uid() == allowed_uid)
+        && (mode & 0o022 == 0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaylandTarget {
+    Utf8(&'static str),
+    Latin1,
+    Png,
+}
+
+fn select_wayland_mime(offered: &str, include_images: bool) -> Option<WaylandTarget> {
+    let lines: Vec<&str> = offered
+        .lines()
+        .map(|line| line.trim_end_matches('\r').trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    for mime in TEXT_MIMES {
+        if lines.contains(&mime) {
+            return Some(if mime == "STRING" {
+                WaylandTarget::Latin1
+            } else {
+                WaylandTarget::Utf8(mime)
+            });
+        }
+    }
+    if include_images && lines.contains(&PNG_MIME) {
+        return Some(WaylandTarget::Png);
+    }
+    None
+}
+
+fn execute_wayland(
+    tools: &WaylandTools,
+    operation: Operation,
+    deadline: Deadline,
+    cancel: &AtomicBool,
+) -> Outcome {
+    if cancel.load(Ordering::Acquire) {
+        return Outcome::Cancelled {};
+    }
+    if deadline.expired() {
+        return Outcome::Expired {};
+    }
+    match operation {
+        Operation::RequestSetup => Outcome::AccessAllowed {},
+        Operation::Read => wayland_read(tools, false, deadline, cancel),
+        Operation::ReadAny => wayland_read(tools, true, deadline, cancel),
+        Operation::Write(text) => wayland_write(
+            tools,
+            TEXT_MIME,
+            text.as_bytes(),
+            MAX_TEXT,
+            deadline,
+            cancel,
+        ),
+        Operation::WritePng(png) => wayland_write(tools, PNG_MIME, &png, MAX_PNG, deadline, cancel),
+    }
+}
+
+fn wayland_read(
+    tools: &WaylandTools,
+    include_images: bool,
+    deadline: Deadline,
+    cancel: &AtomicBool,
+) -> Outcome {
+    let listed = run_wayland_paste(
+        &tools.wl_paste,
+        &["--list-types"],
+        MAX_TYPES_BYTES,
+        deadline,
+        cancel,
+    );
+    let types_bytes = match listed {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Outcome::NoText {},
+        Err(outcome) => return outcome,
+    };
+    let Ok(offered) = String::from_utf8(types_bytes) else {
+        return Outcome::Failed {};
+    };
+    let Some(target) = select_wayland_mime(&offered, include_images) else {
+        return Outcome::NoText {};
+    };
+    match target {
+        WaylandTarget::Utf8(mime) => {
+            match run_wayland_paste(
+                &tools.wl_paste,
+                &["--no-newline", "--type", mime],
+                MAX_TEXT,
+                deadline,
+                cancel,
+            ) {
+                Ok(Some(bytes)) => decode_utf8(bytes),
+                Ok(None) => Outcome::NoText {},
+                Err(outcome) => outcome,
+            }
+        }
+        WaylandTarget::Latin1 => {
+            match run_wayland_paste(
+                &tools.wl_paste,
+                &["--no-newline", "--type", "STRING"],
+                MAX_TEXT,
+                deadline,
+                cancel,
+            ) {
+                Ok(Some(bytes)) => decode_latin1(bytes),
+                Ok(None) => Outcome::NoText {},
+                Err(outcome) => outcome,
+            }
+        }
+        WaylandTarget::Png => {
+            match run_wayland_paste(
+                &tools.wl_paste,
+                &["--type", PNG_MIME],
+                MAX_PNG,
+                deadline,
+                cancel,
+            ) {
+                Ok(Some(bytes)) if bytes.starts_with(&PNG_SIGNATURE) => Outcome::Png { png: bytes },
+                Ok(Some(_)) => Outcome::Failed {},
+                Ok(None) => Outcome::NoText {},
+                Err(outcome) => outcome,
+            }
+        }
+    }
+}
+
+fn run_wayland_paste(
+    program: &Path,
+    args: &[&str],
+    max_bytes: usize,
+    deadline: Deadline,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<u8>>, Outcome> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(Outcome::Cancelled {});
+    }
+    if deadline.expired() {
+        return Err(Outcome::Expired {});
+    }
+    let mut child = ProcessCommand::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Outcome::Failed {})?;
+    let mut stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            kill_and_reap(&mut child);
+            return Err(Outcome::Failed {});
+        }
+    };
+    if set_nonblocking(stdout.as_raw_fd()).is_err() {
+        kill_and_reap(&mut child);
+        return Err(Outcome::Failed {});
+    }
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            kill_and_reap(&mut child);
+            return Err(Outcome::Cancelled {});
+        }
+        if deadline.expired() {
+            kill_and_reap(&mut child);
+            return Err(Outcome::Expired {});
+        }
+        match poll_fd(stdout.as_raw_fd(), libc::POLLIN, poll_timeout_ms(deadline)) {
+            Ok(0) => continue,
+            Ok(_) => {}
+            Err(_) => {
+                kill_and_reap(&mut child);
+                return Err(Outcome::Failed {});
+            }
+        }
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    drop(stdout);
+                    return finish_paste_child(&mut child, out, deadline, cancel);
+                }
+                Ok(read) => {
+                    if out.len().saturating_add(read) > max_bytes {
+                        drop(stdout);
+                        kill_and_reap(&mut child);
+                        return Err(Outcome::TooLarge {});
+                    }
+                    out.extend_from_slice(&chunk[..read]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    drop(stdout);
+                    kill_and_reap(&mut child);
+                    return Err(Outcome::Failed {});
+                }
+            }
+        }
+    }
+}
+
+fn finish_paste_child(
+    child: &mut Child,
+    out: Vec<u8>,
+    deadline: Deadline,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<u8>>, Outcome> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(Some(out))
+                } else {
+                    Ok(None)
+                };
+            }
+            Ok(None) => {
+                if cancel.load(Ordering::Acquire) {
+                    kill_and_reap(child);
+                    return Err(Outcome::Cancelled {});
+                }
+                if deadline.expired() {
+                    kill_and_reap(child);
+                    return Err(Outcome::Expired {});
+                }
+                thread::sleep(OPEN_RETRY);
+            }
+            Err(_) => {
+                kill_and_reap(child);
+                return Err(Outcome::Failed {});
+            }
+        }
+    }
+}
+
+fn wayland_write(
+    tools: &WaylandTools,
+    mime: &str,
+    bytes: &[u8],
+    max_bytes: usize,
+    deadline: Deadline,
+    cancel: &AtomicBool,
+) -> Outcome {
+    if cancel.load(Ordering::Acquire) {
+        return Outcome::Cancelled {};
+    }
+    if deadline.expired() {
+        return Outcome::Expired {};
+    }
+    if bytes.len() > max_bytes {
+        return Outcome::TooLarge {};
+    }
+    if mime == PNG_MIME && !bytes.starts_with(&PNG_SIGNATURE) {
+        return Outcome::Failed {};
+    }
+    let Ok(mut child) = ProcessCommand::new(&tools.wl_copy)
+        .args(["--type", mime])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Outcome::Failed {};
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        kill_and_reap(&mut child);
+        return Outcome::Failed {};
+    };
+    if set_nonblocking(stdin.as_raw_fd()).is_err() {
+        kill_and_reap(&mut child);
+        return Outcome::Failed {};
+    }
+    let mut written = 0;
+    while written < bytes.len() {
+        if cancel.load(Ordering::Acquire) || deadline.expired() {
+            drop(stdin);
+            kill_and_reap(&mut child);
+            return Outcome::Unknown {};
+        }
+        match poll_fd(stdin.as_raw_fd(), libc::POLLOUT, poll_timeout_ms(deadline)) {
+            Ok(0) => continue,
+            Ok(_) => {}
+            Err(_) => {
+                drop(stdin);
+                kill_and_reap(&mut child);
+                return Outcome::Failed {};
+            }
+        }
+        match stdin.write(&bytes[written..]) {
+            Ok(0) => {
+                drop(stdin);
+                kill_and_reap(&mut child);
+                return Outcome::Failed {};
+            }
+            Ok(count) => written += count,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                drop(stdin);
+                kill_and_reap(&mut child);
+                return Outcome::Failed {};
+            }
+        }
+    }
+    drop(stdin);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Outcome::Written {}
+                } else {
+                    Outcome::Failed {}
+                };
+            }
+            Ok(None) => {
+                if cancel.load(Ordering::Acquire) || deadline.expired() {
+                    kill_and_reap(&mut child);
+                    return Outcome::Unknown {};
+                }
+                thread::sleep(OPEN_RETRY);
+            }
+            Err(_) => {
+                kill_and_reap(&mut child);
+                return Outcome::Failed {};
+            }
+        }
+    }
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let updated = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if updated < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn poll_timeout_ms(deadline: Deadline) -> libc::c_int {
+    let remaining_ns = deadline.0.saturating_sub(Deadline::now_ns());
+    let remaining_ms = remaining_ns.div_ceil(1_000_000);
+    remaining_ms.min(PUMP.as_millis() as u64).max(1) as libc::c_int
+}
+
+fn poll_fd(fd: RawFd, events: libc::c_short, timeout_ms: libc::c_int) -> io::Result<libc::c_int> {
+    let mut entry = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    loop {
+        let ready = unsafe { libc::poll(&mut entry, 1, timeout_ms) };
+        if ready >= 0 {
+            return Ok(ready);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 enum Command {
@@ -1196,5 +1696,261 @@ mod tests {
             Outcome::Written {}
         ));
         assert_eq!(raw_utf8(&display.name).as_deref(), Some(&b"after"[..]));
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("rdx-clip-{tag}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            Self(path)
+        }
+
+        fn script(&self, name: &str, body: &str, mode: u32) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fake_wayland_tools(dir: &TempDir) -> WaylandTools {
+        let store = dir.0.join("store");
+        let mime_file = dir.0.join("mime");
+        let copy_script = format!(
+            "mime=\"text/plain;charset=utf-8\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"--type\" ]; then shift; mime=\"$1\"; fi\n\
+               shift\n\
+             done\n\
+             printf '%s\\n' \"$mime\" > '{}'\n\
+             cat > '{}'\n",
+            mime_file.display(),
+            store.display(),
+        );
+        let paste_script = format!(
+            "if [ \"$1\" = \"--list-types\" ]; then\n\
+               if [ ! -f '{}' ]; then exit 1; fi\n\
+               cat '{}'\n\
+               exit 0\n\
+             fi\n\
+             if [ ! -f '{}' ]; then exit 1; fi\n\
+             cat '{}'\n",
+            mime_file.display(),
+            mime_file.display(),
+            store.display(),
+            store.display(),
+        );
+        let wl_copy = dir.script("wl-copy", &copy_script, 0o755);
+        let wl_paste = dir.script("wl-paste", &paste_script, 0o755);
+        WaylandTools { wl_copy, wl_paste }
+    }
+
+    #[test]
+    fn oversized_png_writes_are_refused_before_a_worker_starts() {
+        let later = Deadline(Deadline::now_ns() + 60_000_000_000);
+        assert!(ClipboardWorker::start(Operation::WritePng(vec![0; MAX_PNG + 1]), later).is_err());
+    }
+
+    #[test]
+    fn availability_prefers_wayland_tools_over_xwayland_display() {
+        let wl = Some(OsStr::new("wayland-0"));
+        let x11 = Some(OsStr::new(":0"));
+        let empty = Some(OsStr::new(""));
+        assert!(availability_for(wl, x11, || true));
+        assert!(!availability_for(wl, x11, || false));
+        assert!(availability_for(wl, None, || true));
+        assert!(!availability_for(wl, None, || false));
+        assert!(availability_for(None, x11, || false));
+        assert!(availability_for(empty, x11, || false));
+        assert!(!availability_for(None, None, || true));
+        assert!(!availability_for(empty, empty, || true));
+    }
+
+    #[test]
+    fn wayland_mime_selection_prefers_utf8_text_and_gates_png() {
+        assert_eq!(
+            select_wayland_mime("image/png\ntext/plain;charset=utf-8\nSTRING\n", true),
+            Some(WaylandTarget::Utf8(TEXT_MIME))
+        );
+        assert_eq!(
+            select_wayland_mime("STRING\nUTF8_STRING\n", false),
+            Some(WaylandTarget::Utf8("UTF8_STRING"))
+        );
+        assert_eq!(
+            select_wayland_mime("text/plain\r\n", false),
+            Some(WaylandTarget::Utf8("text/plain"))
+        );
+        assert_eq!(
+            select_wayland_mime("STRING\n", false),
+            Some(WaylandTarget::Latin1)
+        );
+        assert_eq!(select_wayland_mime("image/png\n", false), None);
+        assert_eq!(
+            select_wayland_mime("image/png\n", true),
+            Some(WaylandTarget::Png)
+        );
+        assert_eq!(select_wayland_mime("text/html\n", true), None);
+    }
+
+    #[test]
+    fn wayland_tool_discovery_enforces_ownership_and_permissions() {
+        let dir = TempDir::new("discover");
+        let uid = effective_uid();
+        let copy = dir.script("wl-copy", "exit 0\n", 0o755);
+        let paste = dir.script("wl-paste", "exit 0\n", 0o755);
+        assert_eq!(
+            WaylandTools::discover_in(&[&dir.0], uid),
+            Some(WaylandTools {
+                wl_copy: copy.clone(),
+                wl_paste: paste.clone(),
+            })
+        );
+        assert_eq!(WaylandTools::discover_in(&[&dir.0], uid + 1), None);
+
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(WaylandTools::discover_in(&[&dir.0], uid), None);
+
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(WaylandTools::discover_in(&[&dir.0], uid), None);
+
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o757)).unwrap();
+        assert_eq!(WaylandTools::discover_in(&[&dir.0], uid), None);
+
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o757)).unwrap();
+        assert_eq!(WaylandTools::discover_in(&[&dir.0], uid), None);
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let linked = TempDir::new("symlink");
+        std::os::unix::fs::symlink(&copy, linked.0.join("wl-copy")).unwrap();
+        std::os::unix::fs::symlink(&paste, linked.0.join("wl-paste")).unwrap();
+        assert!(WaylandTools::discover_in(&[&linked.0], uid).is_some());
+
+        fs::set_permissions(&paste, fs::Permissions::from_mode(0o757)).unwrap();
+        assert_eq!(WaylandTools::discover_in(&[&linked.0], uid), None);
+    }
+
+    #[test]
+    fn wayland_roundtrip_handles_text_empty_and_png() {
+        let dir = TempDir::new("roundtrip");
+        let tools = fake_wayland_tools(&dir);
+        let cancel = AtomicBool::new(false);
+        let later = || Deadline(Deadline::now_ns() + 5_000_000_000);
+
+        assert!(matches!(
+            execute_wayland(&tools, Operation::Read, later(), &cancel),
+            Outcome::NoText {}
+        ));
+
+        let sample = "Wayland text 🦀\nline two\n";
+        assert!(matches!(
+            execute_wayland(&tools, Operation::Write(sample.into()), later(), &cancel),
+            Outcome::Written {}
+        ));
+        match execute_wayland(&tools, Operation::Read, later(), &cancel) {
+            Outcome::Text { text } => assert_eq!(text, sample),
+            outcome => panic!("unexpected wayland text read: {outcome:?}"),
+        }
+
+        assert!(matches!(
+            execute_wayland(&tools, Operation::Write(String::new()), later(), &cancel),
+            Outcome::Written {}
+        ));
+        match execute_wayland(&tools, Operation::Read, later(), &cancel) {
+            Outcome::Text { text } => assert!(text.is_empty()),
+            outcome => panic!("unexpected wayland empty read: {outcome:?}"),
+        }
+
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D']);
+        assert!(matches!(
+            execute_wayland(&tools, Operation::WritePng(png.clone()), later(), &cancel),
+            Outcome::Written {}
+        ));
+        assert!(matches!(
+            execute_wayland(&tools, Operation::Read, later(), &cancel),
+            Outcome::NoText {}
+        ));
+        match execute_wayland(&tools, Operation::ReadAny, later(), &cancel) {
+            Outcome::Png { png: read_png } => assert_eq!(read_png, png),
+            outcome => panic!("unexpected wayland png read: {outcome:?}"),
+        }
+
+        assert!(matches!(
+            execute_wayland(
+                &tools,
+                Operation::WritePng(b"not-a-png".to_vec()),
+                later(),
+                &cancel
+            ),
+            Outcome::Failed {}
+        ));
+    }
+
+    #[test]
+    fn wayland_enforces_size_bounds_and_deadlines() {
+        let dir = TempDir::new("bounds");
+        let cancel = AtomicBool::new(false);
+        let later = || Deadline(Deadline::now_ns() + 5_000_000_000);
+
+        let oversized_paste = dir.script(
+            "wl-paste",
+            "if [ \"$1\" = \"--list-types\" ]; then\n\
+               printf 'text/plain;charset=utf-8\\n'\n\
+               exit 0\n\
+             fi\n\
+             dd if=/dev/zero bs=4096 count=80 2>/dev/null | tr '\\0' 'a'\n",
+            0o755,
+        );
+        let dummy_copy = dir.script("wl-copy", "cat >/dev/null\n", 0o755);
+        let tools = WaylandTools {
+            wl_copy: dummy_copy,
+            wl_paste: oversized_paste,
+        };
+        assert!(matches!(
+            execute_wayland(&tools, Operation::Read, later(), &cancel),
+            Outcome::TooLarge {}
+        ));
+
+        let slow_paste = dir.script("wl-paste", "sleep 5\n", 0o755);
+        let slow_copy = dir.script("wl-copy", "sleep 5\n", 0o755);
+        let slow_tools = WaylandTools {
+            wl_copy: slow_copy,
+            wl_paste: slow_paste,
+        };
+        let short_read = Deadline(Deadline::now_ns() + 80_000_000);
+        let started = Instant::now();
+        assert!(matches!(
+            execute_wayland(&slow_tools, Operation::Read, short_read, &cancel),
+            Outcome::Expired {}
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let short_write = Deadline(Deadline::now_ns() + 80_000_000);
+        let started = Instant::now();
+        assert!(matches!(
+            execute_wayland(
+                &slow_tools,
+                Operation::Write("hello".into()),
+                short_write,
+                &cancel
+            ),
+            Outcome::Unknown {}
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
